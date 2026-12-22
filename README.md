@@ -132,7 +132,7 @@ curl -s http://127.0.0.1:8012/v1/chat/completions \
 | `FERRITE_DRAFT_POLICY` | `0` | Online `DraftPolicy` arbitration between suffix lookup, GPU DFlash2, and `T=1`. |
 | `FERRITE_DF_DRAFT_VOCAB` | `0` (`1` in `serve.sh`) | Reduced `24K base + 4K dynamic ctx` sorted `DraftVocab` (`write_cmax` listed head). |
 | `FERRITE_BG_PREFAULT` | `0` (`1` in `serve.sh`) | Warm `token_embd` / host mmap pages at startup to avoid decode-time page faults. |
-| `FERRITE_MID_CKPT_STEP` | `65536` | Mid-prefill checkpoint interval in tokens (`0` disables mid-prefill checkpoints). |
+| `FERRITE_MID_CKPT_STEP` | `4096` (tiered) | Base mid-prefill checkpoint interval (`4K <= 32K`, `8K <= 64K`, `32K > 64K`; `0` disables). |
 | `FERRITE_PREFILL_CHUNK` | `1024` (`1..=2048`) | Live-serve prefill chunk width in `ferrited`. |
 | `FERRITE_SERVE_MAX_TOKENS` | `2048` (`32768` in `serve.sh`) | Per-request decode token ceiling and fallback when `max_tokens` is omitted (`ferrited` clamps client `max_tokens` to this cap). |
 | `FERRITE_PREWARM_SPEC` | `1` (enabled) | Prewarm speculative verify `PassTape`s / graphs at startup for `Short`/`30K`/`50K`/`180K`. |

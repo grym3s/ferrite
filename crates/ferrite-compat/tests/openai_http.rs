@@ -273,7 +273,11 @@ fn real_rad_tokenizer_http_chat_completion_and_sse_stream() {
         {"role": "system", "content": "You are terse."},
         {"role": "user", "content": "The capital of France is"}
     ]);
-    let chatml = ferrite_compat::openai::format_qwen_chat_prompt(msgs.as_array().unwrap());
+    let chatml = ferrite_compat::openai::format_qwen_chat_prompt_with_tools(
+        msgs.as_array().unwrap(),
+        None,
+        None,
+    );
     assert!(chatml.ends_with("<|im_start|>assistant\n<think>"));
     let expected_ids = h.tok.encode(&chatml);
     // Real BPE, not ASCII bytes: ids exceed the byte range and compress.
@@ -357,7 +361,11 @@ fn real_rad_tokenizer_max_tokens_gives_length_finish() {
 fn real_rad_tokenizer_honors_openai_stop_strings() {
     let Some(h) = RadHarness::new() else { return };
     let msgs = serde_json::json!([{"role": "user", "content": "The capital of France is"}]);
-    let chatml = ferrite_compat::openai::format_qwen_chat_prompt(msgs.as_array().unwrap());
+    let chatml = ferrite_compat::openai::format_qwen_chat_prompt_with_tools(
+        msgs.as_array().unwrap(),
+        None,
+        None,
+    );
     let full = reversed_decode(&h.tok, &h.tok.encode(&chatml));
     let stripped = full.strip_prefix("<think>").unwrap_or(&full);
     // Stop on a real substring of the generated text, mid-stream.
@@ -413,8 +421,10 @@ fn developer_role_and_multipart_content_reach_the_daemon() {
         {"role": "developer", "content": [{"type": "text", "text": "You are terse."}]},
         {"role": "user", "content": "Hi"}
     ]);
-    // Expected ChatML: `developer` maps to `system`, text parts concatenated.
-    let expected_chatml = "<|im_start|>system\nYou are terse.<|im_end|>\n\
+    // Expected ChatML: dedicated leading effort system block, then `developer`
+    // mapped to `system`, then user.
+    let expected_chatml = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n\
+                           <|im_start|>system\nYou are terse.<|im_end|>\n\
                            <|im_start|>user\nHi<|im_end|>\n\
                            <|im_start|>assistant\n<think>";
     let expected_ids = h.tok.encode(expected_chatml);
@@ -480,7 +490,11 @@ fn unknown_openai_fields_pass_through() {
 fn stop_string_form_strips_stop_token() {
     let Some(h) = RadHarness::new() else { return };
     let msgs = serde_json::json!([{"role": "user", "content": "The capital of France is"}]);
-    let chatml = ferrite_compat::openai::format_qwen_chat_prompt(msgs.as_array().unwrap());
+    let chatml = ferrite_compat::openai::format_qwen_chat_prompt_with_tools(
+        msgs.as_array().unwrap(),
+        None,
+        None,
+    );
     let full = reversed_decode(&h.tok, &h.tok.encode(&chatml));
     let stripped = full.strip_prefix("<think>").unwrap_or(&full);
     // `stop` as a plain string (not an array) behaves the same.
@@ -595,8 +609,16 @@ fn chat_prompt_renders_tools_tool_results_and_assistant_tool_calls() {
         serde_json::json!({"role": "tool", "tool_call_id": "call_0", "content": "21C, sunny"}),
     ];
     let prompt = format_qwen_chat_prompt_with_tools(&msgs, Some(&[tool_spec()]), None);
-    // Tools render into the system block, jinja-style.
-    assert!(prompt.starts_with("<|im_start|>system\nYou are helpful.\n\n# Tools\n\n"), "{prompt}");
+    // Leading static system+tools block FIRST, followed by the caller's own
+    // system message as a separate block.
+    assert!(
+        prompt.starts_with("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\n"),
+        "{prompt}"
+    );
+    assert!(
+        prompt.contains("</tool_call><|im_end|>\n<|im_start|>system\nYou are helpful.<|im_end|>\n"),
+        "{prompt}"
+    );
     assert!(prompt.contains("You are provided with function signatures within <tools></tools> XML tags:\n<tools>\n"), "{prompt}");
     // Each tool declaration renders as one JSON line inside <tools>...</tools>
     // (serde_json sorts keys, so compare parsed values, not the raw string).
@@ -628,7 +650,7 @@ fn chat_prompt_renders_tools_tool_results_and_assistant_tool_calls() {
         Some(&[tool_spec()]),
         None,
     );
-    assert!(bare.starts_with("<|im_start|>system\n# Tools\n\n"), "{bare}");
+    assert!(bare.starts_with("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\n"), "{bare}");
     assert!(bare.contains("<|im_start|>user\nHi<|im_end|>\n"), "{bare}");
     // No tools + no effort: tool/assistant rendering still works, and the
     // prompt keeps the plain formatter's shape otherwise.
@@ -675,7 +697,11 @@ fn reasoning_effort_none_injects_empty_think_block() {
     for alias in ["none", "minimal", "off"] {
         assert_eq!(normalize_reasoning_effort(alias), Some("off"));
         let off = format_qwen_chat_prompt_with_tools(&msgs, None, Some(alias));
-        assert_eq!(off, "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>", "alias={alias}: {off}");
+        assert_eq!(
+            off,
+            "<|im_start|>system\nReasoning effort is set to off.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think></think>",
+            "alias={alias}: {off}"
+        );
     }
     // Explicit non-off efforts normalize and inject `Reasoning effort is set to {effort}.`.
     for (alias, norm) in [("low", "low"), ("medium", "high"), ("high", "high"), ("max", "xhigh"), ("xhigh", "xhigh")] {
@@ -687,17 +713,22 @@ fn reasoning_effort_none_injects_empty_think_block() {
             "alias={alias}: {p}"
         );
     }
-    // None leaves system block absent and prefills `<think>`.
+    // Default (`None`) sets effort = high.
     let none = format_qwen_chat_prompt_with_tools(&msgs, None, None);
-    assert_eq!(none, "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>");
+    assert_eq!(
+        none,
+        "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>"
+    );
 
-    // Existing system message + tools + medium effort -> high in system block.
+    // Existing system message + tools + medium effort -> dedicated leading
+    // static effort+tools block FIRST, then caller's system message.
     let with_sys = vec![
         serde_json::json!({"role": "system", "content": "Be concise."}),
         serde_json::json!({"role": "user", "content": "Hi"}),
     ];
     let p_sys = format_qwen_chat_prompt_with_tools(&with_sys, Some(&[tool_spec()]), Some("medium"));
-    assert!(p_sys.starts_with("<|im_start|>system\nReasoning effort is set to high.\n\nBe concise.\n\n# Tools\n\n"), "{p_sys}");
+    assert!(p_sys.starts_with("<|im_start|>system\nReasoning effort is set to high.\n\n# Tools\n\n"), "{p_sys}");
+    assert!(p_sys.contains("</tool_call><|im_end|>\n<|im_start|>system\nBe concise.<|im_end|>\n"), "{p_sys}");
 }
 
 #[test]

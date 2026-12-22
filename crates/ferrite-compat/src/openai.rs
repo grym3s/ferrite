@@ -260,7 +260,10 @@ impl CompatServer {
             None => parse_model_aliases(DEFAULT_MODEL_ALIASES),
         };
         let accept_requests = Arc::new(AtomicU64::new(0));
+        let accept_in_flight = Arc::new(AtomicU64::new(0));
+        let accept_completions = Arc::new(AtomicU64::new(0));
         let started = Instant::now();
+        let started_at = now_epoch();
         let accept_thread = thread::spawn(move || {
             for stream in listener.incoming() {
                 if !accept_running.load(Ordering::Relaxed) {
@@ -271,6 +274,8 @@ impl CompatServer {
                 let model = accept_model.clone();
                 let aliases = accept_aliases.clone();
                 let requests = accept_requests.clone();
+                let in_flight = accept_in_flight.clone();
+                let completions = accept_completions.clone();
                 let mode = mode.clone();
                 thread::spawn(move || {
                     let _ = handle_connection(
@@ -279,7 +284,10 @@ impl CompatServer {
                         &model,
                         &aliases,
                         &requests,
+                        &in_flight,
+                        &completions,
                         started.elapsed().as_secs(),
+                        started_at,
                         &mode,
                     );
                 });
@@ -433,8 +441,9 @@ fn final_json(
     chat: bool,
     finish: &str,
     usage: &Value,
+    timings: Option<&Value>,
 ) -> Value {
-    if chat {
+    let mut out = if chat {
         let mut message = json!({"role": "assistant", "content": text});
         if let Some(r) = reasoning {
             message["reasoning_content"] = json!(r);
@@ -453,7 +462,11 @@ fn final_json(
             "choices": [{"index": 0, "text": text, "finish_reason": finish}],
             "usage": usage
         })
+    };
+    if let Some(t) = timings {
+        out["timings"] = t.clone();
     }
+    out
 }
 
 /// Shim tokenizer: prompt bytes become token ids (mock-engine contract;
@@ -697,37 +710,52 @@ fn reorder_tool_messages(messages: &[Value]) -> Vec<&Value> {
     out
 }
 
-/// ChatML prompt with Qwen4 tools + tool results + reasoning effort
-/// (Wave 78C, updated Wave 79D for native `qwen4-hardened.jinja` parity):
-/// - `reasoning_effort` normalizes per `qwen4-hardened.jinja` L98–115
-///   (`"none"` / `"minimal"` / `"off"` -> `"off"`, `"medium"` -> `"high"`,
-///   `"max"` -> `"xhigh"`); explicit non-`"off"` effort injects
-///   `Reasoning effort is set to {effort}.` into the system block, while
-///   `None` keeps the system block clean;
-/// - `tools` render into the `<|im_start|>system` block (appended to an
-///   existing system message's content, or a dedicated system block at the
-///   start when the conversation has none);
-/// - `role: "tool"` messages render as native Qwen4 tool turns:
-///   `<|im_start|>tool\n{content}\n<|im_end|>\n`;
-/// - prior assistant turns render `<think>{reasoning}</think>{content}`
-///   (from `reasoning_content` / `reasoning`) plus XML `<tool_call>`
-///   blocks for `tool_calls`;
-/// - normalized effort `"off"` appends `<think></think>` after the final
-///   `<|im_start|>assistant\n` so the model skips its reasoning block;
-///   otherwise `<think>` is prefilled (`<|im_start|>assistant\n<think>`),
-///   matching `qwen4-hardened.jinja` L222–228.
-pub fn format_qwen_chat_prompt_with_tools(
+/// Resolve effective Qwen4 reasoning effort per the Qwen4 ChatML template:
+/// - Explicit `reasoning_effort` normalizes (`none`/`minimal`/`off` -> `"off"`,
+///   `low` -> `"low"`, `medium`/`high` -> `"high"`, `max`/`xhigh` -> `"xhigh"`);
+/// - Otherwise `enable_thinking == Some(false)` -> `"off"`;
+/// - Otherwise defaults to `"high"`.
+pub fn resolve_qwen_effort(
+    reasoning_effort: Option<&str>,
+    enable_thinking: Option<bool>,
+) -> &'static str {
+    if let Some(eff) = reasoning_effort.and_then(normalize_reasoning_effort) {
+        eff
+    } else if enable_thinking == Some(false) {
+        "off"
+    } else {
+        "high"
+    }
+}
+
+/// ChatML prompt with exact Qwen4 template parity:
+/// - ALWAYS emits the dedicated leading static system block first:
+///   `<|im_start|>system\nReasoning effort is set to {effort}.[\n\n# Tools...]<|im_end|>\n`,
+///   keeping the static tools preamble cache-hittable across independent sessions
+///   even when the caller's own `system` message carries per-session metadata;
+/// - renders all `messages` in order (`developer` -> `system`, contiguous `role: "tool"`
+///   runs reordered by `tool_call_id`);
+/// - with `preserve_thinking == false`, strips reasoning from assistant turns
+///   preceding the last `user` message;
+/// - appends `<|im_start|>assistant\n<think>` (or `<think></think>` when `effort == "off"`).
+pub fn format_qwen_chat_prompt_with_tools_opts(
     messages: &[Value],
     tools: Option<&[Value]>,
     reasoning_effort: Option<&str>,
+    enable_thinking: Option<bool>,
+    preserve_thinking: bool,
 ) -> String {
-    let effort = reasoning_effort.and_then(normalize_reasoning_effort);
-    let effort_line = effort
-        .filter(|&e| e != "off")
-        .map(|e| format!("Reasoning effort is set to {e}."));
+    let effort = resolve_qwen_effort(reasoning_effort, enable_thinking);
     let tools_section = tools.filter(|t| !t.is_empty()).map(render_tools_section);
 
     let ordered = reorder_tool_messages(messages);
+    let last_user_idx: Option<usize> = if !preserve_thinking {
+        ordered
+            .iter()
+            .rposition(|m| m.get("role").and_then(Value::as_str) == Some("user"))
+    } else {
+        None
+    };
     let est_cap: usize = ordered
         .iter()
         .map(|m| {
@@ -739,30 +767,17 @@ pub fn format_qwen_chat_prompt_with_tools(
         + tools_section.as_ref().map_or(0, String::len)
         + 4096;
     let mut out = String::with_capacity(est_cap);
-    let mut system_done = false;
-    let has_system = ordered.iter().any(|m| {
-        matches!(
-            m.get("role").and_then(Value::as_str),
-            Some("system" | "developer")
-        )
-    });
-    // Tools and/or explicit non-off reasoning effort without any system
-    // message: dedicated system block FIRST (jinja order) without shifting `out`.
-    if !has_system && (effort_line.is_some() || tools_section.is_some()) {
-        out.push_str("<|im_start|>system\n");
-        if let Some(ref line) = effort_line {
-            out.push_str(line);
-        }
-        if let Some(ref section) = tools_section {
-            if effort_line.is_some() {
-                out.push_str("\n\n");
-            }
-            out.push_str(section);
-        }
-        out.push_str("<|im_end|>\n");
-        system_done = true;
+
+    out.push_str("<|im_start|>system\nReasoning effort is set to ");
+    out.push_str(effort);
+    out.push('.');
+    if let Some(ref section) = tools_section {
+        out.push_str("\n\n");
+        out.push_str(section);
     }
-    for msg in ordered {
+    out.push_str("<|im_end|>\n");
+
+    for (idx, msg) in ordered.into_iter().enumerate() {
         let role = msg.get("role").and_then(Value::as_str).unwrap_or("user");
         let role = if role == "developer" { "system" } else { role };
         let content = message_content_text(msg.get("content"));
@@ -773,11 +788,17 @@ pub fn format_qwen_chat_prompt_with_tools(
             continue;
         }
         if role == "assistant" {
-            let reasoning_val = msg
-                .get("reasoning_content")
-                .filter(|v| !v.is_null())
-                .or_else(|| msg.get("reasoning").filter(|v| !v.is_null()));
-            let reasoning = render_reasoning(reasoning_val);
+            let strip_reasoning = !preserve_thinking
+                && last_user_idx.is_some_and(|lu| idx < lu);
+            let reasoning = if strip_reasoning {
+                String::new()
+            } else {
+                let reasoning_val = msg
+                    .get("reasoning_content")
+                    .filter(|v| !v.is_null())
+                    .or_else(|| msg.get("reasoning").filter(|v| !v.is_null()));
+                render_reasoning(reasoning_val)
+            };
             out.push_str("<|im_start|>assistant\n<think>");
             out.push_str(&reasoning);
             out.push_str("</think>");
@@ -793,38 +814,24 @@ pub fn format_qwen_chat_prompt_with_tools(
         out.push_str("<|im_start|>");
         out.push_str(role);
         out.push('\n');
-        if role == "system" && !system_done {
-            let mut need_sep = false;
-            if let Some(ref line) = effort_line {
-                out.push_str(line);
-                need_sep = true;
-            }
-            if !content.is_empty() {
-                if need_sep {
-                    out.push_str("\n\n");
-                }
-                out.push_str(&content);
-                need_sep = true;
-            }
-            if let Some(ref section) = tools_section {
-                if need_sep {
-                    out.push_str("\n\n");
-                }
-                out.push_str(section);
-            }
-            system_done = true;
-        } else {
-            out.push_str(&content);
-        }
+        out.push_str(&content);
         out.push_str("<|im_end|>\n");
     }
     out.push_str("<|im_start|>assistant\n<think>");
-    if effort == Some("off") {
-        // Cleanly disable thinking: empty reasoning block before generation
-        // (qwen4-hardened.jinja renders `<think></think>` for effort = off).
+    if effort == "off" {
         out.push_str("</think>");
     }
     out
+}
+
+/// Convenience wrapper for [`format_qwen_chat_prompt_with_tools_opts`] with
+/// default `enable_thinking = None` and `preserve_thinking = true`.
+pub fn format_qwen_chat_prompt_with_tools(
+    messages: &[Value],
+    tools: Option<&[Value]>,
+    reasoning_effort: Option<&str>,
+) -> String {
+    format_qwen_chat_prompt_with_tools_opts(messages, tools, reasoning_effort, None, true)
 }
 
 /// Assistant output after `` / `` splitting (Wave 78C).
@@ -1437,6 +1444,8 @@ struct GenResult {
     text: String,
     finish: &'static str,
     completion_tokens: usize,
+    ttft_ms: f64,
+    decode_ms: f64,
 }
 
 /// Drive one generation: pull tokens from the daemon, drop the stop token
@@ -1448,6 +1457,7 @@ fn run_generation<D: PushFlush>(
     dec: &mut D,
     stop_ids: &[u32],
     max_tokens: usize,
+    submit_t0: Instant,
     mut on_piece: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<GenResult> {
     let mut text = String::new();
@@ -1455,8 +1465,12 @@ fn run_generation<D: PushFlush>(
     let mut generated = 0usize;
     let mut finish: &'static str = "stop";
     let mut stop_seen = false;
+    let mut first_tok_at: Option<Instant> = None;
     while generated < max_tokens {
         let Some(t) = stream.next_token().map_err(io::Error::other)? else { break };
+        if first_tok_at.is_none() {
+            first_tok_at = Some(Instant::now());
+        }
         if stop_ids.contains(&t) {
             stop_seen = true;
             break;
@@ -1482,12 +1496,25 @@ fn run_generation<D: PushFlush>(
             }
         }
     }
+    let done_at = Instant::now();
+    let ttft_ms = first_tok_at
+        .map(|t1| t1.saturating_duration_since(submit_t0).as_secs_f64() * 1000.0)
+        .unwrap_or_else(|| done_at.saturating_duration_since(submit_t0).as_secs_f64() * 1000.0);
+    let decode_ms = first_tok_at
+        .map(|t1| done_at.saturating_duration_since(t1).as_secs_f64() * 1000.0)
+        .unwrap_or(0.0);
     let (rest, stop_seq_hit) = dec.flush();
     text.push_str(&rest);
     if stop_seq_hit {
         finish = "stop";
     }
-    Ok(GenResult { text, finish, completion_tokens: generated })
+    Ok(GenResult {
+        text,
+        finish,
+        completion_tokens: generated,
+        ttft_ms,
+        decode_ms,
+    })
 }
 
 /// Shared shape of the two decoder modes.
@@ -1525,13 +1552,23 @@ fn ipc_stats(path: &Path) -> Option<EngineStats> {
     FerriteClient::connect(path).ok()?.stats().ok()
 }
 
+struct InFlightGuard<'a>(&'a AtomicU64);
+impl Drop for InFlightGuard<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn handle_connection(
     mut sock: TcpStream,
     ipc_path: &Path,
     model_name: &str,
     aliases: &[String],
     requests: &AtomicU64,
+    in_flight: &AtomicU64,
+    completions: &AtomicU64,
     uptime_secs: u64,
+    started_at: u64,
     mode: &Arc<CompatTokenizer>,
 ) -> io::Result<()> {
     sock.set_read_timeout(Some(Duration::from_secs(30)))?;
@@ -1547,6 +1584,27 @@ fn handle_connection(
             "OK",
             &json!({"status": "ok", "service": "ferrite-compat", "version": env!("CARGO_PKG_VERSION")}),
         ),
+        ("GET", "/stats") => {
+            let active = in_flight.load(Ordering::Acquire);
+            let total = completions.load(Ordering::Acquire);
+            json_response(
+                &mut sock,
+                200,
+                "OK",
+                &json!({
+                    "model": model_name,
+                    "version": concat!("ferrite-", env!("CARGO_PKG_VERSION")),
+                    "uptime_s": uptime_secs,
+                    "started_at": started_at,
+                    "in_flight": active,
+                    "running": active,
+                    "waiting": 0,
+                    "preemptions": 0,
+                    "total_requests": total,
+                    "jobs": {"running": 0, "done": 0, "failed": 0},
+                }),
+            )
+        }
         ("GET", "/v1/models") => {
             // Wave 78C: the primary model id plus every alias (deduped),
             // each a standard OpenAI model card with advertised context length.
@@ -1593,6 +1651,9 @@ fn handle_connection(
             respond(&mut sock, 200, "OK", "text/plain; version=0.0.4", body.as_bytes())
         }
         ("POST", "/v1/completions") | ("POST", "/v1/chat/completions") => {
+            in_flight.fetch_add(1, Ordering::AcqRel);
+            let _guard = InFlightGuard(in_flight);
+            completions.fetch_add(1, Ordering::AcqRel);
             handle_completions(&mut sock, &req, ipc_path, model_name, seq, mode)
         }
         _ => json_response(&mut sock, 404, "Not Found", &json!({"error": {"message": "not found", "type": "invalid_request_error"}})),
@@ -1648,14 +1709,32 @@ fn handle_completions(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or(&[]);
-    // Wave 78C: tool declarations + `reasoning_effort` reach the Qwen4
-    // template; the byte fallback keeps the legacy joined-content mock.
+    // Exact Qwen4 ChatML template parity: leading static system+tools block,
+    // `reasoning_effort` (including `extra_body`), and
+    // `chat_template_kwargs.{enable_thinking,preserve_thinking}`.
     let tools = body.get("tools").and_then(Value::as_array).map(Vec::as_slice);
-    let reasoning_effort = body.get("reasoning_effort").and_then(Value::as_str);
+    let reasoning_effort = body_field(&body, "reasoning_effort").and_then(Value::as_str);
+    let chat_kwargs = body_field(&body, "chat_template_kwargs");
+    let enable_thinking = chat_kwargs
+        .and_then(|kw| kw.get("enable_thinking"))
+        .and_then(Value::as_bool)
+        .or_else(|| body_field(&body, "enable_thinking").and_then(Value::as_bool));
+    let preserve_thinking = chat_kwargs
+        .and_then(|kw| kw.get("preserve_thinking"))
+        .and_then(Value::as_bool)
+        .or_else(|| body_field(&body, "preserve_thinking").and_then(Value::as_bool))
+        .unwrap_or(true);
+    let effective_effort = resolve_qwen_effort(reasoning_effort, enable_thinking);
     let prompt_text = if chat {
         match mode {
-            // Real BPE mode sends the model its ChatML template.
-            CompatTokenizer::Rad { .. } => format_qwen_chat_prompt_with_tools(messages, tools, reasoning_effort),
+            // Real BPE mode sends the model its exact Qwen4 ChatML template.
+            CompatTokenizer::Rad { .. } => format_qwen_chat_prompt_with_tools_opts(
+                messages,
+                tools,
+                reasoning_effort,
+                enable_thinking,
+                preserve_thinking,
+            ),
             // Byte fallback keeps the legacy mock prompt (contents joined);
             // array-form content goes through the same text extractor (W77B).
             CompatTokenizer::ByteFallback => messages
@@ -1730,6 +1809,7 @@ fn handle_completions(
     };
     let stop_ids = mode.stop_ids();
 
+    let submit_t0 = Instant::now();
     let mut client = FerriteClient::connect(ipc_path)
         .map_err(|e| io::Error::other(format!("ipc daemon unreachable: {e}")))?;
     let mut stream = client
@@ -1741,16 +1821,8 @@ fn handle_completions(
             b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
         )?;
     }
-    // Wave 78C / Wave 87: chat deltas pass through the `<think>` / `<tool_call>`
-    // splitter (reasoning_content + tool_calls deltas); completions stream
-    // raw token pieces as before. Per-boot + per-request prefix avoids
-    // duplicate tool-call IDs across multi-turn sessions and server restarts.
-    // When `Rad` mode prefills `<think>` (`effort != Some("off")`), start in
-    // `Think`; when `effort == Some("off")` (`<think></think>` prefilled), start
-    // in `Content` (zero holdback on token 0).
-    let effort = reasoning_effort.and_then(normalize_reasoning_effort);
     let rad_chat = chat && matches!(mode, CompatTokenizer::Rad { .. });
-    let prefilled_think = rad_chat && effort != Some("off");
+    let prefilled_think = rad_chat && effective_effort != "off";
     let call_prefix = call_prefix_for_seq(seq);
     let mut splitter = if wants_stream && chat {
         if rad_chat {
@@ -1788,17 +1860,31 @@ fn handle_completions(
     let result = match mode {
         CompatTokenizer::Rad { tok, .. } => {
             let mut dec = DeltaDecoder::new(tok, &stop_seqs);
-            run_generation(&mut stream, &mut dec, stop_ids, max_tokens, &mut on_piece)?
+            run_generation(&mut stream, &mut dec, stop_ids, max_tokens, submit_t0, &mut on_piece)?
         }
         CompatTokenizer::ByteFallback => {
             let mut dec = ByteDecoder::new(&stop_seqs);
-            run_generation(&mut stream, &mut dec, stop_ids, max_tokens, &mut on_piece)?
+            run_generation(&mut stream, &mut dec, stop_ids, max_tokens, submit_t0, &mut on_piece)?
         }
     };
     let usage = json!({
         "prompt_tokens": tokens.len(),
         "completion_tokens": result.completion_tokens,
         "total_tokens": tokens.len() + result.completion_tokens,
+    });
+    let decode_toks = result.completion_tokens.saturating_sub(1);
+    let predicted_per_second = if result.decode_ms > 0.0 && decode_toks > 0 {
+        decode_toks as f64 / (result.decode_ms / 1000.0)
+    } else {
+        0.0
+    };
+    let timings = json!({
+        "ttft_ms": result.ttft_ms,
+        "prompt_ms": result.ttft_ms,
+        "predicted_ms": result.decode_ms,
+        "predicted_per_second": predicted_per_second,
+        "prompt_n": tokens.len(),
+        "predicted_n": result.completion_tokens,
     });
 
     if !wants_stream {
@@ -1824,7 +1910,7 @@ fn handle_completions(
             sock,
             200,
             "OK",
-            &final_json(&id, created, model, text, reasoning, calls, chat, finish, &usage),
+            &final_json(&id, created, model, text, reasoning, calls, chat, finish, &usage, Some(&timings)),
         );
     }
     // Release any splitter-held tail, then the terminal chunk with the

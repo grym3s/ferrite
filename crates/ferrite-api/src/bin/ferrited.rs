@@ -503,8 +503,10 @@ fn serve_max_tokens() -> usize {
 
 /// Default mid-prefill checkpoint interval in tokens (`FERRITE_MID_CKPT_STEP`
 /// overrides; `0` disables mid-prefill checkpoints while end-of-prompt
-/// checkpoints still always run after TTFT).
-const DEFAULT_MID_CKPT_STEP: usize = 65_536;
+/// checkpoints still always run after TTFT). Tiered by depth via
+/// [`mid_ckpt_step_for_pos`] so sub-32K shared tool/system prefixes get dense
+/// `4K` checkpoints while multi-100K sessions do not crowd the LRU.
+const DEFAULT_MID_CKPT_STEP: usize = 4_096;
 
 /// Mid-prefill checkpoint interval from `FERRITE_MID_CKPT_STEP` (default
 /// [`DEFAULT_MID_CKPT_STEP`]; `0` disables mid-prefill checkpoints).
@@ -513,6 +515,22 @@ fn serve_mid_ckpt_step() -> usize {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .unwrap_or(DEFAULT_MID_CKPT_STEP)
+}
+
+/// Tiered mid-prefill checkpoint spacing so shared static prefixes
+/// (`<= 32K`, e.g. tool schemas + system prompts) get dense 4K checkpoints
+/// without crowding the 32-slot LRU during 100K–640K prefills.
+fn mid_ckpt_step_for_pos(pos: usize, base_step: usize) -> usize {
+    if base_step == 0 {
+        return 0;
+    }
+    if pos <= 32_768 {
+        base_step
+    } else if pos <= 65_536 {
+        base_step.max(8_192)
+    } else {
+        base_step.max(32_768)
+    }
 }
 
 /// Default host-RAM budget in GiB for multi-session QSA KV page backups
@@ -2331,15 +2349,16 @@ fn serve_one_request(
             }
         }
         pos = hi;
-        // Wave 78B / 82: checkpoint every `mid_ckpt_step` tokens (default 64K via
-        // `FERRITE_MID_CKPT_STEP`; `0` disables mid-prefill checkpoints) during a
-        // long prefill, skipping the final 4K tail since end-of-prompt checkpoint
-        // runs right after TTFT. Uses `cur_ple_ids` (the exact PLE window at
-        // `pos`, before `chunks[ci+1]`'s lookahead).
+        // Tiered mid-prefill checkpoints (`4K` <= 32K, `8K` <= 64K, `32K` > 64K
+        // via `mid_ckpt_step_for_pos`; `0` disables) so brand-new sessions
+        // sharing a static tools/system prefix get immediate zero-copy VRAM
+        // hits, while skipping the final 2K tail since end-of-prompt checkpoint
+        // runs right after TTFT.
+        let eff_ckpt_step = mid_ckpt_step_for_pos(pos, mid_ckpt_step);
         if !shield_active
-            && mid_ckpt_step > 0
-            && pos + 4096 < prompt_ids.len()
-            && pos / mid_ckpt_step > last_ckpt_at / mid_ckpt_step
+            && eff_ckpt_step > 0
+            && pos + 2048 < prompt_ids.len()
+            && pos / eff_ckpt_step > last_ckpt_at / eff_ckpt_step
         {
             last_ckpt_at = pos;
             let ckpt = st
