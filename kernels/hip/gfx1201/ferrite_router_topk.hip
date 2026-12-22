@@ -939,13 +939,14 @@ void ferrite_router_topk8_fused_buildgrp(
     if (tid >= 256u) return;
 
     uint32_t wbase = 0u;
+    uint32_t total_groups = 0u;
     #pragma unroll
     for (uint32_t k = 0u; k < 8u; ++k) {
         const uint32_t v = s_part[k];
         if (k < wave) wbase += v;
+        total_groups += v;
     }
     const uint32_t g_base = wbase + incl - ntiles;
-    const uint32_t total_groups = s_part[7];
 
     for (uint32_t g = total_groups + tid; g < max_groups; g += 256u) {
         grp_counts[g] = 0u;
@@ -1285,13 +1286,14 @@ void ferrite_w62c_router_pre(
     if (tid >= 256u) return;
 
     uint32_t wbase = 0u;
+    uint32_t total_groups = 0u;
     #pragma unroll
     for (uint32_t k = 0u; k < 8u; ++k) {
         const uint32_t v = reinterpret_cast<uint32_t*>(s_part)[k];
         if (k < wave) wbase += v;
+        total_groups += v;
     }
     const uint32_t g_base = wbase + incl - ntiles;
-    const uint32_t total_groups = reinterpret_cast<uint32_t*>(s_part)[7];
 
     for (uint32_t g = total_groups + tid; g < max_groups; g += 256u) {
         grp_counts[g] = 0u;

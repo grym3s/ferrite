@@ -153,7 +153,9 @@ pub use engine::{
     DryRunBackend, EngineConfig, EngineError, ExecutionBackend, Gfx1201AqlBackend, FerriteEngine, StepOutcome,
 };
 pub use forward_plan::{DecodeGraphPlan, DispatchCounts, KernelStep, PlanPhase};
-pub use gfx1201_backend::{Gfx1201LiveBackend, LoadedKernelTable, PleSeam, RecurrentCheckpoint};
+pub use gfx1201_backend::{
+    Gfx1201LiveBackend, LoadedKernelTable, PleSeam, QsaKvPrefixBackup, RecurrentCheckpoint,
+};
 pub use layer_bindings::{
     ActivationScratchLayout, BindingsError, DflashLayerAddrs, LayerWeightAddrs, ModelWeightBindings,
     PleWeightAddrs, ScratchCarver,

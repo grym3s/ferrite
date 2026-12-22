@@ -1981,6 +1981,223 @@ impl DecodeGraphPlan {
         let counts = compile_counts(cfg, steps.len());
         Self { steps, counts }
     }
+
+    /// Wave 97 / v0.2 — rewrite this exact-trunk plan in place to dispatch the
+    /// shared dynamic paged QSA (`ferrite_w97_*`) and batched spec PLE kernels.
+    ///
+    /// - `ExactPleConvInject`: routes to `ferrite_w97_ple_conv_inject_bf16_spec_batched`
+    ///   when `spec_mode || active_c > 1` (`grid = (1, 32, active_c)`, `block = 256`),
+    ///   and keeps `ferrite_ple_conv_inject_bf16` for non-spec `C = 1` prefill.
+    /// - `ExactQsaIdxKeyOnly`: routes to `ferrite_w97_qsa_index_bkey_update_paged_bf16`
+    ///   (`grid = (1, active_c, 1)`, `block = 128`).
+    /// - `ExactQsaAttn`: maps every QSA attention / indexer kernel name through
+    ///   [`paged_qsa_attn_kernel`] / [`paged_qsa_score_kernel`] / [`paged_qsa_bkey_kernel`].
+    ///
+    /// Note: `ExactGdnRecurrent` already emits a single
+    /// `ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap` (or `w71` twin)
+    /// launch per GDN layer with `grid.z = active_c` for `C = 1..=4` spec verify,
+    /// and `ExactQsaQkNormRopeKv` (`ferrite_qknorm_rope_kv_store_exact_i8`) already
+    /// writes directly to physical page IDs via `qsa_slot_to_page [T]`.
+    pub fn rewrite_for_paged_qsa(
+        &mut self,
+        active_c: usize,
+        tok_per_seq: usize,
+        spec_mode: bool,
+    ) {
+        rewrite_plan_for_paged_qsa(self, active_c, tok_per_seq, spec_mode);
+    }
+
+    /// Wave 97 / v0.2 — build a speculative exact-trunk tape for `active_c`
+    /// live sequences (`1..=4`) x `block_len` (`1..=8`) tokens per sequence
+    /// using the shared paged QSA KV pool and batched spec PLE conv-inject.
+    pub fn build_exact_trunk_spec_paged(
+        cfg: &Qwen4ModelConfig,
+        active_c: usize,
+        block_len: usize,
+        layer_start: usize,
+        layer_end: usize,
+        include_tail: bool,
+    ) -> Self {
+        let c = active_c.max(1);
+        let b = block_len.max(1);
+        let mut plan = Self::build_exact_trunk_spec(cfg, c * b, layer_start, layer_end, include_tail);
+        plan.rewrite_for_paged_qsa(c, b, true);
+        plan
+    }
+
+    /// Wave 97 / v0.2 — build a `C = 1` prefill tap-capture exact-trunk tape
+    /// using the shared paged QSA KV pool (keeps `ferrite_ple_conv_inject_bf16`
+    /// for non-spec `C = 1` prefill, rewrites QSA attention and kv-only bkey
+    /// update to `ferrite_w97_*_paged`).
+    pub fn build_exact_trunk_prefill_capture_paged(
+        cfg: &Qwen4ModelConfig,
+        batch_t: usize,
+        layer_start: usize,
+        layer_end: usize,
+        include_tail: bool,
+        kv_only_last_layer: bool,
+    ) -> Self {
+        let t = batch_t.max(1);
+        let mut plan = Self::build_exact_trunk_inner(
+            cfg,
+            t,
+            layer_start,
+            layer_end,
+            include_tail,
+            true,
+            false,
+            false,
+            hc_pf2_default(),
+            moe_w84_default(),
+            kv_only_last_layer,
+        );
+        plan.rewrite_for_paged_qsa(1, t, false);
+        plan
+    }
+
+    /// Wave 97 / v0.2 — full-option exact-trunk builder rewritten for shared
+    /// paged QSA (`active_c = 1..=4`, `tok_per_seq = 1..=2048`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_exact_trunk_paged_with_options(
+        cfg: &Qwen4ModelConfig,
+        active_c: usize,
+        tok_per_seq: usize,
+        layer_start: usize,
+        layer_end: usize,
+        include_tail: bool,
+        dflash_taps: bool,
+        spec_anchor: bool,
+        pk_moe: bool,
+        hc_pf2: bool,
+        moe_w84: bool,
+        kv_only_last_layer: bool,
+        hc_nonorm: bool,
+        lm_head_screened: bool,
+        w92_opts: ForwardPlanOptions,
+    ) -> Self {
+        let c = active_c.max(1);
+        let tps = tok_per_seq.max(1);
+        let mut plan = Self::build_exact_trunk_inner_with_w92(
+            cfg,
+            c * tps,
+            layer_start,
+            layer_end,
+            include_tail,
+            dflash_taps,
+            spec_anchor,
+            pk_moe,
+            hc_pf2,
+            moe_w84,
+            kv_only_last_layer,
+            hc_nonorm,
+            lm_head_screened,
+            w92_opts,
+        );
+        plan.rewrite_for_paged_qsa(c, tps, spec_anchor);
+        plan
+    }
+}
+
+/// Wave 97 / v0.2 — map any non-paged QSA attention kernel name to its shared
+/// paged-KV (`ferrite_w97_*_paged`) equivalent.
+#[inline]
+pub const fn paged_qsa_attn_kernel(kernel: &'static str) -> &'static str {
+    match kernel.as_bytes() {
+        b"ferrite_attn_qsa_exact_i8" => "ferrite_w97_attn_qsa_exact_i8_paged",
+        b"ferrite_w79c_attn_qsa_exact_i8_splitkv4" => "ferrite_w97_attn_qsa_splitkv4_i8_paged",
+        b"ferrite_w83_attn_qsa_pair_splitkv_i8" => "ferrite_w97_attn_qsa_pair_splitkv_i8_paged",
+        b"ferrite_w81_attn_qsa_exact_gqa8_wmma_i8" => {
+            "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged"
+        }
+        b"ferrite_w88_attn_qsa_pair_i8_lds" | b"ferrite_w81_attn_qsa_pair_i8" => {
+            "ferrite_w97_attn_qsa_pair_i8_lds_paged"
+        }
+        b"ferrite_w92_attn_usel_gqa8_i8" => "ferrite_w97_attn_usel_gqa8_i8_paged",
+        b"ferrite_w92_attn_usel_fallback_pair_i8" => {
+            "ferrite_w97_attn_usel_fallback_pair_i8_paged"
+        }
+        _ => kernel,
+    }
+}
+
+/// Wave 97 / v0.2 — paged QSA block-indexer key update kernel name
+/// (`grid = (1, active_c, 1)`, `block = 128`).
+#[inline]
+pub const fn paged_qsa_bkey_kernel() -> &'static str {
+    "ferrite_w97_qsa_index_bkey_update_paged_bf16"
+}
+
+/// Wave 97 / v0.2 — map any non-paged QSA indexer page-scorer kernel name to
+/// its shared paged-KV equivalent.
+#[inline]
+pub const fn paged_qsa_score_kernel(kernel: &'static str) -> &'static str {
+    match kernel.as_bytes() {
+        b"ferrite_qsa_score_pages_bf16_wmma" => "ferrite_w97_qsa_score_pages_paged_bf16_wmma",
+        b"ferrite_w92_qsa_score_pages_bf16_wmma_lds_q" => {
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q"
+        }
+        b"ferrite_w92_qsa_score_pages_bf16_wmma_m64" => {
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64"
+        }
+        _ => kernel,
+    }
+}
+
+/// Wave 97 / v0.2 — preferred shared-paged QSA indexer page-scorer kernel.
+/// Suite 19A silicon triage proved baseline `ferrite_qsa_score_pages_bf16_wmma`
+/// beats `_lds_q` and `_m64` by ~1.5x on R9700, so the paged baseline WMMA
+/// twin is preferred across both `C = 1` prefill and `C = 1..=4` decode/spec.
+#[inline]
+pub const fn paged_qsa_preferred_score_kernel(_active_c: usize, _tok_per_seq: usize) -> &'static str {
+    "ferrite_w97_qsa_score_pages_paged_bf16_wmma"
+}
+
+/// Wave 97 / v0.2 — select the PLE conv-inject kernel for shared-paged mode:
+/// batched spec-aware kernel (`grid = (1, 32, active_c)`, `block = 256`) for
+/// any spec verify or `active_c > 1` step, keeping `ferrite_ple_conv_inject_bf16`
+/// for non-spec `C = 1` prefill.
+#[inline]
+pub const fn paged_ple_conv_inject_kernel(active_c: usize, spec_mode: bool) -> &'static str {
+    if spec_mode || active_c > 1 {
+        "ferrite_w97_ple_conv_inject_bf16_spec_batched"
+    } else {
+        "ferrite_ple_conv_inject_bf16"
+    }
+}
+
+/// Wave 97 / v0.2 — rewrite an existing [`DecodeGraphPlan`] in place for shared
+/// dynamic paged QSA KV (`C = 1..=4`, `tok_per_seq = 1..=2048`).
+pub fn rewrite_plan_for_paged_qsa(
+    plan: &mut DecodeGraphPlan,
+    active_c: usize,
+    tok_per_seq: usize,
+    spec_mode: bool,
+) {
+    let c = active_c.max(1);
+    let _ = tok_per_seq;
+    for step in &mut plan.steps {
+        match step.phase {
+            PlanPhase::ExactPleConvInject => {
+                step.kernel = paged_ple_conv_inject_kernel(c, spec_mode);
+            }
+            PlanPhase::ExactQsaIdxKeyOnly => {
+                step.kernel = paged_qsa_bkey_kernel();
+            }
+            PlanPhase::ExactQsaAttn => {
+                step.kernel = if step.kernel == "ferrite_qsa_index_bkey_update_bf16" {
+                    paged_qsa_bkey_kernel()
+                } else {
+                    let scored = paged_qsa_score_kernel(step.kernel);
+                    if scored != step.kernel {
+                        scored
+                    } else {
+                        paged_qsa_attn_kernel(step.kernel)
+                    }
+                };
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Wave 84: PF2/PF3 HC prefill pipeline default (`FERRITE_HC_PF2 != "0"`).
@@ -4182,5 +4399,189 @@ mod tests {
         let p8_env_pk = DecodeGraphPlan::build_exact_trunk(&cfg, 8);
         assert!(p8_env_pk.steps.iter().any(|s| s.kernel == "ferrite_w92_pk_moe_u4_lowt"));
         unsafe { std::env::remove_var("FERRITE_W92_PK_MOE_LOWT") };
+    }
+
+    #[test]
+    fn w97_paged_qsa_plans_cover_prefill_decode_and_c4_spec() {
+        let _guard = env_gate_lock();
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        let n_qsa = (0..cfg.n_layers).filter(|l| l % 4 == 3).count();
+        let n_gdn = cfg.n_layers - n_qsa;
+
+        // 1. Direct kernel-name mapping helpers cover all Wave 97 QSA & PLE kernels.
+        assert_eq!(
+            paged_qsa_attn_kernel("ferrite_attn_qsa_exact_i8"),
+            "ferrite_w97_attn_qsa_exact_i8_paged"
+        );
+        assert_eq!(
+            paged_qsa_attn_kernel("ferrite_w79c_attn_qsa_exact_i8_splitkv4"),
+            "ferrite_w97_attn_qsa_splitkv4_i8_paged"
+        );
+        assert_eq!(
+            paged_qsa_attn_kernel("ferrite_w83_attn_qsa_pair_splitkv_i8"),
+            "ferrite_w97_attn_qsa_pair_splitkv_i8_paged"
+        );
+        assert_eq!(
+            paged_qsa_attn_kernel("ferrite_w81_attn_qsa_exact_gqa8_wmma_i8"),
+            "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged"
+        );
+        assert_eq!(
+            paged_qsa_attn_kernel("ferrite_w88_attn_qsa_pair_i8_lds"),
+            "ferrite_w97_attn_qsa_pair_i8_lds_paged"
+        );
+        assert_eq!(
+            paged_qsa_attn_kernel("ferrite_w81_attn_qsa_pair_i8"),
+            "ferrite_w97_attn_qsa_pair_i8_lds_paged"
+        );
+        assert_eq!(
+            paged_qsa_attn_kernel("ferrite_w92_attn_usel_gqa8_i8"),
+            "ferrite_w97_attn_usel_gqa8_i8_paged"
+        );
+        assert_eq!(
+            paged_qsa_attn_kernel("ferrite_w92_attn_usel_fallback_pair_i8"),
+            "ferrite_w97_attn_usel_fallback_pair_i8_paged"
+        );
+        assert_eq!(
+            paged_qsa_bkey_kernel(),
+            "ferrite_w97_qsa_index_bkey_update_paged_bf16"
+        );
+        assert_eq!(
+            paged_qsa_score_kernel("ferrite_qsa_score_pages_bf16_wmma"),
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma"
+        );
+        assert_eq!(
+            paged_qsa_score_kernel("ferrite_w92_qsa_score_pages_bf16_wmma_lds_q"),
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q"
+        );
+        assert_eq!(
+            paged_qsa_score_kernel("ferrite_w92_qsa_score_pages_bf16_wmma_m64"),
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64"
+        );
+        assert_eq!(
+            paged_qsa_preferred_score_kernel(1, 2048),
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma"
+        );
+        assert_eq!(
+            paged_qsa_preferred_score_kernel(4, 8),
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma"
+        );
+
+        // 2. C = 1 prefill (T = 128 and T = 2048): keeps ferrite_ple_conv_inject_bf16,
+        //    rewrites ExactQsaAttn and kv-only ExactQsaIdxKeyOnly to paged kernels.
+        for t in [128usize, 2048] {
+            let pf_full = DecodeGraphPlan::build_exact_trunk_prefill_capture_paged(
+                &cfg, t, 0, cfg.n_layers, true, false,
+            );
+            let ple = pf_full
+                .steps
+                .iter()
+                .find(|s| s.phase == PlanPhase::ExactPleConvInject)
+                .expect("PLE conv inject");
+            assert_eq!(ple.kernel, "ferrite_ple_conv_inject_bf16", "C=1 prefill T={t} keeps non-spec PLE");
+            assert_eq!(
+                pf_full
+                    .steps
+                    .iter()
+                    .filter(|s| s.phase == PlanPhase::ExactQsaAttn
+                        && s.kernel == "ferrite_w97_attn_qsa_exact_i8_paged")
+                    .count(),
+                n_qsa,
+                "C=1 prefill T={t}: all 10 QSA layers use paged attention"
+            );
+            assert!(
+                !pf_full
+                    .steps
+                    .iter()
+                    .any(|s| s.kernel == "ferrite_attn_qsa_exact_i8"),
+                "no legacy QSA attention left in paged prefill T={t}"
+            );
+
+            // Non-final chunk with kv_only_last_layer: Layer 39 bkey update uses paged kernel.
+            let pf_kv = DecodeGraphPlan::build_exact_trunk_prefill_capture_paged(
+                &cfg, t, 0, cfg.n_layers, false, true,
+            );
+            assert_eq!(
+                pf_kv
+                    .steps
+                    .iter()
+                    .filter(|s| s.phase == PlanPhase::ExactQsaIdxKeyOnly
+                        && s.kernel == "ferrite_w97_qsa_index_bkey_update_paged_bf16")
+                    .count(),
+                1,
+                "C=1 prefill T={t} kv_only: layer 39 uses paged bkey update"
+            );
+            assert_eq!(
+                pf_kv
+                    .steps
+                    .iter()
+                    .filter(|s| s.phase == PlanPhase::ExactQsaAttn
+                        && s.kernel == "ferrite_w97_attn_qsa_exact_i8_paged")
+                    .count(),
+                n_qsa - 1
+            );
+        }
+
+        // 3. C = 1 decode spec (block_len = 8) and C = 4 batched spec (block_len = 5, 8):
+        //    batched spec PLE conv inject, 1 fused GDN spec step per GDN layer,
+        //    1 paged QSA attention step per QSA layer, 5 DFlash2 tap gathers, valid ordinals.
+        for (c, block_len) in [(1usize, 8usize), (4, 5), (4, 8)] {
+            let plan = DecodeGraphPlan::build_exact_trunk_spec_paged(
+                &cfg, c, block_len, 0, cfg.n_layers, true,
+            );
+            for (i, s) in plan.steps.iter().enumerate() {
+                assert_eq!(s.ordinal, i, "C={c} B={block_len}: sequential ordinals");
+            }
+            let ple: Vec<_> = plan
+                .steps
+                .iter()
+                .filter(|s| s.phase == PlanPhase::ExactPleConvInject)
+                .collect();
+            assert_eq!(ple.len(), 1);
+            assert_eq!(
+                ple[0].kernel,
+                "ferrite_w97_ple_conv_inject_bf16_spec_batched",
+                "C={c} B={block_len}: spec uses batched spec PLE conv inject"
+            );
+            let gdn: Vec<_> = plan
+                .steps
+                .iter()
+                .filter(|s| s.phase == PlanPhase::ExactGdnRecurrent)
+                .collect();
+            assert_eq!(gdn.len(), n_gdn, "C={c} B={block_len}: 1 fused GDN spec step per GDN layer");
+            assert!(gdn.iter().all(|s| matches!(
+                s.kernel,
+                "ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap"
+                    | "ferrite_w71_gdn_conv_recurrent_norm_gate_had_spec"
+            )));
+            assert_eq!(
+                plan.steps
+                    .iter()
+                    .filter(|s| s.phase == PlanPhase::ExactQsaAttn
+                        && s.kernel == "ferrite_w97_attn_qsa_exact_i8_paged")
+                    .count(),
+                n_qsa,
+                "C={c} B={block_len}: all 10 QSA layers use paged attention"
+            );
+            assert_eq!(
+                plan.steps
+                    .iter()
+                    .filter(|s| s.phase == PlanPhase::DflashTapGather)
+                    .count(),
+                5,
+                "C={c} B={block_len}: 5 DFlash2 tap gathers"
+            );
+            let lm = plan
+                .steps
+                .iter()
+                .find(|s| s.phase == PlanPhase::ExactLmHead)
+                .expect("LM head present");
+            if c * block_len > 16 {
+                assert_eq!(
+                    lm.kernel, "ferrite_lm_head_i8_argmax_batched_t32",
+                    "C={c} B={block_len} (T={}): T>16 uses batched_t32 LM head",
+                    c * block_len
+                );
+            }
+        }
     }
 }

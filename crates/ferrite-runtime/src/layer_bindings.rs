@@ -1861,10 +1861,21 @@ pub struct ExactScratchLayout {
     /// Wave 88: pre-folded HC PF2 `w_inj` (`[4, hc * hidden]` bf16 = 64 KiB
     /// when `T >= 512`; 256 B dummy when `T < 512`).
     pub hc_pf2_w_inj_bf16: VramSlice,
-    /// Wave 88: on-GPU stage-2 top-64 LM-head logits (`[min(T, 8), 64]` f32 = 2 KiB at `T=8`).
+    /// Wave 88 / v0.2: on-GPU stage-2 top-64 LM-head logits (`[min(T, 32), 64]` f32 = 8 KiB at `T >= 32`).
     pub lm_head_topk_logits: VramSlice,
-    /// Wave 88: on-GPU stage-2 top-64 LM-head token ids (`[min(T, 8), 64]` i32 = 2 KiB at `T=8`).
+    /// Wave 88 / v0.2: on-GPU stage-2 top-64 LM-head token ids (`[min(T, 32), 64]` i32 = 8 KiB at `T >= 32`).
     pub lm_head_topk_ids: VramSlice,
+    /// Wave 97 / v0.2: device-resident logical-to-physical QSA KV page table
+    /// (`[n_seqs, qsa_pool_pages]` u32) when [`Self::shared_qsa_pool`] is `true`;
+    /// empty (`byte_offset: 0, byte_len: 0`) in legacy per-sequence carves and
+    /// skipped by [`Self::slices`] when `byte_len == 0`.
+    pub qsa_page_table_dev: VramSlice,
+    /// Wave 97 / v0.2: `true` when QSA KV pages / scales / block-indexer keys
+    /// are carved as one shared physical pool (`ns_qsa = 1`) indexed through
+    /// [`Self::qsa_page_table_dev`]; `false` for legacy per-sequence carves.
+    pub shared_qsa_pool: bool,
+    /// Wave 97 / v0.2: total physical QSA KV pages carved in the pool.
+    pub qsa_pool_pages: usize,
     /// Wave 29A: the independent lockstep sequences of batched decode
     /// mode (1 = the chain/prefill carve; the state planes above repeat
     /// per sequence). Plain metadata — not a carved slice.
@@ -1924,8 +1935,41 @@ impl ExactScratchLayout {
         n_seqs: usize,
         qsa_max_pages: usize,
     ) -> Result<Self, HalError> {
+        Self::carve_exact_impl(carver, cfg, max_batch, n_seqs, qsa_max_pages, false)
+    }
+
+    /// Wave 97 / v0.2 — live continuous-batching carve (`C = 1..=4`) with one
+    /// SHARED dynamic physical QSA KV pool across all resident sequences:
+    /// - per-sequence recurrent / conv / PLE / indexer-tail planes repeat
+    ///   `ns = n_seqs.max(1)` times (`gdn_state_all`, `gdn_conv_state_all`,
+    ///   `ple_conv_hist_bf16`, `qsa_idx_tail_k_all`);
+    /// - QSA K/V pages, K/V scales, and block-indexer keys carve a single
+    ///   shared physical pool (`ns_qsa = 1`, `pool_pages` pages total);
+    /// - `qsa_page_table_dev` (`[ns, pool_pages]` u32) maps `(slot, logical_page)`
+    ///   to physical pool page IDs on device.
+    #[allow(clippy::too_many_arguments)]
+    pub fn carve_exact_shared_paged<C: ScratchCarver + ?Sized>(
+        carver: &mut C,
+        cfg: &Qwen4ModelConfig,
+        max_batch: usize,
+        n_seqs: usize,
+        pool_pages: usize,
+    ) -> Result<Self, HalError> {
+        Self::carve_exact_impl(carver, cfg, max_batch, n_seqs, pool_pages, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn carve_exact_impl<C: ScratchCarver + ?Sized>(
+        carver: &mut C,
+        cfg: &Qwen4ModelConfig,
+        max_batch: usize,
+        n_seqs: usize,
+        qsa_max_pages: usize,
+        shared_qsa_pool: bool,
+    ) -> Result<Self, HalError> {
         let t = max_batch.max(1);
         let ns = n_seqs.max(1);
+        let ns_qsa = if shared_qsa_pool { 1 } else { ns };
         let hidden = cfg.hidden_size;
         let hc = cfg.hc_count;
         let top_k = cfg.experts_top_k;
@@ -1960,10 +2004,10 @@ impl ExactScratchLayout {
             gdn_ssm_norm_f32: carver.carve_scratch_f32(n_gdn * EXACT_GDN_HEAD_DIM)?,
             qsa_q_w_f32: carver.carve_scratch_f32(n_qsa * head_dim)?,
             qsa_k_w_f32: carver.carve_scratch_f32(n_qsa * head_dim)?,
-            qsa_k_pages_all: carver.carve_scratch_bytes(n_qsa * ns * pages * n_kv * EXACT_QSA_PAGE_SLOTS * head_dim, 256)?,
-            qsa_v_pages_all: carver.carve_scratch_bytes(n_qsa * ns * pages * n_kv * EXACT_QSA_PAGE_SLOTS * head_dim, 256)?,
-            qsa_k_scales_all: carver.carve_scratch_f32(n_qsa * ns * pages * n_kv * EXACT_QSA_PAGE_SLOTS)?,
-            qsa_v_scales_all: carver.carve_scratch_f32(n_qsa * ns * pages * n_kv * EXACT_QSA_PAGE_SLOTS)?,
+            qsa_k_pages_all: carver.carve_scratch_bytes(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * head_dim, 256)?,
+            qsa_v_pages_all: carver.carve_scratch_bytes(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * head_dim, 256)?,
+            qsa_k_scales_all: carver.carve_scratch_f32(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS)?,
+            qsa_v_scales_all: carver.carve_scratch_f32(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS)?,
             qsa_rope_cos: carver.carve_scratch_f32(QSA_ROPE_ROWS * 32)?,
             qsa_rope_sin: carver.carve_scratch_f32(QSA_ROPE_ROWS * 32)?,
             hc_stream: carver.carve_scratch_bytes(t * hc * hidden * 2, 256)?,
@@ -2046,7 +2090,7 @@ impl ExactScratchLayout {
             hc_barrier: carver.carve_scratch_bytes(t.div_ceil(16).max(4) * 8, 8)?,
             moe_combined_f32: carver.carve_scratch_f32(t * hidden)?,
             pk_moe_barrier: carver.carve_scratch_bytes(1024, 256)?,
-            qsa_idx_blk_k_all: carver.carve_scratch_bytes(n_qsa * ns * pages * 128 * 2, 256)?,
+            qsa_idx_blk_k_all: carver.carve_scratch_bytes(n_qsa * ns_qsa * pages * 128 * 2, 256)?,
             qsa_idx_tail_k_all: carver.carve_scratch_bytes(n_qsa * ns * 16 * 128 * 2, 256)?,
             qsa_idx_qk_bf16: carver.carve_scratch_bytes(t * 640 * 2, 256)?,
             qsa_idx_q_bf16: carver.carve_scratch_bytes(t * 512 * 2, 256)?,
@@ -2101,8 +2145,18 @@ impl ExactScratchLayout {
                 if t >= 512 { 4 * (hc * hidden) * 2 } else { 256 },
                 256,
             )?,
-            lm_head_topk_logits: carver.carve_scratch_f32(t.min(8) * 64)?,
-            lm_head_topk_ids: carver.carve_scratch_bytes(t.min(8) * 64 * 4, 256)?,
+            lm_head_topk_logits: carver.carve_scratch_f32(t.min(32) * 64)?,
+            lm_head_topk_ids: carver.carve_scratch_bytes(t.min(32) * 64 * 4, 256)?,
+            qsa_page_table_dev: if shared_qsa_pool {
+                carver.carve_scratch_bytes(ns * pages * 4, 256)?
+            } else {
+                VramSlice {
+                    byte_offset: 0,
+                    byte_len: 0,
+                }
+            },
+            shared_qsa_pool,
+            qsa_pool_pages: pages,
             n_seqs: ns,
             qsa_pages: pages,
         })
@@ -2122,103 +2176,19 @@ impl ExactScratchLayout {
 
     /// Total carved bytes (aligned spans), for budget checks and tests.
     pub fn total_bytes(&self) -> usize {
-        [
-            &self.gdn_state_all,
-            &self.gdn_conv_state_all,
-            &self.gdn_conv_bias,
-            &self.gdn_a_log_f32,
-            &self.gdn_dt_bias_f32,
-            &self.gdn_ssm_norm_f32,
-            &self.qsa_q_w_f32,
-            &self.qsa_k_w_f32,
-            &self.qsa_k_pages_all,
-            &self.qsa_v_pages_all,
-            &self.qsa_k_scales_all,
-            &self.qsa_v_scales_all,
-            &self.qsa_rope_cos,
-            &self.qsa_rope_sin,
-            &self.hc_stream,
-            &self.hc_norm_bf16,
-            &self.hc_z_f32,
-            &self.hc_inj_f32,
-            &self.hc_x_bf16,
-            &self.qkv_bf16,
-            &self.gdn_conv_out,
-            &self.gdn_y_bf16,
-            &self.gdn_ab_f32,
-            &self.gdn_wy_a_bf16,
-            &self.gdn_wy_g_f32,
-            &self.gdn_wy_beta_f32,
-            &self.qsa_k_bf16,
-            &self.qsa_v_bf16,
-            &self.qsa_q_normed_bf16,
-            &self.norm_i8,
-            &self.norm_scales,
-            &self.router_ids,
-            &self.router_weights,
-            &self.slot_tok_ids,
-            &self.qsa_positions,
-            &self.qsa_slot_to_page,
-            &self.qsa_selected_pages,
-            &self.qsa_num_sel_pages,
-            &self.moe_mid_i8,
-            &self.moe_mid_scales,
-            &self.moe_mid_bf16,
-            &self.moe_slot_f32,
-            &self.shexp_gate_f32,
-            &self.shexp_down_f32,
-            &self.lm_head_logits,
-            &self.lm_head_ids,
-            &self.lm_head_i8p_bitplanes,
-            &self.lm_head_i8p_upper,
-            &self.lm_head_i8p_chunk_upper,
-            &self.lm_head_i8p_state,
-            &self.lm_head_i8p_done,
-            &self.ple_e_bf16,
-            &self.ple_e_i8,
-            &self.ple_e_scales,
-            &self.ple_k_bf16,
-            &self.ple_v_bf16,
-            &self.ple_gv_bf16,
-            &self.ple_gvn_bf16,
-            &self.ple_conv_hist_bf16,
-            &self.dfsrc_taps,
-            &self.grp_exp_ids,
-            &self.grp_counts,
-            &self.grp_tok_ids,
-            &self.grp_out_slots,
-            &self.grp_weights,
-            &self.moe_barrier,
-            &self.hc_barrier,
-            &self.moe_combined_f32,
-            &self.pk_moe_barrier,
-            &self.qsa_idx_blk_k_all,
-            &self.qsa_idx_tail_k_all,
-            &self.qsa_idx_qk_bf16,
-            &self.qsa_idx_q_bf16,
-            &self.qsa_idx_scores_f32,
-            &self.trellis_u5_decode_i8,
-            &self.qsa_sel_scratch,
-            &self.qsa_splitkv_scratch,
-            &self.hc_pf2_w_down_bf16,
-            &self.hc_pf2_w_up_bf16,
-            &self.hc_pf2_part_f32,
-            &self.hc_norm_scales_f32,
-            &self.lm_head_argmax_logits,
-            &self.lm_head_argmax_ids,
-            &self.hc_pf2_w_inj_bf16,
-            &self.lm_head_topk_logits,
-            &self.lm_head_topk_ids,
-        ]
-        .iter()
-        .map(|s| s.byte_offset + s.byte_len)
-        .max()
-        .unwrap_or(0)
+        self.slices()
+            .iter()
+            .map(|s| s.byte_offset + s.byte_len)
+            .max()
+            .unwrap_or(0)
     }
 
-    /// All 86 slices in carve order (overlap / alignment tests).
-    pub fn slices(&self) -> [&VramSlice; 86] {
-        [
+    /// All carved slices in carve order (overlap / alignment tests).
+    /// Returns 86 slices for legacy carves (`qsa_page_table_dev.byte_len == 0`)
+    /// and 87 slices for [`Self::carve_exact_shared_paged`].
+    pub fn slices(&self) -> Vec<&VramSlice> {
+        let mut out = Vec::with_capacity(87);
+        out.extend([
             &self.gdn_state_all,
             &self.gdn_conv_state_all,
             &self.gdn_conv_bias,
@@ -2305,7 +2275,11 @@ impl ExactScratchLayout {
             &self.hc_pf2_w_inj_bf16,
             &self.lm_head_topk_logits,
             &self.lm_head_topk_ids,
-        ]
+        ]);
+        if self.qsa_page_table_dev.byte_len > 0 {
+            out.push(&self.qsa_page_table_dev);
+        }
+        out
     }
 }
 
@@ -3017,8 +2991,11 @@ mod tests {
         );
         assert_eq!(l512.lm_head_argmax_logits.byte_len, 512 * 4);
         assert_eq!(l512.lm_head_argmax_ids.byte_len, 512 * 4);
-        assert_eq!(l512.lm_head_topk_logits.byte_len, 8 * 64 * 4);
-        assert_eq!(l512.lm_head_topk_ids.byte_len, 8 * 64 * 4);
+        assert_eq!(l512.lm_head_topk_logits.byte_len, 32 * 64 * 4);
+        assert_eq!(l512.lm_head_topk_ids.byte_len, 32 * 64 * 4);
+        assert!(!l512.shared_qsa_pool);
+        assert_eq!(l512.qsa_page_table_dev, VramSlice { byte_offset: 0, byte_len: 0 });
+        assert_eq!(l512.qsa_pool_pages, EXACT_QSA_MAX_PAGES);
     }
 
     #[test]
@@ -3325,6 +3302,86 @@ mod tests {
         );
         eprintln!(
             "w92: 180K win_max={win_max_180k}, 640K T=2048 total_scratch={total_gib:.3} GiB, R9700_headroom={r9700_headroom_gib:.3} GiB"
+        );
+    }
+
+    /// Wave 97 / v0.2: `carve_exact_shared_paged` with `n_seqs = 4`,
+    /// `max_batch = 2048`, and `pool_pages = 163,840` (full 655,360-token shared
+    /// context) carves 87 aligned, non-overlapping slices with a single 1x QSA
+    /// KV + block-key pool, a `[4, 163840]` u32 page table, 4x per-sequence
+    /// GDN/conv/PLE/tail state, 32-row top-64 LM-head readback scratch, and
+    /// fits comfortably under 30.5 GiB total VRAM on a 31.8 GiB R9700.
+    #[test]
+    fn exact_shared_paged_c4_640k_fits_32gib_vram() {
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        let pool_pages = 163_840usize;
+        assert_eq!(pool_pages, qsa_pages_for_max_context(EXACT_QSA_MAX_CONTEXT));
+        let mut planner = VramArenaPlanner::new(usize::MAX);
+        let layout = ExactScratchLayout::carve_exact_shared_paged(
+            &mut planner,
+            &cfg,
+            2048,
+            4,
+            pool_pages,
+        )
+        .expect("C=4 640K shared paged carve fits");
+
+        assert!(layout.shared_qsa_pool);
+        assert_eq!(layout.n_seqs, 4);
+        assert_eq!(layout.qsa_pages, pool_pages);
+        assert_eq!(layout.qsa_pool_pages, pool_pages);
+
+        let slices = layout.slices();
+        assert_eq!(slices.len(), 87, "86 standard planes + qsa_page_table_dev");
+        let mut spans: Vec<(usize, usize)> = slices
+            .iter()
+            .map(|s| (s.byte_offset, s.byte_offset + s.byte_len))
+            .collect();
+        spans.sort();
+        let mut prev_end = 0usize;
+        for (off, end) in &spans {
+            assert_eq!(off % 256, 0, "slice at {off} misaligned");
+            assert!(*end > *off, "empty slice at {off}");
+            assert!(*off >= prev_end, "overlap at {off} (previous end {prev_end})");
+            prev_end = *end;
+        }
+
+        // Shared physical QSA pool is 1x (NOT 4x).
+        assert_eq!(layout.qsa_k_pages_all.byte_len, 10 * 163_840 * 2 * 4 * 256);
+        assert_eq!(layout.qsa_v_pages_all.byte_len, 10 * 163_840 * 2 * 4 * 256);
+        assert_eq!(layout.qsa_k_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4);
+        assert_eq!(layout.qsa_v_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4);
+        assert_eq!(layout.qsa_idx_blk_k_all.byte_len, 10 * 163_840 * 128 * 2);
+        // Device page table: [4, 163_840] u32.
+        assert_eq!(layout.qsa_page_table_dev.byte_len, 4 * 163_840 * 4);
+        // Per-sequence recurrent / conv / PLE / indexer-tail planes are 4x.
+        assert_eq!(layout.gdn_state_all.byte_len, 30 * 4 * 32 * 128 * 128 * 4);
+        assert_eq!(layout.gdn_conv_state_all.byte_len, 30 * 4 * 3 * 8192 * 2);
+        assert_eq!(layout.ple_conv_hist_bf16.byte_len, 4 * 9 * 8192 * 2);
+        assert_eq!(layout.qsa_idx_tail_k_all.byte_len, 10 * 4 * 16 * 128 * 2);
+        // Windowed score buffer stays 40 MiB even at max_batch=2048, pool_pages=163_840.
+        assert_eq!(layout.qsa_idx_scores_bytes(), 40 * 1024 * 1024);
+        // Top-64 LM-head readback widened to 32 rows for C=4, block_len=8 (T=32).
+        assert_eq!(layout.lm_head_topk_logits.byte_len, 32 * 64 * 4);
+        assert_eq!(layout.lm_head_topk_ids.byte_len, 32 * 64 * 4);
+
+        let scratch_gib = layout.total_bytes() as f64 / (1u64 << 30) as f64;
+        let weights_gib = 20.04;
+        let fp16_spec_snaps_gib = 0.88;
+        let dflash2_gib = 0.15;
+        let total_vram_gib = scratch_gib + weights_gib + fp16_spec_snaps_gib + dflash2_gib;
+        let headroom_gib = 31.8 - total_vram_gib;
+        eprintln!(
+            "w97: C=4 640K shared paged scratch={} B ({scratch_gib:.3} GiB), total_vram={total_vram_gib:.3} GiB, R9700_headroom={headroom_gib:.3} GiB",
+            layout.total_bytes()
+        );
+        assert!(
+            total_vram_gib < 30.5,
+            "C=4 640K total VRAM {total_vram_gib:.3} GiB (scratch {scratch_gib:.3} GiB) >= 30.5 GiB"
+        );
+        assert!(
+            headroom_gib > 1.3,
+            "C=4 640K R9700 headroom {headroom_gib:.3} GiB <= 1.3 GiB"
         );
     }
 }

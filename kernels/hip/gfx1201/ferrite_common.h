@@ -19,6 +19,21 @@ struct alignas(64) StepControlSlot {
 static_assert(sizeof(StepControlSlot) == 64, "StepControlSlot must be 64 bytes");
 static_assert(alignof(StepControlSlot) == 64, "StepControlSlot must be 64-byte aligned");
 
+static constexpr uint32_t FERRITE_CTRL_FLAG_SLOT_MAP = 0x10000u;
+
+// Map active batch index (0..3) to physical persistent state slot (0..3).
+// When FERRITE_CTRL_FLAG_SLOT_MAP is clear (legacy callers), returns batch_idx.
+__device__ __forceinline__ uint32_t ferrite_ctrl_slot_id(
+    const StepControlSlot* __restrict__ ctrl,
+    uint32_t batch_idx)
+{
+    uint32_t f = ctrl ? ctrl->flags : 0u;
+    if (f & FERRITE_CTRL_FLAG_SLOT_MAP) {
+        return (f >> (batch_idx * 4u)) & 0xFu;
+    }
+    return batch_idx;
+}
+
 static constexpr uint32_t FERRITE_TRELLIS_A = 0x00B5297Bu;
 static constexpr uint32_t FERRITE_TRELLIS_B = 0x2545F491u;
 static constexpr float FERRITE_W4NL_SCALE2 = 0.0001220703125f; // 2^-13

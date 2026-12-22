@@ -155,7 +155,10 @@ void ferrite_ple_gate_bf16(
     uint16_t* __restrict__ gv_bf16,          // [T, PLE_HN] out
     uint16_t* __restrict__ gvn_bf16          // [T, PLE_HN] out
 ) {
-    __shared__ __align__(16) float s_buf[16];
+    // 32 floats (128 B): [0..7]=ss_k, [8..15]=ss_q, [16..23]=dot, [24..31]=ss_gv.
+    // Disjoint slots per reduction phase eliminate cross-wave WAR hazards
+    // without extra barriers.
+    __shared__ __align__(16) float s_buf[32];
     const uint32_t t = blockIdx.x;
     const uint32_t s = blockIdx.y;
     const uint32_t tid = threadIdx.x;
@@ -212,10 +215,10 @@ void ferrite_ple_gate_bf16(
         dot = fmaf(a, b, dot);
     }
     dot = ple_dpp_reduce_sum(dot);
-    if (lane == 0u) s_buf[wave] = dot;
+    if (lane == 0u) s_buf[16u + wave] = dot;
     __syncthreads();
 
-    float sv2 = s_buf[lane & 7u];
+    float sv2 = s_buf[16u + (lane & 7u)];
     sv2 += ple_dpp_xor4_f(sv2);
     sv2 += ple_dpp_xor2_f(sv2);
     sv2 += ple_dpp_xor1_f(sv2);
@@ -236,11 +239,11 @@ void ferrite_ple_gate_bf16(
         ss_gv = fmaf(f, f, ss_gv);
     }
     ss_gv = ple_dpp_reduce_sum(ss_gv);
-    if (lane == 0u) s_buf[wave] = ss_gv;
+    if (lane == 0u) s_buf[24u + wave] = ss_gv;
     *reinterpret_cast<uint4*>(gv_bf16 + row) = *reinterpret_cast<const uint4*>(gv);
     __syncthreads();
 
-    float sv3 = s_buf[lane & 7u];
+    float sv3 = s_buf[24u + (lane & 7u)];
     sv3 += ple_dpp_xor4_f(sv3);
     sv3 += ple_dpp_xor2_f(sv3);
     sv3 += ple_dpp_xor1_f(sv3);
@@ -646,5 +649,112 @@ void ferrite_w68c_ple_conv_inject_bf16_multiseq_pre(
     #pragma unroll
     for (uint32_t i = 0u; i < PLE_HIST; ++i) {
         hist[hist_off + (uint64_t)i * PLE_HN + ch] = ferrite_f32_to_bf16(r[i]);
+    }
+}
+
+// ============================================================================
+// Wave 97 — Slot-mapped batched speculative PLE conv+inject with inline
+// pre-step history snapshot (`ple_pre`).
+// Grid: (1, 32, C), Block: 256.
+// Maps active `batch_idx = blockIdx.z` -> physical slot via `ctrl->flags`,
+// copies the pre-step 9-slot history to `ple_pre[slot]` (when non-null), runs
+// bit-exact `ferrite_ple_conv_inject_bf16` math over `t = 0..t_len-1` on rows
+// `batch_idx * seq_tok_stride + t`, and writes the rolled history back to
+// `hist[slot]`.
+// ============================================================================
+extern "C" __global__ __launch_bounds__(256)
+void ferrite_w97_ple_conv_inject_bf16_spec_batched(
+    const uint16_t* __restrict__ gv_bf16,     // [C * t_stride, PLE_HN]
+    const uint16_t* __restrict__ gvn_bf16,    // [C * t_stride, PLE_HN]
+    const uint16_t* __restrict__ conv_w,      // [PLE_HN * PLE_CONV_WIDTH] bf16
+    uint16_t* __restrict__ hist,              // [carved_ns, PLE_HIST, PLE_HN]
+    uint16_t* __restrict__ ple_pre,           // [carved_ns, PLE_HIST, PLE_HN] or nullptr
+    uint16_t* __restrict__ h_bf16,            // [C * t_stride, PLE_HN] updated in place
+    const StepControlSlot* __restrict__ ctrl, // batch_tokens (1..=8) + flags slot map
+    uint64_t hist_row,                        // PLE_HIST * PLE_HN
+    uint64_t seq_tok_stride                   // t_stride (block_len)
+) {
+    const uint32_t ch = blockIdx.y * 256u + threadIdx.x;
+    const uint32_t batch_idx = blockIdx.z;
+    const uint32_t slot = ferrite_ctrl_slot_id(ctrl, batch_idx);
+    const uint32_t t_len = ctrl ? min(ctrl->batch_tokens, 8u) : 0u;
+    const uint64_t hist_off = static_cast<uint64_t>(slot) * hist_row;
+    const uint64_t tok_base = static_cast<uint64_t>(batch_idx) * seq_tok_stride;
+
+    const uint2 wraw = *reinterpret_cast<const uint2*>(conv_w + ch * PLE_CONV_WIDTH);
+    const float cw0 = ferrite_bf16_to_f32((uint16_t)(wraw.x & 0xFFFFu));
+    const float cw1 = ferrite_bf16_to_f32((uint16_t)(wraw.x >> 16u));
+    const float cw2 = ferrite_bf16_to_f32((uint16_t)(wraw.y & 0xFFFFu));
+    const float cw3 = ferrite_bf16_to_f32((uint16_t)(wraw.y >> 16u));
+
+    float r[PLE_HIST];
+    #pragma unroll
+    for (uint32_t i = 0u; i < PLE_HIST; ++i) {
+        const uint64_t idx = hist_off + static_cast<uint64_t>(i) * PLE_HN + ch;
+        const uint16_t hraw = hist[idx];
+        if (ple_pre != nullptr) {
+            ple_pre[idx] = hraw;
+        }
+        r[i] = ferrite_bf16_to_f32(hraw);
+    }
+
+    uint32_t t = 0u;
+    for (; t + 3u < t_len; t += 4u) {
+        const uint64_t g0 = (tok_base + t + 0u) * PLE_HN + ch;
+        const uint64_t g1 = (tok_base + t + 1u) * PLE_HN + ch;
+        const uint64_t g2 = (tok_base + t + 2u) * PLE_HN + ch;
+        const uint64_t g3 = (tok_base + t + 3u) * PLE_HN + ch;
+
+        const float gvn0 = ferrite_bf16_to_f32(gvn_bf16[g0]);
+        const float gvn1 = ferrite_bf16_to_f32(gvn_bf16[g1]);
+        const float gvn2 = ferrite_bf16_to_f32(gvn_bf16[g2]);
+        const float gvn3 = ferrite_bf16_to_f32(gvn_bf16[g3]);
+
+        const float gv0 = ferrite_bf16_to_f32(gv_bf16[g0]);
+        const float gv1 = ferrite_bf16_to_f32(gv_bf16[g1]);
+        const float gv2 = ferrite_bf16_to_f32(gv_bf16[g2]);
+        const float gv3 = ferrite_bf16_to_f32(gv_bf16[g3]);
+
+        const float h0 = ferrite_bf16_to_f32(h_bf16[g0]);
+        const float h1 = ferrite_bf16_to_f32(h_bf16[g1]);
+        const float h2 = ferrite_bf16_to_f32(h_bf16[g2]);
+        const float h3 = ferrite_bf16_to_f32(h_bf16[g3]);
+
+        const float acc0 = fmaf(r[6], cw2, fmaf(r[3], cw1, fmaf(r[0], cw0, gvn0 * cw3)));
+        const float acc1 = fmaf(r[7], cw2, fmaf(r[4], cw1, fmaf(r[1], cw0, gvn1 * cw3)));
+        const float acc2 = fmaf(r[8], cw2, fmaf(r[5], cw1, fmaf(r[2], cw0, gvn2 * cw3)));
+        const float acc3 = fmaf(gvn0, cw2, fmaf(r[6], cw1, fmaf(r[3], cw0, gvn3 * cw3)));
+
+        const float s0 = acc0 / (1.0f + expf(-acc0));
+        const float s1 = acc1 / (1.0f + expf(-acc1));
+        const float s2 = acc2 / (1.0f + expf(-acc2));
+        const float s3 = acc3 / (1.0f + expf(-acc3));
+
+        h_bf16[g0] = ferrite_f32_to_bf16(h0 + ferrite_bf16_to_f32(ferrite_f32_to_bf16(gv0 + s0)));
+        h_bf16[g1] = ferrite_f32_to_bf16(h1 + ferrite_bf16_to_f32(ferrite_f32_to_bf16(gv1 + s1)));
+        h_bf16[g2] = ferrite_f32_to_bf16(h2 + ferrite_bf16_to_f32(ferrite_f32_to_bf16(gv2 + s2)));
+        h_bf16[g3] = ferrite_f32_to_bf16(h3 + ferrite_bf16_to_f32(ferrite_f32_to_bf16(gv3 + s3)));
+
+        r[0] = r[4]; r[1] = r[5]; r[2] = r[6]; r[3] = r[7]; r[4] = r[8];
+        r[5] = gvn0; r[6] = gvn1; r[7] = gvn2; r[8] = gvn3;
+    }
+
+    for (; t < t_len; ++t) {
+        const uint64_t grow = (tok_base + t) * PLE_HN + ch;
+        const float gvn = ferrite_bf16_to_f32(gvn_bf16[grow]);
+        const float gv = ferrite_bf16_to_f32(gv_bf16[grow]);
+        const float old = ferrite_bf16_to_f32(h_bf16[grow]);
+        const float acc = fmaf(r[6], cw2, fmaf(r[3], cw1, fmaf(r[0], cw0, gvn * cw3)));
+        const float silu = acc / (1.0f + expf(-acc));
+        const uint16_t out = ferrite_f32_to_bf16(gv + silu);
+        h_bf16[grow] = ferrite_f32_to_bf16(old + ferrite_bf16_to_f32(out));
+        #pragma unroll
+        for (uint32_t i = 0u; i + 1u < PLE_HIST; ++i) r[i] = r[i + 1u];
+        r[PLE_HIST - 1u] = gvn;
+    }
+
+    #pragma unroll
+    for (uint32_t i = 0u; i < PLE_HIST; ++i) {
+        hist[hist_off + static_cast<uint64_t>(i) * PLE_HN + ch] = ferrite_f32_to_bf16(r[i]);
     }
 }

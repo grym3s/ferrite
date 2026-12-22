@@ -114,13 +114,14 @@ __device__ __forceinline__ void ferrite_w55_build_groups_body(
     }
     __syncthreads();
     uint32_t wbase = 0u;
+    uint32_t total_groups = 0u;
     #pragma unroll
     for (uint32_t k = 0u; k < 8u; ++k) {
         const uint32_t v = reinterpret_cast<uint32_t*>(s_part)[k];
         if (k < wave) wbase += v;
+        total_groups += v;
     }
     const uint32_t g_base = wbase + incl - ntiles;
-    const uint32_t total_groups = reinterpret_cast<uint32_t*>(s_part)[7];  // grand total (wave 7, lane 31)
 
     // Zero the counts of every trailing group (all threads; expert ranges and
     // the tail range are disjoint, so no location is written twice).
@@ -229,10 +230,20 @@ void ferrite_moe_build_groups_m16_t32(
         grp_counts, grp_tok_ids, grp_out_slots, grp_weights, n_tokens, max_groups);
 }
 
-// Wave 81: O(n_slots / 256) wave-segmented exact counting-sort group builder
-// (restored from Wave 81 asm): 8 waves each scan [wave*n_tokens, (wave+1)*n_tokens),
-// atomicAdd into s_wcnt[wave][exp], exclusive prefix sum over waves per expert,
-// wave-level LDS conflict resolution for exact deterministic slot rank.
+// Wave 81: O(n_slots / 256) wave-segmented exact counting-sort group builder:
+// 8 waves each scan [wave*n_tokens, (wave+1)*n_tokens), atomicAdd into
+// s_wcnt[wave][exp], exclusive prefix sum over waves per expert, pure-register
+// Wave32 readfirstlane + ballot rank assignment (zero s_min_lane LDS, zero
+// cross-lane LDS atomics, exact deterministic increasing slot order).
+__device__ __forceinline__ void ferrite_w82_wg_lds_barrier() {
+    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
+    __builtin_amdgcn_s_barrier();
+    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void ferrite_w81_moe_build_groups_m16_fast(
     const int32_t* __restrict__ router_ids,
@@ -250,16 +261,14 @@ void ferrite_w81_moe_build_groups_m16_fast(
     const uint32_t wave = tid >> 5;     // 0..7
 
     __shared__ uint32_t s_wcnt[8u * 256u];      // 8 KiB
-    __shared__ uint32_t s_min_lane[8u * 256u];  // 8 KiB
     __shared__ uint32_t s_gbase[256u];          // 1 KiB
     __shared__ uint32_t s_part[8u];             // 32 B
 
     #pragma unroll
     for (uint32_t w = 0u; w < 8u; ++w) {
         s_wcnt[w * 256u + tid] = 0u;
-        s_min_lane[w * 256u + tid] = 32u;
     }
-    __syncthreads();
+    ferrite_w82_wg_lds_barrier();
 
     const uint32_t w_base = wave * n_tokens;
     for (uint32_t s = lane; s < n_tokens; s += 32u) {
@@ -268,7 +277,7 @@ void ferrite_w81_moe_build_groups_m16_fast(
             atomicAdd(&s_wcnt[wave * 256u + exp_id], 1u);
         }
     }
-    __syncthreads();
+    ferrite_w82_wg_lds_barrier();
 
     uint32_t total = 0u;
     #pragma unroll
@@ -288,20 +297,18 @@ void ferrite_w81_moe_build_groups_m16_fast(
     if (lane == 31u) {
         s_part[wave] = incl;
     }
-    __syncthreads();
+    ferrite_w82_wg_lds_barrier();
 
     uint32_t wbase = 0u;
+    uint32_t total_groups = 0u;
     #pragma unroll
     for (uint32_t k = 0u; k < 8u; ++k) {
         const uint32_t v = s_part[k];
         if (k < wave) wbase += v;
+        total_groups += v;
     }
     const uint32_t g_base = wbase + incl - ntiles;
     s_gbase[tid] = g_base;
-
-    uint32_t total_groups = 0u;
-    #pragma unroll
-    for (uint32_t k = 0u; k < 8u; ++k) total_groups += s_part[k];
 
     uint32_t rem = total;
     for (uint32_t t = 0u; t < ntiles; ++t) {
@@ -311,9 +318,10 @@ void ferrite_w81_moe_build_groups_m16_fast(
         rem -= 16u;
     }
     for (uint32_t g = total_groups + tid; g < max_groups; g += 256u) {
+        grp_exp_ids[g] = 0u;
         grp_counts[g] = 0u;
     }
-    __syncthreads();
+    ferrite_w82_wg_lds_barrier();
 
     for (uint32_t base = 0u; base < n_tokens; base += 32u) {
         const uint32_t s = base + lane;
@@ -323,17 +331,28 @@ void ferrite_w81_moe_build_groups_m16_fast(
         bool active = valid;
         uint32_t rank = 0u;
         while (active) {
-            atomicMin(&s_min_lane[wave * 256u + exp_id], lane);
-            __builtin_amdgcn_wave_barrier();
-            const bool winner = (s_min_lane[wave * 256u + exp_id] == lane);
-            __builtin_amdgcn_wave_barrier();
-            if (winner) {
-                s_min_lane[wave * 256u + exp_id] = 32u;
-                rank = s_wcnt[wave * 256u + exp_id];
-                s_wcnt[wave * 256u + exp_id] = rank + 1u;
+            const uint32_t cur_exp = __builtin_amdgcn_readfirstlane(exp_id);
+            const bool match = (exp_id == cur_exp);
+            const uint32_t mask = __builtin_amdgcn_ballot_w32(match);
+            if (match) {
+                const uint32_t lane_mask = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+                const uint32_t local_rank = __popc(mask & lane_mask);
+                const uint32_t count = __popc(mask);
+                const uint32_t first_lane = static_cast<uint32_t>(__builtin_ctz(mask));
+                uint32_t base_rank = 0u;
+                if (local_rank == 0u) {
+                    const uint32_t idx = wave * 256u + cur_exp;
+                    base_rank = s_wcnt[idx];
+                    s_wcnt[idx] = base_rank + count;
+                }
+                base_rank = __builtin_amdgcn_readlane(base_rank, first_lane);
+                rank = base_rank + local_rank;
                 active = false;
             }
         }
+#if defined(__GFX12__)
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
         if (valid) {
             const uint32_t dst = s_gbase[exp_id] * 16u + rank;
             grp_tok_ids[dst] = slot >> 3;
@@ -347,14 +366,8 @@ void ferrite_w81_moe_build_groups_m16_fast(
 // for M=64 wide-prefill MoE groups (up to 64 slots per group, NT=4 x 16-row
 // WMMA tiles per TrellisU4 weight decode). Same 9-arg ABI and exact increasing
 // slot order per expert as ferrite_w81_moe_build_groups_m16_fast, using LDS-only
-// workgroup/wave barriers and addrspace(3) LDS conflict resolution (0 flat_*
+// workgroup barriers and pure-register Wave32 ballot rank assignment (0 flat_*
 // instructions, 0 B private segment, 0 spills).
-__device__ __forceinline__ void ferrite_w82_wg_lds_barrier() {
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
-    __builtin_amdgcn_s_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
-}
-
 extern "C" __global__ __launch_bounds__(256)
 void ferrite_w82_moe_build_groups_m64_fast(
     const int32_t* __restrict__ router_ids,
@@ -372,14 +385,12 @@ void ferrite_w82_moe_build_groups_m64_fast(
     const uint32_t wave = tid >> 5;     // 0..7
 
     __shared__ uint32_t s_wcnt[8u * 256u];      // 8 KiB
-    __shared__ uint32_t s_min_lane[8u * 256u];  // 8 KiB
     __shared__ uint32_t s_gbase[256u];          // 1 KiB
     __shared__ uint32_t s_part[8u];             // 32 B
 
     #pragma unroll
     for (uint32_t w = 0u; w < 8u; ++w) {
         s_wcnt[w * 256u + tid] = 0u;
-        s_min_lane[w * 256u + tid] = 32u;
     }
     ferrite_w82_wg_lds_barrier();
 
@@ -413,17 +424,15 @@ void ferrite_w82_moe_build_groups_m64_fast(
     ferrite_w82_wg_lds_barrier();
 
     uint32_t wbase = 0u;
+    uint32_t total_groups = 0u;
     #pragma unroll
     for (uint32_t k = 0u; k < 8u; ++k) {
         const uint32_t v = s_part[k];
         if (k < wave) wbase += v;
+        total_groups += v;
     }
     const uint32_t g_base = wbase + incl - ntiles;
     s_gbase[tid] = g_base;
-
-    uint32_t total_groups = 0u;
-    #pragma unroll
-    for (uint32_t k = 0u; k < 8u; ++k) total_groups += s_part[k];
 
     uint32_t rem = total;
     for (uint32_t t = 0u; t < ntiles; ++t) {
@@ -446,18 +455,28 @@ void ferrite_w82_moe_build_groups_m64_fast(
         bool active = valid;
         uint32_t rank = 0u;
         while (active) {
-            const uint32_t idx = wave * 256u + exp_id;
-            atomicMin(&s_min_lane[idx], lane);
-            __builtin_amdgcn_wave_barrier();
-            const bool winner = (s_min_lane[idx] == lane);
-            __builtin_amdgcn_wave_barrier();
-            if (winner) {
-                s_min_lane[idx] = 32u;
-                rank = s_wcnt[idx];
-                s_wcnt[idx] = rank + 1u;
+            const uint32_t cur_exp = __builtin_amdgcn_readfirstlane(exp_id);
+            const bool match = (exp_id == cur_exp);
+            const uint32_t mask = __builtin_amdgcn_ballot_w32(match);
+            if (match) {
+                const uint32_t lane_mask = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+                const uint32_t local_rank = __popc(mask & lane_mask);
+                const uint32_t count = __popc(mask);
+                const uint32_t first_lane = static_cast<uint32_t>(__builtin_ctz(mask));
+                uint32_t base_rank = 0u;
+                if (local_rank == 0u) {
+                    const uint32_t idx = wave * 256u + cur_exp;
+                    base_rank = s_wcnt[idx];
+                    s_wcnt[idx] = base_rank + count;
+                }
+                base_rank = __builtin_amdgcn_readlane(base_rank, first_lane);
+                rank = base_rank + local_rank;
                 active = false;
             }
         }
+#if defined(__GFX12__)
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
         if (valid) {
             const uint32_t dst = s_gbase[exp_id] * 64u + rank;
             grp_tok_ids[dst] = slot >> 3;

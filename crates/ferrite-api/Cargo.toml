@@ -14,6 +14,7 @@ thiserror.workspace = true
 # `--live-gpu` additionally names the HAL HIP runtime + gfx1201 selector
 # (still zero-HTTP, ADR 0004 device isolation).
 ferrite-hal = { path = "../ferrite-hal" }
+ferrite-kv = { path = "../ferrite-kv" }
 ferrite-runtime = { path = "../ferrite-runtime" }
 ferrite-weights = { path = "../ferrite-weights" }
 # Signal doorbell for the `ferrited` daemon (SIGINT/SIGTERM); same pattern as

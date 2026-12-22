@@ -11,6 +11,7 @@
 #   FERRITE_PORT                HTTP listen port (default: 8012)
 #   FERRITE_SOCKET              ferrited Unix domain socket path (default: /tmp/ferrited.sock)
 #   FERRITE_MAX_CONTEXT         Max context / QSA KV pool tokens (default: 655360)
+#   FERRITE_MAX_SEQS            Max concurrent live sequences, 1..=4 (default: 4)
 #   FERRITE_SERVE_MAX_TOKENS    Per-request decode budget (default: 32768)
 #   FERRITE_PREFIX_KV_RAM_GIB   Host-RAM QSA KV prefix swap budget in GiB (default: 16)
 #   FERRITE_BUILD               Set to 1 to force cargo release rebuild before launch
@@ -45,6 +46,7 @@ Optional:
   FERRITE_PORT                HTTP bind port (default: 8012)
   FERRITE_SOCKET              Unix domain socket path (default: /tmp/ferrited.sock)
   FERRITE_MAX_CONTEXT         Max context tokens (default: 655360)
+  FERRITE_MAX_SEQS            Max concurrent live sequences, 1..=4 (default: 4)
   FERRITE_SERVE_MAX_TOKENS    Max generated tokens per request (default: 32768)
   FERRITE_PREFIX_KV_RAM_GIB   Host-RAM prefix KV swap GiB (default: 16)
   FERRITE_BUILD               Set to 1 to rebuild release binaries before starting
@@ -77,6 +79,7 @@ export FERRITE_HOST="${FERRITE_HOST:-127.0.0.1}"
 export FERRITE_PORT="${FERRITE_PORT:-8012}"
 export FERRITE_SOCKET="${FERRITE_SOCKET:-/tmp/ferrited.sock}"
 export FERRITE_MAX_CONTEXT="${FERRITE_MAX_CONTEXT:-655360}"
+export FERRITE_MAX_SEQS="${FERRITE_MAX_SEQS:-4}"
 export FERRITE_SERVE_MAX_TOKENS="${FERRITE_SERVE_MAX_TOKENS:-32768}"
 export FERRITE_PREFIX_KV_RAM_GIB="${FERRITE_PREFIX_KV_RAM_GIB:-16}"
 

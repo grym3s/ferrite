@@ -2996,3 +2996,578 @@ void ferrite_w92_qsa_score_pages_bf16_wmma_m64(
         }
     }
 }
+
+// ============================================================================
+// Wave 97 — Dynamic Paged Shared-Pool QSA Block Indexer Kernels
+//
+// Maps per-slot logical block IDs through `page_table[slot, logical_blk]`
+// into a shared physical `blk_k_bf16[pool_pages, 128]` pool while preserving
+// logical RoPE positions and logical score columns.
+// ============================================================================
+namespace {
+
+__device__ __forceinline__ void qsa_emit_block_key_paged(
+    uint32_t d,
+    uint32_t wave,
+    uint32_t lane,
+    uint32_t logical_page,
+    uint32_t phys_page,
+    float k0,
+    float k1,
+    float k2,
+    float k3,
+    float w_gain,
+    float eps,
+    const float* __restrict__ rope_cos,
+    const float* __restrict__ rope_sin,
+    float rope_theta,
+    float* s_wave_ss,
+    float* s_norm,
+    uint16_t* __restrict__ blk_k_bf16
+) {
+    const float pooled = ferrite_bf16_to_f32(ferrite_f32_to_bf16(0.25f * (k0 + k1 + k2 + k3)));
+    const float w_ss = wave32_reduce_sum(pooled * pooled);
+    if (lane == 0u) s_wave_ss[wave] = w_ss;
+    ferrite_qsa_lds_barrier();
+    const float total_ss = s_wave_ss[0] + s_wave_ss[1] + s_wave_ss[2] + s_wave_ss[3];
+    const float inv_rms = rsqrtf(total_ss * (1.0f / 128.0f) + eps);
+    const float normed = ferrite_bf16_to_f32(ferrite_f32_to_bf16(pooled * inv_rms * w_gain));
+    s_norm[d] = normed;
+    ferrite_qsa_lds_barrier();
+
+    float out_val = normed;
+    if (d < 64u) {
+        const uint32_t pair = d & 31u;
+        float c, s;
+        qsa_idx_rope_cs(pair, logical_page * 4u, rope_cos, rope_sin, rope_theta, c, s);
+        if (d < 32u) {
+            out_val = normed * c - s_norm[d + 32u] * s;
+        } else {
+            out_val = s_norm[d - 32u] * s + normed * c;
+        }
+    }
+    blk_k_bf16[static_cast<uint64_t>(phys_page) * kQsaIdxHeadDim + d] =
+        ferrite_f32_to_bf16(out_val);
+    ferrite_qsa_lds_barrier();
+}
+
+} // namespace
+
+// Paged block-key update supporting both single-block sequential C=1..=4
+// (`grid = (1, C, 1)`) and multi-block wide prefill (`grid = (ceil(T/4)+1, C, 1)`).
+extern "C" __global__ __launch_bounds__(128)
+void ferrite_w97_qsa_index_bkey_update_paged_bf16(
+    const uint16_t* __restrict__ qk_bf16,      // [C * n_tokens_per_seq, 640]
+    const uint16_t* __restrict__ k_norm_bf16,  // [128]
+    const float* __restrict__ rope_cos,        // [4096, 32]
+    const float* __restrict__ rope_sin,        // [4096, 32]
+    const uint32_t* __restrict__ positions,    // [C * n_tokens_per_seq]
+    uint16_t* __restrict__ tail_k_all,         // [carved_ns, 16, 128]
+    uint16_t* __restrict__ blk_k_bf16,         // [pool_pages, 128] shared physical pool
+    const uint32_t* __restrict__ page_table,   // [carved_ns, pt_stride]
+    const StepControlSlot* __restrict__ ctrl,  // slot map in ctrl->flags
+    uint32_t pt_stride,
+    uint32_t n_tokens_per_seq,
+    uint32_t max_pages,
+    float rope_theta,
+    float eps
+) {
+    const uint32_t d = threadIdx.x; // 0..127
+    const uint32_t wave = d >> 5;   // 0..3
+    const uint32_t lane = d & 31u;
+    const uint32_t batch_idx = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t slot = __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, batch_idx));
+    const uint64_t tok_base = static_cast<uint64_t>(batch_idx) * n_tokens_per_seq;
+    const uint16_t* __restrict__ qk_s = qk_bf16 + tok_base * kQsaIdxQkWidth;
+    const uint32_t* __restrict__ pos_s = positions + tok_base;
+    uint16_t* __restrict__ tail_k_bf16 = tail_k_all + static_cast<uint64_t>(slot) * (16u * kQsaIdxHeadDim);
+    const uint32_t* __restrict__ pt = page_table + static_cast<uint64_t>(slot) * pt_stride;
+    const float w_gain = 1.0f + ferrite_bf16_to_f32(k_norm_bf16[d]);
+
+    __shared__ float s_wave_ss[4];
+    __shared__ float s_norm[128];
+
+    if (gridDim.x == 1u) {
+        for (uint32_t t = 0u; t < n_tokens_per_seq; ++t) {
+            const uint32_t pos = __builtin_amdgcn_readfirstlane(pos_s[t]);
+            const uint32_t ring_slot = pos & 15u;
+            const uint16_t rk = qk_s[static_cast<uint64_t>(t) * kQsaIdxQkWidth + 512u + d];
+            tail_k_bf16[ring_slot * kQsaIdxHeadDim + d] = rk;
+
+            if ((pos & 3u) == 3u) {
+                const uint32_t blk = pos >> 2;
+                const uint32_t phys_blk = (blk < pt_stride)
+                    ? __builtin_amdgcn_readfirstlane(pt[blk])
+                    : max_pages;
+                if (phys_blk < max_pages) {
+                    const uint32_t s0 = (pos - 3u) & 15u;
+                    const uint32_t s1 = (pos - 2u) & 15u;
+                    const uint32_t s2 = (pos - 1u) & 15u;
+                    const float k0 = ferrite_bf16_to_f32(tail_k_bf16[s0 * kQsaIdxHeadDim + d]);
+                    const float k1 = ferrite_bf16_to_f32(tail_k_bf16[s1 * kQsaIdxHeadDim + d]);
+                    const float k2 = ferrite_bf16_to_f32(tail_k_bf16[s2 * kQsaIdxHeadDim + d]);
+                    const float k3 = ferrite_bf16_to_f32(rk);
+                    qsa_emit_block_key_paged(
+                        d, wave, lane, blk, phys_blk, k0, k1, k2, k3, w_gain, eps,
+                        rope_cos, rope_sin, rope_theta, s_wave_ss, s_norm, blk_k_bf16);
+                }
+            }
+        }
+        return;
+    }
+
+    const uint32_t b = blockIdx.x;
+    const uint32_t t_start = b * 4u;
+    if (t_start < n_tokens_per_seq) {
+        const uint32_t t_end = min(t_start + 4u, n_tokens_per_seq);
+        auto load_prev_k = [&](uint32_t t, uint32_t pos, uint32_t j) -> float {
+            const uint32_t target_pos = pos - j;
+            uint16_t raw;
+            if (t >= j && __builtin_amdgcn_readfirstlane(pos_s[t - j]) == target_pos) {
+                raw = qk_s[static_cast<uint64_t>(t - j) * kQsaIdxQkWidth + 512u + d];
+            } else {
+                raw = tail_k_bf16[(target_pos & 15u) * kQsaIdxHeadDim + d];
+            }
+            return ferrite_bf16_to_f32(raw);
+        };
+        for (uint32_t t = t_start; t < t_end; ++t) {
+            const uint32_t pos = __builtin_amdgcn_readfirstlane(pos_s[t]);
+            if ((pos & 3u) == 3u) {
+                const uint32_t blk = pos >> 2;
+                const uint32_t phys_blk = (blk < pt_stride)
+                    ? __builtin_amdgcn_readfirstlane(pt[blk])
+                    : max_pages;
+                if (phys_blk < max_pages) {
+                    const float k0 = load_prev_k(t, pos, 3u);
+                    const float k1 = load_prev_k(t, pos, 2u);
+                    const float k2 = load_prev_k(t, pos, 1u);
+                    const float k3 = ferrite_bf16_to_f32(
+                        qk_s[static_cast<uint64_t>(t) * kQsaIdxQkWidth + 512u + d]);
+                    qsa_emit_block_key_paged(
+                        d, wave, lane, blk, phys_blk, k0, k1, k2, k3, w_gain, eps,
+                        rope_cos, rope_sin, rope_theta, s_wave_ss, s_norm, blk_k_bf16);
+                }
+            }
+        }
+    }
+
+    if (b == 0u && n_tokens_per_seq > 0u) {
+        const uint32_t k_tail = min(n_tokens_per_seq, 16u);
+        const uint32_t t0_tail = n_tokens_per_seq - k_tail;
+        for (uint32_t t = t0_tail; t < n_tokens_per_seq; ++t) {
+            const uint32_t pos = __builtin_amdgcn_readfirstlane(pos_s[t]);
+            tail_k_bf16[(pos & 15u) * kQsaIdxHeadDim + d] =
+                qk_s[static_cast<uint64_t>(t) * kQsaIdxQkWidth + 512u + d];
+        }
+    }
+}
+
+// Paged register-Q BF16 WMMA page scorer supporting C=1..=4 via grid.z = C.
+// Grid: (gx, ceil(tok_per_seq / 16), C), Block: 128 (4 Wave32s).
+extern "C" __global__ __launch_bounds__(128)
+void ferrite_w97_qsa_score_pages_paged_bf16_wmma(
+    const uint16_t* __restrict__ q_bf16,      // [C * tok_per_seq, 4, 128]
+    const uint16_t* __restrict__ blk_k_bf16,  // [pool_pages, 128]
+    const uint32_t* __restrict__ positions,   // [C * tok_per_seq]
+    float* __restrict__ scores_f32,           // [C * tok_per_seq, max_pages]
+    const uint32_t* __restrict__ page_table,  // [carved_ns, pt_stride]
+    const StepControlSlot* __restrict__ ctrl, // slot map in ctrl->flags
+    uint32_t pt_stride,
+    uint32_t max_pages,
+    uint32_t tok_per_seq,
+    uint32_t tpw
+) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5;   // 0..3
+    const uint32_t col = lane & 15u;          // 0..15
+    const uint32_t half = lane >> 4;          // 0..1
+    const uint32_t m0 = blockIdx.y * 16u;
+    if (tok_per_seq == 0u || m0 >= tok_per_seq) return;
+
+    const uint32_t batch_idx = __builtin_amdgcn_readfirstlane(blockIdx.z);
+    const uint32_t slot = __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, batch_idx));
+    const uint32_t* __restrict__ pt = page_table + static_cast<uint64_t>(slot) * pt_stride;
+    const uint64_t tok_base = static_cast<uint64_t>(batch_idx) * tok_per_seq;
+
+    const uint32_t wb0 = (blockIdx.x * 4u + wave) * tpw * 16u;
+    const uint32_t pos_hi = __builtin_amdgcn_readfirstlane(positions[tok_base + tok_per_seq - 1u]);
+    const uint32_t seq_n_complete = min((pos_hi + 1u) >> 2, max_pages);
+    if (wb0 >= seq_n_complete) return;
+
+    const uint32_t row = m0 + col;
+    const bool live = (row < tok_per_seq);
+    uint32_t my_nc = live ? ((positions[tok_base + row] + 1u) >> 2) : 0u;
+    if (my_nc > max_pages) my_nc = max_pages;
+
+    uint32_t tile_nc = my_nc;
+    tile_nc = max(tile_nc, __shfl_xor(tile_nc, 16, 32));
+    tile_nc = max(tile_nc, __shfl_xor(tile_nc, 8, 32));
+    tile_nc = max(tile_nc, __shfl_xor(tile_nc, 4, 32));
+    tile_nc = max(tile_nc, __shfl_xor(tile_nc, 2, 32));
+    tile_nc = max(tile_nc, __shfl_xor(tile_nc, 1, 32));
+    tile_nc = __builtin_amdgcn_readfirstlane(tile_nc);
+    if (wb0 >= tile_nc) return;
+
+    const uint32_t bend = min(wb0 + tpw * 16u, tile_nc);
+
+    ferrite_qsa_bf16v qf[4][8];
+    const uint32_t qr = live ? row : (tok_per_seq - 1u);
+    const uint16_t* qp = q_bf16 + (tok_base + qr) * 512u + half * 8u;
+    #pragma unroll
+    for (uint32_t h = 0u; h < 4u; ++h) {
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            const uint4 qv = *reinterpret_cast<const uint4*>(qp + h * 128u + ks * 16u);
+            qf[h][ks] = *reinterpret_cast<const ferrite_qsa_bf16v*>(&qv);
+        }
+    }
+
+    constexpr float inv_sqrt_d = 0.08838834764831844f; // 1 / sqrt(128)
+    const bool vec4_aligned = ((max_pages & 3u) == 0u);
+
+    #pragma unroll 1
+    for (uint32_t b0 = wb0; b0 < bend; b0 += 16u) {
+        const uint32_t blk = b0 + col;
+        const uint32_t raw_phys = (blk < tile_nc && blk < pt_stride) ? pt[blk] : 0xFFFFFFFFu;
+        const bool blk_valid = (raw_phys != 0xFFFFFFFFu);
+        const uint32_t phys_blk = blk_valid ? raw_phys : 0u;
+        const uint32_t valid_mask16 = __builtin_amdgcn_ballot_w32(blk_valid) & 0xFFFFu;
+        const uint16_t* kp = blk_k_bf16 + static_cast<uint64_t>(phys_blk) * 128u + half * 8u;
+
+        ferrite_qsa_f32v acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_qsa_f32v acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_qsa_f32v acc2 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_qsa_f32v acc3 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        #pragma unroll
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            const uint4 kv = *reinterpret_cast<const uint4*>(kp + ks * 16u);
+            const ferrite_qsa_bf16v kf = *reinterpret_cast<const ferrite_qsa_bf16v*>(&kv);
+            acc0 = ferrite_qsa_bf16_wmma(kf, qf[0][ks], acc0);
+            acc1 = ferrite_qsa_bf16_wmma(kf, qf[1][ks], acc1);
+            acc2 = ferrite_qsa_bf16_wmma(kf, qf[2][ks], acc2);
+            acc3 = ferrite_qsa_bf16_wmma(kf, qf[3][ks], acc3);
+        }
+
+        if (live && b0 < my_nc) {
+            const uint32_t half_valid = (half == 0u) ? (valid_mask16 & 0xFFu) : (valid_mask16 >> 8u);
+            float v[8];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const float s = fmaxf(acc0[e], 0.0f) + fmaxf(acc1[e], 0.0f)
+                              + fmaxf(acc2[e], 0.0f) + fmaxf(acc3[e], 0.0f);
+                v[e] = (((half_valid >> e) & 1u) != 0u) ? (s * inv_sqrt_d) : -1e30f;
+            }
+            float* op = scores_f32 + (tok_base + row) * max_pages + b0 + half * 8u;
+            if (vec4_aligned && (b0 + 16u <= my_nc)) {
+                *reinterpret_cast<float4*>(op)      = make_float4(v[0], v[1], v[2], v[3]);
+                *reinterpret_cast<float4*>(op + 4u) = make_float4(v[4], v[5], v[6], v[7]);
+            } else {
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    if (b0 + half * 8u + e < my_nc) {
+                        op[e] = v[e];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Paged LDS-Q BF16 WMMA page scorer supporting C=1..=4 via grid.z = C.
+// Grid: (gx, ceil(tok_per_seq / 16), C), Block: 128 (4 Wave32s).
+extern "C" __global__ __launch_bounds__(128)
+void ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q(
+    const uint16_t* __restrict__ q_bf16,      // [C * tok_per_seq, 4, 128]
+    const uint16_t* __restrict__ blk_k_bf16,  // [pool_pages, 128]
+    const uint32_t* __restrict__ positions,   // [C * tok_per_seq]
+    float* __restrict__ scores_f32,           // [C * tok_per_seq, max_pages]
+    const uint32_t* __restrict__ page_table,  // [carved_ns, pt_stride]
+    const StepControlSlot* __restrict__ ctrl, // slot map in ctrl->flags
+    uint32_t pt_stride,
+    uint32_t max_pages,
+    uint32_t tok_per_seq,
+    uint32_t tpw
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;           // 0..3
+    const uint32_t col = lane & 15u;          // 0..15
+    const uint32_t half = lane >> 4;          // 0..1
+    const uint32_t m0 = blockIdx.y * 16u;
+    if (tok_per_seq == 0u || m0 >= tok_per_seq) return;
+
+    const uint32_t batch_idx = __builtin_amdgcn_readfirstlane(blockIdx.z);
+    const uint32_t slot = __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, batch_idx));
+    const uint32_t* __restrict__ pt = page_table + static_cast<uint64_t>(slot) * pt_stride;
+    const uint64_t tok_base = static_cast<uint64_t>(batch_idx) * tok_per_seq;
+
+    const uint32_t pos_hi = __builtin_amdgcn_readfirstlane(positions[tok_base + tok_per_seq - 1u]);
+    const uint32_t seq_n_complete = min((pos_hi + 1u) >> 2, max_pages);
+    const uint32_t cta_wb0 = (blockIdx.x * 4u) * tpw * 16u;
+    if (cta_wb0 >= seq_n_complete) return;
+
+    const uint32_t row = m0 + col;
+    const bool live = (row < tok_per_seq);
+    uint32_t my_nc = live ? ((positions[tok_base + row] + 1u) >> 2) : 0u;
+    if (my_nc > max_pages) my_nc = max_pages;
+
+    uint32_t tile_nc = my_nc;
+    tile_nc = max(tile_nc, __shfl_xor(tile_nc, 16, 32));
+    tile_nc = max(tile_nc, __shfl_xor(tile_nc, 8, 32));
+    tile_nc = max(tile_nc, __shfl_xor(tile_nc, 4, 32));
+    tile_nc = max(tile_nc, __shfl_xor(tile_nc, 2, 32));
+    tile_nc = max(tile_nc, __shfl_xor(tile_nc, 1, 32));
+    tile_nc = __builtin_amdgcn_readfirstlane(tile_nc);
+    if (cta_wb0 >= tile_nc) return;
+
+    // 16 KiB XOR-swizzled LDS: 4 heads x 16 rows x 16 uint4s (128 BF16s).
+    __shared__ alignas(16) uint4 s_q[4][16][16];
+    {
+        const uint32_t r0 = tid >> 4;         // 0..7
+        const uint32_t c_u4 = tid & 15u;      // 0..15
+        const uint32_t qr0 = min(m0 + r0, tok_per_seq - 1u);
+        const uint32_t qr1 = min(m0 + r0 + 8u, tok_per_seq - 1u);
+        const uint32_t sw0 = c_u4 ^ (r0 & 7u);
+        const uint32_t sw1 = c_u4 ^ ((r0 + 8u) & 7u);
+        const uint16_t* qp0 = q_bf16 + (tok_base + qr0) * 512u + c_u4 * 8u;
+        const uint16_t* qp1 = q_bf16 + (tok_base + qr1) * 512u + c_u4 * 8u;
+        #pragma unroll
+        for (uint32_t h = 0u; h < 4u; ++h) {
+            s_q[h][r0][sw0]      = *reinterpret_cast<const uint4*>(qp0 + h * 128u);
+            s_q[h][r0 + 8u][sw1] = *reinterpret_cast<const uint4*>(qp1 + h * 128u);
+        }
+    }
+    __syncthreads();
+
+    const uint32_t wb0 = (blockIdx.x * 4u + wave) * tpw * 16u;
+    if (wb0 >= seq_n_complete || wb0 >= tile_nc) return;
+    const uint32_t bend = min(wb0 + tpw * 16u, tile_nc);
+
+    constexpr float inv_sqrt_d = 0.08838834764831844f; // 1 / sqrt(128)
+    const bool vec4_aligned = ((max_pages & 3u) == 0u);
+    const uint32_t sw_col = col & 7u;
+
+    #pragma unroll 1
+    for (uint32_t b0 = wb0; b0 < bend; b0 += 16u) {
+        const uint32_t blk = b0 + col;
+        const uint32_t raw_phys = (blk < tile_nc && blk < pt_stride) ? pt[blk] : 0xFFFFFFFFu;
+        const bool blk_valid = (raw_phys != 0xFFFFFFFFu);
+        const uint32_t phys_blk = blk_valid ? raw_phys : 0u;
+        const uint32_t valid_mask16 = __builtin_amdgcn_ballot_w32(blk_valid) & 0xFFFFu;
+        const uint16_t* kp = blk_k_bf16 + static_cast<uint64_t>(phys_blk) * 128u + half * 8u;
+
+        ferrite_qsa_f32v acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_qsa_f32v acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_qsa_f32v acc2 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_qsa_f32v acc3 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        #pragma unroll 1
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            const uint4 kv = *reinterpret_cast<const uint4*>(kp + ks * 16u);
+            const ferrite_qsa_bf16v kf = *reinterpret_cast<const ferrite_qsa_bf16v*>(&kv);
+            const uint32_t sw_u4 = (ks * 2u + half) ^ sw_col;
+
+            const uint4 qv0 = s_q[0][col][sw_u4];
+            const uint4 qv1 = s_q[1][col][sw_u4];
+            acc0 = ferrite_qsa_bf16_wmma(kf, *reinterpret_cast<const ferrite_qsa_bf16v*>(&qv0), acc0);
+            acc1 = ferrite_qsa_bf16_wmma(kf, *reinterpret_cast<const ferrite_qsa_bf16v*>(&qv1), acc1);
+
+            const uint4 qv2 = s_q[2][col][sw_u4];
+            const uint4 qv3 = s_q[3][col][sw_u4];
+            acc2 = ferrite_qsa_bf16_wmma(kf, *reinterpret_cast<const ferrite_qsa_bf16v*>(&qv2), acc2);
+            acc3 = ferrite_qsa_bf16_wmma(kf, *reinterpret_cast<const ferrite_qsa_bf16v*>(&qv3), acc3);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        if (live && b0 < my_nc) {
+            const uint32_t half_valid = (half == 0u) ? (valid_mask16 & 0xFFu) : (valid_mask16 >> 8u);
+            float v[8];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const float s = fmaxf(acc0[e], 0.0f) + fmaxf(acc1[e], 0.0f)
+                              + fmaxf(acc2[e], 0.0f) + fmaxf(acc3[e], 0.0f);
+                v[e] = (((half_valid >> e) & 1u) != 0u) ? (s * inv_sqrt_d) : -1e30f;
+            }
+            float* op = scores_f32 + (tok_base + row) * max_pages + b0 + half * 8u;
+            if (vec4_aligned && (b0 + 16u <= my_nc)) {
+                *reinterpret_cast<float4*>(op)      = make_float4(v[0], v[1], v[2], v[3]);
+                *reinterpret_cast<float4*>(op + 4u) = make_float4(v[4], v[5], v[6], v[7]);
+            } else {
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    if (b0 + half * 8u + e < my_nc) {
+                        op[e] = v[e];
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Paged M=64 BF16 WMMA page scorer for C=1 wide prefill (T >= 64).
+// Grid: (ceil(ceil(max_pages / 16) / tpw), ceil(t_total / 64), 1), Block: 128.
+extern "C" __global__ __launch_bounds__(128, 2)
+void ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64(
+    const uint16_t* __restrict__ q_bf16,      // [t_total, 4, 128]
+    const uint16_t* __restrict__ blk_k_bf16,  // [pool_pages, 128]
+    const uint32_t* __restrict__ positions,   // [t_total]
+    float* __restrict__ scores_f32,           // [t_total, max_pages]
+    uint32_t max_pages,
+    uint32_t t_total,
+    uint32_t tpw,
+    const uint32_t* __restrict__ page_table,  // [carved_ns, pt_stride]
+    const StepControlSlot* __restrict__ ctrl, // slot map in ctrl->flags
+    uint32_t pt_stride
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;           // 0..3
+    const uint32_t col = lane & 15u;
+    const uint32_t half = lane >> 4;
+    const uint32_t cta_m0 = blockIdx.y * 64u;
+    if (cta_m0 >= t_total) return;
+
+    const uint32_t slot = __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, 0u));
+    const uint32_t* __restrict__ pt = page_table + static_cast<uint64_t>(slot) * pt_stride;
+
+    const uint32_t row = cta_m0 + wave * 16u + col;
+    const bool live = (row < t_total);
+    uint32_t my_nc = live ? ((positions[row] + 1u) >> 2) : 0u;
+    if (my_nc > max_pages) my_nc = max_pages;
+
+    uint32_t wave_nc = my_nc;
+    wave_nc = max(wave_nc, __shfl_xor(wave_nc, 16, 32));
+    wave_nc = max(wave_nc, __shfl_xor(wave_nc, 8, 32));
+    wave_nc = max(wave_nc, __shfl_xor(wave_nc, 4, 32));
+    wave_nc = max(wave_nc, __shfl_xor(wave_nc, 2, 32));
+    wave_nc = max(wave_nc, __shfl_xor(wave_nc, 1, 32));
+    wave_nc = __builtin_amdgcn_readfirstlane(wave_nc);
+
+    __shared__ uint32_t s_wave_nc[4];
+    if (lane == 0u) s_wave_nc[wave] = wave_nc;
+    __syncthreads();
+
+    const uint32_t cta_nc = max(max(s_wave_nc[0], s_wave_nc[1]),
+                                max(s_wave_nc[2], s_wave_nc[3]));
+    const uint32_t wb0 = blockIdx.x * tpw * 16u;
+    if (wb0 >= cta_nc) return;
+    const uint32_t bend = min(wb0 + tpw * 16u, cta_nc);
+
+    const uint32_t qr = live ? row : (t_total - 1u);
+    const uint16_t* qp = q_bf16 + static_cast<uint64_t>(qr) * 512u + half * 8u;
+    ferrite_qsa_bf16v qf0[8];
+    #pragma unroll
+    for (uint32_t ks = 0u; ks < 8u; ++ks) {
+        const uint4 qv = *reinterpret_cast<const uint4*>(qp + ks * 16u);
+        qf0[ks] = *reinterpret_cast<const ferrite_qsa_bf16v*>(&qv);
+    }
+
+    __shared__ alignas(16) uint4 s_k[2][16][16];
+    __shared__ uint8_t s_valid[2][16];
+    const uint32_t lk_row = tid >> 4;         // 0..7
+    const uint32_t lk_u4  = tid & 15u;        // 0..15
+    const uint32_t sw_k0  = lk_u4 ^ (lk_row & 7u);
+    const uint32_t sw_k1  = lk_u4 ^ ((lk_row + 8u) & 7u);
+    const uint32_t sw_col = col & 7u;
+
+    auto load_k_tile = [&](uint32_t b_base, uint4& k0_out, uint4& k1_out, uint8_t& ok0_out, uint8_t& ok1_out) {
+        const uint32_t l0 = b_base + lk_row;
+        const uint32_t l1 = b_base + 8u + lk_row;
+        const uint32_t r0 = (l0 < cta_nc && l0 < pt_stride) ? pt[l0] : 0xFFFFFFFFu;
+        const uint32_t r1 = (l1 < cta_nc && l1 < pt_stride) ? pt[l1] : 0xFFFFFFFFu;
+        const bool ok0 = (r0 != 0xFFFFFFFFu);
+        const bool ok1 = (r1 != 0xFFFFFFFFu);
+        ok0_out = ok0 ? 1u : 0u;
+        ok1_out = ok1 ? 1u : 0u;
+        const uint32_t p0 = ok0 ? r0 : 0u;
+        const uint32_t p1 = ok1 ? r1 : 0u;
+        k0_out = *reinterpret_cast<const uint4*>(
+            blk_k_bf16 + static_cast<uint64_t>(p0) * 128u + lk_u4 * 8u);
+        k1_out = *reinterpret_cast<const uint4*>(
+            blk_k_bf16 + static_cast<uint64_t>(p1) * 128u + lk_u4 * 8u);
+    };
+
+    uint4 k_cur0, k_cur1;
+    uint8_t ok_cur0, ok_cur1;
+    load_k_tile(wb0, k_cur0, k_cur1, ok_cur0, ok_cur1);
+    s_k[0][lk_row][sw_k0]      = k_cur0;
+    s_k[0][lk_row + 8u][sw_k1] = k_cur1;
+    if (lk_u4 == 0u) {
+        s_valid[0][lk_row]      = ok_cur0;
+        s_valid[0][lk_row + 8u] = ok_cur1;
+    }
+    __syncthreads();
+
+    constexpr float inv_sqrt_d = 0.08838834764831844f; // 1 / sqrt(128)
+    const bool vec4_aligned = ((max_pages & 3u) == 0u);
+    uint32_t buf = 0u;
+
+    #pragma unroll 1
+    for (uint32_t b0 = wb0; b0 < bend; b0 += 16u) {
+        const uint32_t b_nxt = b0 + 16u;
+        const bool has_next = (b_nxt < bend);
+        uint4 k_nxt0, k_nxt1;
+        uint8_t ok_nxt0 = 0u, ok_nxt1 = 0u;
+        if (has_next) {
+            load_k_tile(b_nxt, k_nxt0, k_nxt1, ok_nxt0, ok_nxt1);
+        }
+
+        const uint32_t valid_mask16 = __builtin_amdgcn_ballot_w32(s_valid[buf][col] != 0u) & 0xFFFFu;
+
+        ferrite_qsa_f32v acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_qsa_f32v acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_qsa_f32v acc2 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_qsa_f32v acc3 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+
+        #pragma unroll 1
+        for (uint32_t ks = 0u; ks < 8u; ++ks) {
+            const uint4 kv = s_k[buf][col][(ks * 2u + half) ^ sw_col];
+            const ferrite_qsa_bf16v kf = *reinterpret_cast<const ferrite_qsa_bf16v*>(&kv);
+            const uint4 qv1 = *reinterpret_cast<const uint4*>(qp + 128u + ks * 16u);
+            const uint4 qv2 = *reinterpret_cast<const uint4*>(qp + 256u + ks * 16u);
+            const uint4 qv3 = *reinterpret_cast<const uint4*>(qp + 384u + ks * 16u);
+
+            acc0 = ferrite_qsa_bf16_wmma(kf, qf0[ks], acc0);
+            acc1 = ferrite_qsa_bf16_wmma(kf, *reinterpret_cast<const ferrite_qsa_bf16v*>(&qv1), acc1);
+            acc2 = ferrite_qsa_bf16_wmma(kf, *reinterpret_cast<const ferrite_qsa_bf16v*>(&qv2), acc2);
+            acc3 = ferrite_qsa_bf16_wmma(kf, *reinterpret_cast<const ferrite_qsa_bf16v*>(&qv3), acc3);
+            __builtin_amdgcn_sched_barrier(0);
+        }
+
+        if (live && b0 < my_nc) {
+            const uint32_t half_valid = (half == 0u) ? (valid_mask16 & 0xFFu) : (valid_mask16 >> 8u);
+            float v[8];
+            #pragma unroll
+            for (uint32_t e = 0u; e < 8u; ++e) {
+                const float s = fmaxf(acc0[e], 0.0f) + fmaxf(acc1[e], 0.0f)
+                              + fmaxf(acc2[e], 0.0f) + fmaxf(acc3[e], 0.0f);
+                v[e] = (((half_valid >> e) & 1u) != 0u) ? (s * inv_sqrt_d) : -1e30f;
+            }
+            float* op = scores_f32 + static_cast<uint64_t>(row) * max_pages + b0 + half * 8u;
+            if (vec4_aligned && (b0 + 16u <= my_nc)) {
+                *reinterpret_cast<float4*>(op)      = make_float4(v[0], v[1], v[2], v[3]);
+                *reinterpret_cast<float4*>(op + 4u) = make_float4(v[4], v[5], v[6], v[7]);
+            } else {
+                #pragma unroll
+                for (uint32_t e = 0u; e < 8u; ++e) {
+                    if (b0 + half * 8u + e < my_nc) {
+                        op[e] = v[e];
+                    }
+                }
+            }
+        }
+
+        if (has_next) {
+            const uint32_t nxt_buf = buf ^ 1u;
+            s_k[nxt_buf][lk_row][sw_k0]      = k_nxt0;
+            s_k[nxt_buf][lk_row + 8u][sw_k1] = k_nxt1;
+            if (lk_u4 == 0u) {
+                s_valid[nxt_buf][lk_row]      = ok_nxt0;
+                s_valid[nxt_buf][lk_row + 8u] = ok_nxt1;
+            }
+            __syncthreads();
+            buf = nxt_buf;
+        }
+    }
+}

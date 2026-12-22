@@ -371,6 +371,13 @@ fn classify_span(geo: &ArenaGeometry, lo: u64) -> Option<(String, u64)> {
             return Some(((*name).to_owned(), b));
         }
     }
+    if geo.exact_scratch.qsa_page_table_dev.byte_len > 0 {
+        let s = geo.exact_scratch.qsa_page_table_dev;
+        let (a, b) = (s.byte_offset as u64, (s.byte_offset + s.byte_len) as u64);
+        if a <= lo && lo < b {
+            return Some(("qsa_page_table_dev".to_owned(), b));
+        }
+    }
     let wa = geo.weight_slice.byte_offset as u64;
     let wb = (geo.weight_slice.byte_offset + geo.weight_slice.byte_len) as u64;
     if wa <= lo && lo < wb {
@@ -3193,6 +3200,343 @@ fn kernel_spans(
                 span("res_bf16_rw", u(4), t64 * 8192 * 2),
             ]
         }
+        // -- Wave 97 / v0.2: shared dynamic paged QSA KV + compacted-slot PLE --
+        // 1. ferrite_w97_spec_restore_ple_slots(ple_pre, ple_gvn, ple_hist,
+        //    ctrl_n, ctrl, ple_hn, pre_seq_el, gvn_seq_el, block_len) -> 9 args.
+        //    grid = (1, 32, C), block = 256.
+        "ferrite_w97_spec_restore_ple_slots" if a.count() == 9 => {
+            let ple_hn = a.at_u64(5);
+            let pre_seq_el = a.at_u64(6);
+            let gvn_seq_el = a.at_u64(7);
+            let block_len = a.at_u32(8) as u64;
+            let c = grid[2].max(1) as u64;
+            let pre_bytes = ((c - 1) * pre_seq_el + 9 * ple_hn) * 2;
+            let gvn_bytes = if block_len > 0 {
+                ((c - 1) * gvn_seq_el + block_len * ple_hn) * 2
+            } else {
+                0
+            };
+            let mut spans = vec![
+                span("ple_pre_bf16", u(0), pre_bytes),
+                span("ple_gvn_bf16", u(1), gvn_bytes),
+                span("res_bf16_rw", u(2), pre_bytes),
+                span("ctrl_n", u(3), c * 4),
+            ];
+            if u(4) != 0 {
+                spans.push(span("ctrl", u(4), 64));
+            }
+            spans
+        }
+        // 2. ferrite_w97_ple_conv_inject_bf16_spec_batched(gv_bf16, gvn_bf16,
+        //    conv_w, hist, ple_pre [nullable], h_bf16, ctrl, hist_row,
+        //    seq_tok_stride) -> 9 args. grid = (1, 32, C), block = 256.
+        "ferrite_w97_ple_conv_inject_bf16_spec_batched" if a.count() == 9 => {
+            let c = grid[2].max(1) as u64;
+            let hist_row = a.at_u64(7);
+            let seq_tok_stride = a.at_u64(8);
+            let tok_bytes = if seq_tok_stride >= 8192 {
+                c * seq_tok_stride * 2
+            } else if seq_tok_stride > 0 {
+                c * seq_tok_stride * 8192 * 2
+            } else {
+                t64 * 8192 * 2
+            };
+            let mut spans = vec![
+                span("gv_bf16", u(0), tok_bytes),
+                span("gvn_bf16", u(1), tok_bytes),
+                span("conv_w", u(2), 8192 * 4 * 2),
+                span("res_bf16_rw", u(3), c * hist_row * 2),
+            ];
+            if u(4) != 0 {
+                spans.push(span("out_bf16", u(4), c * hist_row * 2));
+            }
+            spans.push(span("res_bf16_rw", u(5), tok_bytes));
+            if u(6) != 0 {
+                spans.push(span("ctrl", u(6), 64));
+            }
+            spans
+        }
+        // 3. ferrite_w97_qsa_index_bkey_update_paged_bf16(qk_bf16, k_norm_bf16,
+        //    rope_cos, rope_sin, positions, tail_k_all, blk_k_bf16, page_table,
+        //    ctrl, pt_stride, n_tokens_per_seq, max_pages, rope_theta, eps)
+        //    -> 14 args. grid = (gx, C, 1), block = 128.
+        "ferrite_w97_qsa_index_bkey_update_paged_bf16" if a.count() == 14 => {
+            let c = grid[1].max(1) as u64;
+            let pt_stride = a.at_u32(9) as u64;
+            let n_tok_per_seq = a.at_u32(10) as u64;
+            let max_pages = a.at_u32(11) as u64;
+            let n_tok = c * n_tok_per_seq;
+            let mut spans = vec![
+                span("qk_bf16", u(0), n_tok * 640 * 2),
+                span("k_norm", u(1), 128 * 2),
+                span("cos_plane", u(2), QSA_ROPE_ROWS as u64 * 32 * 4),
+                span("sin_plane", u(3), QSA_ROPE_ROWS as u64 * 32 * 4),
+                span("positions", u(4), n_tok * 4),
+                span("out_bf16", u(5), c * 16 * 128 * 2),
+                span("out_bf16", u(6), max_pages * 128 * 2),
+                span("page_table", u(7), c * pt_stride * 4),
+            ];
+            if u(8) != 0 {
+                spans.push(span("ctrl", u(8), 64));
+            }
+            spans
+        }
+        // 4 & 5. ferrite_w97_qsa_score_pages_paged_bf16_wmma / _lds_q(
+        //    q_bf16, blk_k_bf16, positions, scores_f32, page_table, ctrl,
+        //    pt_stride, max_pages, tok_per_seq, tpw) -> 10 args.
+        //    grid = (gx, gy, C), block = 128.
+        "ferrite_w97_qsa_score_pages_paged_bf16_wmma"
+        | "ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q"
+            if a.count() == 10 =>
+        {
+            let c = grid[2].max(1) as u64;
+            let pt_stride = a.at_u32(6) as u64;
+            let max_pages = a.at_u32(7) as u64;
+            let tok_per_seq = a.at_u32(8) as u64;
+            let n_tok = c * tok_per_seq;
+            let pool_pages = pt_stride.max(max_pages);
+            let mut spans = vec![
+                span("q_bf16", u(0), n_tok * 512 * 2),
+                span("blk_k_bf16", u(1), pool_pages * 128 * 2),
+                span("positions", u(2), n_tok * 4),
+                span("out_f32", u(3), n_tok * max_pages * 4),
+                span("page_table", u(4), c * pt_stride * 4),
+            ];
+            if u(5) != 0 {
+                spans.push(span("ctrl", u(5), 64));
+            }
+            spans
+        }
+        // 6. ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64(q_bf16, blk_k_bf16,
+        //    positions, scores_f32, max_pages, t_total, tpw, page_table, ctrl,
+        //    pt_stride) -> 10 args. grid = (gx, gy, 1), block = 128.
+        "ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64" if a.count() == 10 => {
+            let c = grid[2].max(1) as u64;
+            let max_pages = a.at_u32(4) as u64;
+            let n_tok = a.at_u32(5) as u64;
+            let pt_stride = a.at_u32(9) as u64;
+            let pool_pages = pt_stride.max(max_pages);
+            let mut spans = vec![
+                span("q_bf16", u(0), n_tok * 512 * 2),
+                span("blk_k_bf16", u(1), pool_pages * 128 * 2),
+                span("positions", u(2), n_tok * 4),
+                span("out_f32", u(3), n_tok * max_pages * 4),
+                span("page_table", u(7), c * pt_stride * 4),
+            ];
+            if u(8) != 0 {
+                spans.push(span("ctrl", u(8), 64));
+            }
+            spans
+        }
+        // 7 & 8. ferrite_w97_attn_qsa_exact_i8_paged / splitkv4_i8_paged(
+        //    q_bf16, qg_bf16, k_pages_i8, k_scales, v_pages_i8, v_scales,
+        //    selected_pages, num_sel_pages, positions, out_i8, out_scales,
+        //    attn_scale, page_table, ctrl, pt_stride, tok_per_seq) -> 16 args.
+        "ferrite_w97_attn_qsa_exact_i8_paged" | "ferrite_w97_attn_qsa_splitkv4_i8_paged"
+            if a.count() == 16 =>
+        {
+            let pt_stride = a.at_u32(14) as u64;
+            let tok_per_seq = a.at_u32(15) as u64;
+            let pages = if pt_stride > 0 {
+                pt_stride
+            } else {
+                exact_qsa_pages_audit()
+            };
+            let c = if tok_per_seq > 0 {
+                t64.div_ceil(tok_per_seq).max(1)
+            } else {
+                1
+            };
+            let mut spans = vec![
+                span("q_bf16", u(0), t64 * 16 * HEAD_DIM * 2),
+                span("qg_bf16", u(1), t64 * 16 * 512 * 2),
+                span("k_pages", u(2), pages * 2 * 4 * HEAD_DIM),
+                span("k_scales", u(3), pages * 2 * 4 * 4),
+                span("v_pages", u(4), pages * 2 * 4 * HEAD_DIM),
+                span("v_scales", u(5), pages * 2 * 4 * 4),
+                span("selected_pages", u(6), t64 * 512 * 4),
+                span("num_sel_pages", u(7), t64 * 4),
+                span("positions", u(8), t64 * 4),
+                span("out_i8", u(9), t64 * 16 * HEAD_DIM),
+                span("out_scales", u(10), t64 * 16 * 2 * 4),
+                span("page_table", u(12), c * pt_stride * 4),
+            ];
+            if u(13) != 0 {
+                spans.push(span("ctrl", u(13), 64));
+            }
+            spans
+        }
+        // 9. ferrite_w97_attn_qsa_pair_splitkv_i8_paged(q_bf16, k_pages,
+        //    k_scales, v_pages, v_scales, selected_pages, num_sel_pages,
+        //    positions, o_part, m_part, l_part, attn_scale, t_total,
+        //    page_table, ctrl, pt_stride, tok_per_seq) -> 17 args.
+        "ferrite_w97_attn_qsa_pair_splitkv_i8_paged" if a.count() == 17 => {
+            let n_tok = (a.at_u32(12) as u64).max(1);
+            let pt_stride = a.at_u32(15) as u64;
+            let tok_per_seq = a.at_u32(16) as u64;
+            let pages = if pt_stride > 0 {
+                pt_stride
+            } else {
+                exact_qsa_pages_audit()
+            };
+            let n_splits = grid[2].max(1) as u64;
+            let c = if tok_per_seq > 0 {
+                n_tok.div_ceil(tok_per_seq).max(1)
+            } else {
+                1
+            };
+            let mut spans = vec![
+                span("q_bf16", u(0), n_tok * 16 * HEAD_DIM * 2),
+                span("k_pages", u(1), pages * 2 * 4 * HEAD_DIM),
+                span("k_scales", u(2), pages * 2 * 4 * 4),
+                span("v_pages", u(3), pages * 2 * 4 * HEAD_DIM),
+                span("v_scales", u(4), pages * 2 * 4 * 4),
+                span("selected_pages", u(5), n_tok * 512 * 4),
+                span("num_sel_pages", u(6), n_tok * 4),
+                span("positions", u(7), n_tok * 4),
+                span("out_f32", u(8), n_tok * 16 * n_splits * HEAD_DIM * 4),
+                span("out_f32", u(9), n_tok * 16 * n_splits * 4),
+                span("out_f32", u(10), n_tok * 16 * n_splits * 4),
+                span("page_table", u(13), c * pt_stride * 4),
+            ];
+            if u(14) != 0 {
+                spans.push(span("ctrl", u(14), 64));
+            }
+            spans
+        }
+        // 10. ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged(q_bf16, qg_bf16,
+        //     k_pages_i8, k_scales, v_pages_i8, v_scales, selected_pages,
+        //     num_sel_pages, positions, out_i8, out_scales, attn_scale,
+        //     page_table, ctrl, pt_stride) -> 15 args.
+        "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged" if a.count() == 15 => {
+            let pt_stride = a.at_u32(14) as u64;
+            let pages = if pt_stride > 0 {
+                pt_stride
+            } else {
+                exact_qsa_pages_audit()
+            };
+            let c = grid[2].max(1) as u64;
+            let mut spans = vec![
+                span("q_bf16", u(0), t64 * 16 * HEAD_DIM * 2),
+                span("qg_bf16", u(1), t64 * 16 * 512 * 2),
+                span("k_pages", u(2), pages * 2 * 4 * HEAD_DIM),
+                span("k_scales", u(3), pages * 2 * 4 * 4),
+                span("v_pages", u(4), pages * 2 * 4 * HEAD_DIM),
+                span("v_scales", u(5), pages * 2 * 4 * 4),
+                span("selected_pages", u(6), t64 * 512 * 4),
+                span("num_sel_pages", u(7), t64 * 4),
+                span("positions", u(8), t64 * 4),
+                span("out_i8", u(9), t64 * 16 * HEAD_DIM),
+                span("out_scales", u(10), t64 * 16 * 2 * 4),
+                span("page_table", u(12), c * pt_stride * 4),
+            ];
+            if u(13) != 0 {
+                spans.push(span("ctrl", u(13), 64));
+            }
+            spans
+        }
+        // 11. ferrite_w97_attn_qsa_pair_i8_lds_paged(q_bf16, qg_bf16,
+        //     k_pages_i8, k_scales, v_pages_i8, v_scales, selected_pages,
+        //     num_sel_pages, positions, out_i8, out_scales, attn_scale,
+        //     t_total, page_table, ctrl, pt_stride) -> 16 args.
+        "ferrite_w97_attn_qsa_pair_i8_lds_paged" if a.count() == 16 => {
+            let n_tok = (a.at_u32(12) as u64).max(1);
+            let pt_stride = a.at_u32(15) as u64;
+            let pages = if pt_stride > 0 {
+                pt_stride
+            } else {
+                exact_qsa_pages_audit()
+            };
+            let c = grid[2].max(1) as u64;
+            let mut spans = vec![
+                span("q_bf16", u(0), n_tok * 16 * HEAD_DIM * 2),
+                span("qg_bf16", u(1), n_tok * 16 * 512 * 2),
+                span("k_pages", u(2), pages * 2 * 4 * HEAD_DIM),
+                span("k_scales", u(3), pages * 2 * 4 * 4),
+                span("v_pages", u(4), pages * 2 * 4 * HEAD_DIM),
+                span("v_scales", u(5), pages * 2 * 4 * 4),
+                span("selected_pages", u(6), n_tok * 512 * 4),
+                span("num_sel_pages", u(7), n_tok * 4),
+                span("positions", u(8), n_tok * 4),
+                span("out_i8", u(9), n_tok * 16 * HEAD_DIM),
+                span("out_scales", u(10), n_tok * 16 * 2 * 4),
+                span("page_table", u(13), c * pt_stride * 4),
+            ];
+            if u(14) != 0 {
+                spans.push(span("ctrl", u(14), 64));
+            }
+            spans
+        }
+        // 12. ferrite_w97_attn_usel_gqa8_i8_paged(q_bf16, qg_bf16, k_pages,
+        //     k_scales, v_pages, v_scales, utab, usig, ucnt, fb, prow,
+        //     out_i8, out_scales, attn_scale, t_total, upitch, page_table,
+        //     ctrl, pt_stride) -> 19 args.
+        "ferrite_w97_attn_usel_gqa8_i8_paged" if a.count() == 19 => {
+            let n_tok = (a.at_u32(14) as u64).max(1);
+            let tiles = n_tok.div_ceil(16);
+            let upitch = a.at_u32(15) as u64;
+            let pt_stride = a.at_u32(18) as u64;
+            let pages = if pt_stride > 0 {
+                pt_stride
+            } else {
+                exact_qsa_pages_audit()
+            };
+            let c = grid[2].max(1) as u64;
+            let mut spans = vec![
+                span("q_bf16", u(0), n_tok * 16 * HEAD_DIM * 2),
+                span("qg_bf16", u(1), n_tok * 16 * 512 * 2),
+                span("k_pages", u(2), pages * 2 * 4 * HEAD_DIM),
+                span("k_scales", u(3), pages * 2 * 4 * 4),
+                span("v_pages", u(4), pages * 2 * 4 * HEAD_DIM),
+                span("v_scales", u(5), pages * 2 * 4 * 4),
+                span("utab", u(6), tiles * upitch * 4),
+                span("usig", u(7), tiles * upitch * 2),
+                span("ucnt", u(8), tiles * 4),
+                span("fb", u(9), tiles * 4),
+                span("prow", u(10), n_tok * 4),
+                span("out_i8", u(11), n_tok * 16 * HEAD_DIM),
+                span("out_scales", u(12), n_tok * 16 * 2 * 4),
+                span("page_table", u(16), c * pt_stride * 4),
+            ];
+            if u(17) != 0 {
+                spans.push(span("ctrl", u(17), 64));
+            }
+            spans
+        }
+        // 13. ferrite_w97_attn_usel_fallback_pair_i8_paged(q_bf16, qg_bf16,
+        //     k_pages, k_scales, v_pages, v_scales, selected_pages,
+        //     num_sel_pages, positions, fb, out_i8, out_scales, attn_scale,
+        //     t_total, page_table, ctrl, pt_stride) -> 17 args.
+        "ferrite_w97_attn_usel_fallback_pair_i8_paged" if a.count() == 17 => {
+            let n_tok = (a.at_u32(13) as u64).max(1);
+            let tiles = n_tok.div_ceil(16);
+            let pt_stride = a.at_u32(16) as u64;
+            let pages = if pt_stride > 0 {
+                pt_stride
+            } else {
+                exact_qsa_pages_audit()
+            };
+            let c = grid[2].max(1) as u64;
+            let mut spans = vec![
+                span("q_bf16", u(0), n_tok * 16 * HEAD_DIM * 2),
+                span("qg_bf16", u(1), n_tok * 16 * 512 * 2),
+                span("k_pages", u(2), pages * 2 * 4 * HEAD_DIM),
+                span("k_scales", u(3), pages * 2 * 4 * 4),
+                span("v_pages", u(4), pages * 2 * 4 * HEAD_DIM),
+                span("v_scales", u(5), pages * 2 * 4 * 4),
+                span("selected_pages", u(6), n_tok * 512 * 4),
+                span("num_sel_pages", u(7), n_tok * 4),
+                span("positions", u(8), n_tok * 4),
+                span("fb", u(9), tiles * 4),
+                span("out_i8", u(10), n_tok * 16 * HEAD_DIM),
+                span("out_scales", u(11), n_tok * 16 * 2 * 4),
+                span("page_table", u(14), c * pt_stride * 4),
+            ];
+            if u(15) != 0 {
+                spans.push(span("ctrl", u(15), 64));
+            }
+            spans
+        }
         _ => return None,
     };
     Some(s)
@@ -4509,5 +4853,274 @@ mod tests {
         assert_eq!(s_rt[9].hi - s_rt[9].lo, 64 * 16 * 4);
         assert_eq!(s_rt[10].hi - s_rt[10].lo, 4);
         assert!(is_write_span(s_rt[10].what));
+    }
+
+    #[test]
+    fn w97_paged_qsa_and_ple_bounds_clean() {
+        let pt_stride: u32 = 163_840;
+        let pt_stride64 = pt_stride as u64;
+
+        // 1. ferrite_w97_spec_restore_ple_slots (9 args), C=4, block_len=8.
+        let mut a_ple_r = KernelArgs::new();
+        for addr in [0x1000u64, 0x2000, 0x3000, 0x4000, 0x5000] {
+            a_ple_r.push(addr);
+        }
+        a_ple_r.push(8192u64);
+        a_ple_r.push(9u64 * 8192);
+        a_ple_r.push(8u64 * 8192);
+        a_ple_r.push(8u32);
+        let s_ple_r = kernel_spans("ferrite_w97_spec_restore_ple_slots", &a_ple_r, &[1, 32, 4], 32)
+            .expect("w97 spec_restore_ple_slots");
+        assert_eq!(s_ple_r.len(), 5);
+        assert_eq!(s_ple_r[0].hi - s_ple_r[0].lo, 4 * 9 * 8192 * 2);
+        assert_eq!(s_ple_r[1].hi - s_ple_r[1].lo, 4 * 8 * 8192 * 2);
+        assert_eq!(s_ple_r[2].hi - s_ple_r[2].lo, 4 * 9 * 8192 * 2);
+        assert!(is_write_span(s_ple_r[2].what));
+        assert_eq!(s_ple_r[3].hi - s_ple_r[3].lo, 4 * 4);
+        assert_eq!(s_ple_r[4].hi - s_ple_r[4].lo, 64);
+
+        // 2. ferrite_w97_ple_conv_inject_bf16_spec_batched (9 args), ple_pre non-null & null.
+        let mut a_ple_c = KernelArgs::new();
+        for addr in [0x1000u64, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000, 0x7000] {
+            a_ple_c.push(addr);
+        }
+        a_ple_c.push(9u64 * 8192);
+        a_ple_c.push(8u64);
+        let s_ple_c = kernel_spans(
+            "ferrite_w97_ple_conv_inject_bf16_spec_batched",
+            &a_ple_c,
+            &[1, 32, 4],
+            32,
+        )
+        .expect("w97 ple_conv_inject non-null pre");
+        assert_eq!(s_ple_c.len(), 7);
+        assert_eq!(s_ple_c[0].hi - s_ple_c[0].lo, 32 * 8192 * 2);
+        assert_eq!(s_ple_c[3].hi - s_ple_c[3].lo, 4 * 9 * 8192 * 2);
+        assert!(is_write_span(s_ple_c[3].what));
+        assert_eq!(s_ple_c[4].hi - s_ple_c[4].lo, 4 * 9 * 8192 * 2);
+        assert!(is_write_span(s_ple_c[4].what));
+        assert_eq!(s_ple_c[5].hi - s_ple_c[5].lo, 32 * 8192 * 2);
+        assert!(is_write_span(s_ple_c[5].what));
+
+        let mut a_ple_c_null = KernelArgs::new();
+        for addr in [0x1000u64, 0x2000, 0x3000, 0x4000, 0u64, 0x6000, 0x7000] {
+            a_ple_c_null.push(addr);
+        }
+        a_ple_c_null.push(9u64 * 8192);
+        a_ple_c_null.push(8u64 * 8192);
+        let s_ple_c_null = kernel_spans(
+            "ferrite_w97_ple_conv_inject_bf16_spec_batched",
+            &a_ple_c_null,
+            &[1, 32, 4],
+            32,
+        )
+        .expect("w97 ple_conv_inject null pre");
+        assert_eq!(s_ple_c_null.len(), 6);
+        assert_eq!(s_ple_c_null[4].hi - s_ple_c_null[4].lo, 32 * 8192 * 2);
+
+        // 3. ferrite_w97_qsa_index_bkey_update_paged_bf16 (14 args), C=4, block_len=8.
+        let mut a_bk = KernelArgs::new();
+        for i in 0..9u64 {
+            a_bk.push(0x1000 + i * 0x1000);
+        }
+        a_bk.push(pt_stride);
+        a_bk.push(8u32);
+        a_bk.push(pt_stride);
+        a_bk.push(1.0e7f32);
+        a_bk.push(1e-6f32);
+        let s_bk = kernel_spans(
+            "ferrite_w97_qsa_index_bkey_update_paged_bf16",
+            &a_bk,
+            &[1, 4, 1],
+            32,
+        )
+        .expect("w97 bkey_update_paged");
+        assert_eq!(s_bk.len(), 9);
+        assert_eq!(s_bk[0].hi - s_bk[0].lo, 32 * 640 * 2);
+        assert_eq!(s_bk[5].hi - s_bk[5].lo, 4 * 16 * 128 * 2);
+        assert!(is_write_span(s_bk[5].what));
+        assert_eq!(s_bk[6].hi - s_bk[6].lo, pt_stride64 * 128 * 2);
+        assert!(is_write_span(s_bk[6].what));
+        assert_eq!(s_bk[7].hi - s_bk[7].lo, 4 * pt_stride64 * 4);
+
+        // 4 & 5. ferrite_w97_qsa_score_pages_paged_bf16_wmma & _lds_q (10 args), C=4, B=8.
+        let mut a_sc = KernelArgs::new();
+        for i in 0..6u64 {
+            a_sc.push(0x1000 + i * 0x1000);
+        }
+        a_sc.push(pt_stride);
+        a_sc.push(pt_stride);
+        a_sc.push(8u32);
+        a_sc.push(4u32);
+        for k in [
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma",
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q",
+        ] {
+            let s_sc = kernel_spans(k, &a_sc, &[64, 1, 4], 32).expect(k);
+            assert_eq!(s_sc.len(), 6);
+            assert_eq!(s_sc[0].hi - s_sc[0].lo, 32 * 512 * 2);
+            assert_eq!(s_sc[1].hi - s_sc[1].lo, pt_stride64 * 128 * 2);
+            assert_eq!(s_sc[3].hi - s_sc[3].lo, 32 * pt_stride64 * 4);
+            assert!(is_write_span(s_sc[3].what));
+            assert_eq!(s_sc[4].hi - s_sc[4].lo, 4 * pt_stride64 * 4);
+        }
+
+        // 6. ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64 (10 args), C=1, T=64.
+        let mut a_m64 = KernelArgs::new();
+        for i in 0..4u64 {
+            a_m64.push(0x1000 + i * 0x1000);
+        }
+        a_m64.push(pt_stride);
+        a_m64.push(64u32);
+        a_m64.push(4u32);
+        a_m64.push(0x8000u64);
+        a_m64.push(0x9000u64);
+        a_m64.push(pt_stride);
+        let s_m64 = kernel_spans(
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64",
+            &a_m64,
+            &[64, 1, 1],
+            64,
+        )
+        .expect("w97 score m64");
+        assert_eq!(s_m64.len(), 6);
+        assert_eq!(s_m64[3].hi - s_m64[3].lo, 64 * pt_stride64 * 4);
+        assert!(is_write_span(s_m64[3].what));
+        assert_eq!(s_m64[4].hi - s_m64[4].lo, pt_stride64 * 4);
+
+        // 7 & 8. ferrite_w97_attn_qsa_exact_i8_paged & splitkv4_i8_paged (16 args).
+        let mut a_ex = KernelArgs::new();
+        for i in 0..11u64 {
+            a_ex.push(0x1000 + i * 0x1000);
+        }
+        a_ex.push(0.0625f32);
+        a_ex.push(0xD000u64);
+        a_ex.push(0xE000u64);
+        a_ex.push(pt_stride);
+        a_ex.push(8u32);
+        for k in [
+            "ferrite_w97_attn_qsa_exact_i8_paged",
+            "ferrite_w97_attn_qsa_splitkv4_i8_paged",
+        ] {
+            let s_ex = kernel_spans(k, &a_ex, &[16, 32, 1], 32).expect(k);
+            assert_eq!(s_ex.len(), 13);
+            assert_eq!(s_ex[2].hi - s_ex[2].lo, pt_stride64 * 2 * 4 * 256);
+            assert_eq!(s_ex[9].hi - s_ex[9].lo, 32 * 16 * 256);
+            assert!(is_write_span(s_ex[9].what));
+            assert_eq!(s_ex[11].hi - s_ex[11].lo, 4 * pt_stride64 * 4);
+        }
+
+        // 9. ferrite_w97_attn_qsa_pair_splitkv_i8_paged (17 args), C=4, B=8, n_splits=4.
+        let mut a_pskv = KernelArgs::new();
+        for i in 0..11u64 {
+            a_pskv.push(0x1000 + i * 0x1000);
+        }
+        a_pskv.push(0.0625f32);
+        a_pskv.push(32u32);
+        a_pskv.push(0xD000u64);
+        a_pskv.push(0xE000u64);
+        a_pskv.push(pt_stride);
+        a_pskv.push(8u32);
+        let s_pskv = kernel_spans(
+            "ferrite_w97_attn_qsa_pair_splitkv_i8_paged",
+            &a_pskv,
+            &[2, 16, 4],
+            32,
+        )
+        .expect("w97 pair_splitkv_paged");
+        assert_eq!(s_pskv.len(), 13);
+        assert_eq!(s_pskv[8].hi - s_pskv[8].lo, 32 * 16 * 4 * 256 * 4);
+        assert!(is_write_span(s_pskv[8].what));
+        assert_eq!(s_pskv[9].hi - s_pskv[9].lo, 32 * 16 * 4 * 4);
+        assert_eq!(s_pskv[10].hi - s_pskv[10].lo, 32 * 16 * 4 * 4);
+        assert_eq!(s_pskv[11].hi - s_pskv[11].lo, 4 * pt_stride64 * 4);
+
+        // 10. ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged (15 args).
+        let mut a_gqa = KernelArgs::new();
+        for i in 0..11u64 {
+            a_gqa.push(0x1000 + i * 0x1000);
+        }
+        a_gqa.push(0.0625f32);
+        a_gqa.push(0xD000u64);
+        a_gqa.push(0xE000u64);
+        a_gqa.push(pt_stride);
+        let s_gqa = kernel_spans(
+            "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged",
+            &a_gqa,
+            &[2, 32, 1],
+            32,
+        )
+        .expect("w97 gqa8_wmma_paged");
+        assert_eq!(s_gqa.len(), 13);
+        assert_eq!(s_gqa[11].hi - s_gqa[11].lo, pt_stride64 * 4);
+
+        // 11. ferrite_w97_attn_qsa_pair_i8_lds_paged (16 args).
+        let mut a_lds = KernelArgs::new();
+        for i in 0..11u64 {
+            a_lds.push(0x1000 + i * 0x1000);
+        }
+        a_lds.push(0.0625f32);
+        a_lds.push(128u32);
+        a_lds.push(0xD000u64);
+        a_lds.push(0xE000u64);
+        a_lds.push(pt_stride);
+        let s_lds = kernel_spans(
+            "ferrite_w97_attn_qsa_pair_i8_lds_paged",
+            &a_lds,
+            &[2, 64, 1],
+            128,
+        )
+        .expect("w97 pair_lds_paged");
+        assert_eq!(s_lds.len(), 13);
+        assert_eq!(s_lds[9].hi - s_lds[9].lo, 128 * 16 * 256);
+        assert!(is_write_span(s_lds[9].what));
+
+        // 12. ferrite_w97_attn_usel_gqa8_i8_paged (19 args), T=1024, upitch=8224.
+        let mut a_usel = KernelArgs::new();
+        for i in 0..13u64 {
+            a_usel.push(0x1000 + i * 0x1000);
+        }
+        a_usel.push(0.0625f32);
+        a_usel.push(1024u32);
+        a_usel.push(8224u32);
+        a_usel.push(0xE000u64);
+        a_usel.push(0xF000u64);
+        a_usel.push(pt_stride);
+        let s_usel = kernel_spans(
+            "ferrite_w97_attn_usel_gqa8_i8_paged",
+            &a_usel,
+            &[2, 64, 1],
+            1024,
+        )
+        .expect("w97 usel_gqa8_paged");
+        assert_eq!(s_usel.len(), 15);
+        assert_eq!(s_usel[6].hi - s_usel[6].lo, 64 * 8224 * 4);
+        assert_eq!(s_usel[7].hi - s_usel[7].lo, 64 * 8224 * 2);
+        assert_eq!(s_usel[11].hi - s_usel[11].lo, 1024 * 16 * 256);
+        assert!(is_write_span(s_usel[11].what));
+        assert_eq!(s_usel[13].hi - s_usel[13].lo, pt_stride64 * 4);
+
+        // 13. ferrite_w97_attn_usel_fallback_pair_i8_paged (17 args), T=1024.
+        let mut a_fb = KernelArgs::new();
+        for i in 0..12u64 {
+            a_fb.push(0x1000 + i * 0x1000);
+        }
+        a_fb.push(0.0625f32);
+        a_fb.push(1024u32);
+        a_fb.push(0xE000u64);
+        a_fb.push(0xF000u64);
+        a_fb.push(pt_stride);
+        let s_fb = kernel_spans(
+            "ferrite_w97_attn_usel_fallback_pair_i8_paged",
+            &a_fb,
+            &[2, 512, 1],
+            1024,
+        )
+        .expect("w97 usel_fallback_pair_paged");
+        assert_eq!(s_fb.len(), 14);
+        assert_eq!(s_fb[9].hi - s_fb[9].lo, 64 * 4);
+        assert_eq!(s_fb[10].hi - s_fb[10].lo, 1024 * 16 * 256);
+        assert!(is_write_span(s_fb[10].what));
+        assert_eq!(s_fb[12].hi - s_fb[12].lo, pt_stride64 * 4);
     }
 }

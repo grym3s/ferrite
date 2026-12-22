@@ -90,5 +90,8 @@ mod tests {
 pub mod pool;
 pub mod prefix_cache;
 
-pub use pool::{NO_PAGE, PageId, PageLayout, PagedKvPool, PoolError, SeqId, SeqKvState};
+pub use pool::{
+    CowDetach, NO_PAGE, PageId, PageLayout, PagedKvPool, PoolError, SeqId, SeqKvState,
+    WriteAllocOutcome,
+};
 pub use prefix_cache::{CacheHit, Checkpoint, ChunkHash, HybridPrefixCache, chunk_hash};

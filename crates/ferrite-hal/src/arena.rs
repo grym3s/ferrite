@@ -11,6 +11,11 @@ pub const fn align_up(n: usize, align: usize) -> usize {
     n.div_ceil(align) * align
 }
 
+/// Bit 16 of [`StepControlSlot::flags`]: when set, bits `[4*i .. 4*i+4)` carry the
+/// physical slot ID (`0..=15`) for active batch lane `i` (`0..=3`), allowing
+/// active-slot compaction without moving per-slot device state.
+pub const FERRITE_CTRL_FLAG_SLOT_MAP: u32 = 0x10000;
+
 /// 64-byte cache-line aligned control block copied asynchronously H2D once per decode/verify step
 /// over OCuLink PCIe x4 (replaces UMA spin-poll mailbox on discrete dGPUs).
 #[repr(C, align(64))]
@@ -26,6 +31,31 @@ pub struct StepControlSlot {
     pub flags: u32,
     pub seq_pos: [u32; 4],
     pub reserved: [u32; 4],
+}
+
+impl StepControlSlot {
+    /// Pack physical slot IDs (`0..=3`) for active batch indices `0..slots.len()`
+    /// into `StepControlSlot::flags` (bit 16 valid flag + 4-bit slot ID per lane).
+    #[inline]
+    pub fn pack_slot_map(slots: &[u32]) -> u32 {
+        debug_assert!(slots.len() <= 4);
+        let mut flags = FERRITE_CTRL_FLAG_SLOT_MAP;
+        for (i, &s) in slots.iter().enumerate().take(4) {
+            debug_assert!(s < 16);
+            flags |= (s & 0xF) << (i * 4);
+        }
+        flags
+    }
+
+    /// Decode physical slot ID for `batch_idx` from `flags`, matching `ferrite_ctrl_slot_id`.
+    #[inline]
+    pub const fn decode_slot_id(flags: u32, batch_idx: u32) -> u32 {
+        if (flags & FERRITE_CTRL_FLAG_SLOT_MAP) != 0 {
+            (flags >> (batch_idx * 4)) & 0xF
+        } else {
+            batch_idx
+        }
+    }
 }
 
 const _: () = {
@@ -135,5 +165,25 @@ mod tests {
             a.carve_f32(4),
             Err(HalError::SteadyStateAlloc { .. })
         ));
+    }
+
+    #[test]
+    fn step_control_slot_map_round_trip() {
+        for slots in [&[0u32][..], &[2], &[1, 3], &[3, 0, 2, 1]] {
+            let flags = StepControlSlot::pack_slot_map(slots);
+            assert_ne!(flags & FERRITE_CTRL_FLAG_SLOT_MAP, 0);
+            for (i, &expected) in slots.iter().enumerate() {
+                assert_eq!(
+                    StepControlSlot::decode_slot_id(flags, i as u32),
+                    expected,
+                    "slots={slots:?} lane={i}"
+                );
+            }
+        }
+        // Legacy flags == 0 (or any flags without bit 16 set) maps identity batch_idx -> batch_idx.
+        for batch_idx in 0..4u32 {
+            assert_eq!(StepControlSlot::decode_slot_id(0, batch_idx), batch_idx);
+            assert_eq!(StepControlSlot::decode_slot_id(0x0000_BEEF, batch_idx), batch_idx);
+        }
     }
 }

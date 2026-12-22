@@ -79,6 +79,8 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             // Wave 90 — FP16-snapshot spec conv+recurrent+norm_gate_had + restore.
             "ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap",
             "ferrite_w90_gdn_spec_restore_state_fp16snap",
+            // Wave 97 — Slot-mapped PLE speculative rollback restore.
+            "ferrite_w97_spec_restore_ple_slots",
         ],
     },
     KernelBundleSpec {
@@ -111,6 +113,12 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_w83_attn_qsa_pair_splitkv_combine",
             // Wave 88 — LDS-staged Q-fragment BQ=2 GQA-8 f16-WMMA QSA pair (<=160 VGPRs, 0 spills).
             "ferrite_w88_attn_qsa_pair_i8_lds",
+            // Wave 97 — Dynamic paged shared-pool QSA attention kernels.
+            "ferrite_w97_attn_qsa_exact_i8_paged",
+            "ferrite_w97_attn_qsa_splitkv4_i8_paged",
+            "ferrite_w97_attn_qsa_pair_splitkv_i8_paged",
+            "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged",
+            "ferrite_w97_attn_qsa_pair_i8_lds_paged",
         ],
     },
     KernelBundleSpec {
@@ -209,6 +217,9 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_w92_usel_build_g16",
             "ferrite_w92_attn_usel_gqa8_i8",
             "ferrite_w92_attn_usel_fallback_pair_i8",
+            // Wave 97 — Dynamic paged shared-pool union-tiled sparse QSA prefill.
+            "ferrite_w97_attn_usel_gqa8_i8_paged",
+            "ferrite_w97_attn_usel_fallback_pair_i8_paged",
         ],
     },
     KernelBundleSpec {
@@ -428,6 +439,8 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_ple_gate_bf16",
             "ferrite_ple_conv_inject_bf16",
             "ferrite_ple_conv_inject_bf16_multiseq",
+            // Wave 97 — Slot-mapped batched speculative PLE conv+inject with inline pre-step snapshot.
+            "ferrite_w97_ple_conv_inject_bf16_spec_batched",
         ],
     },
     // Wave 26B — the zero-spill EXACT TrellisU4 grouped-M16 MoE kernels
@@ -587,6 +600,11 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_w92_qsa_select_wide_sampled",
             "ferrite_w92_qsa_score_pages_bf16_wmma_lds_q",
             "ferrite_w92_qsa_score_pages_bf16_wmma_m64",
+            // Wave 97 — Dynamic paged shared-pool QSA block-key update & page scorers.
+            "ferrite_w97_qsa_index_bkey_update_paged_bf16",
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma",
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q",
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64",
         ],
     },
     // Wave 81 Phase 3 — C=64 chunked WY BF16-WMMA GDN prefill pipeline

@@ -7837,6 +7837,9 @@ void ferrite_w81_moe_dotrun_gu_kw1_pf(
 // ============================================================================
 __device__ __forceinline__ void ferrite_w82_wave_lds_sync() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
     __builtin_amdgcn_wave_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
 }
@@ -8261,6 +8264,9 @@ void ferrite_w82_moe_dotrun_dn_m64(
 // ============================================================================
 __device__ __forceinline__ void ferrite_w83_wg_lds_barrier() {
     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "workgroup", "local");
+#if defined(__GFX12__)
+    asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
     __builtin_amdgcn_s_barrier();
     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "workgroup", "local");
 }
@@ -8286,14 +8292,12 @@ void ferrite_w83_moe_build_groups_m128_fast(
     const uint32_t wave = tid >> 5;     // 0..7
 
     __shared__ uint32_t s_wcnt[8u * 256u];      // 8 KiB
-    __shared__ uint32_t s_min_lane[8u * 256u];  // 8 KiB
     __shared__ uint32_t s_gbase[256u];          // 1 KiB
     __shared__ uint32_t s_part[8u];             // 32 B
 
     #pragma unroll
     for (uint32_t w = 0u; w < 8u; ++w) {
         s_wcnt[w * 256u + tid] = 0u;
-        s_min_lane[w * 256u + tid] = 32u;
     }
     ferrite_w83_wg_lds_barrier();
 
@@ -8351,7 +8355,8 @@ void ferrite_w83_moe_build_groups_m128_fast(
     }
     ferrite_w83_wg_lds_barrier();
 
-    // Pass 3: strict increasing slot-order scatter per wave via wave-private LDS atomicMin.
+    // Pass 3: strict increasing slot-order scatter per wave via pure-register
+    // Wave32 readfirstlane + ballot matching (zero s_min_lane LDS, zero atomics).
     for (uint32_t base = 0u; base < n_tokens; base += 32u) {
         const uint32_t off = base + lane;
         const uint32_t slot = seg_start + off;
@@ -8362,27 +8367,29 @@ void ferrite_w83_moe_build_groups_m128_fast(
         const bool valid = (e < 256u);
         bool active = valid;
         uint32_t my_rank = 0u;
-        while (__any(active)) {
-            if (active) {
-                atomicMin(&s_min_lane[w_off + e], lane);
-            }
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-            __builtin_amdgcn_wave_barrier();
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-            const bool win = active && (__hip_atomic_load(&s_min_lane[w_off + e], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WAVEFRONT) == lane);
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-            __builtin_amdgcn_wave_barrier();
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-            if (win) {
-                __hip_atomic_store(&s_min_lane[w_off + e], 32u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WAVEFRONT);
-                my_rank = __hip_atomic_load(&s_wcnt[w_off + e], __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WAVEFRONT);
-                __hip_atomic_store(&s_wcnt[w_off + e], my_rank + 1u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_WAVEFRONT);
+        while (active) {
+            const uint32_t cur_exp = __builtin_amdgcn_readfirstlane(e);
+            const bool match = (e == cur_exp);
+            const uint32_t mask = __builtin_amdgcn_ballot_w32(match);
+            if (match) {
+                const uint32_t lane_mask = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+                const uint32_t local_rank = __popc(mask & lane_mask);
+                const uint32_t count = __popc(mask);
+                const uint32_t first_lane = static_cast<uint32_t>(__builtin_ctz(mask));
+                uint32_t base_rank = 0u;
+                if (local_rank == 0u) {
+                    const uint32_t idx = w_off + cur_exp;
+                    base_rank = s_wcnt[idx];
+                    s_wcnt[idx] = base_rank + count;
+                }
+                base_rank = __builtin_amdgcn_readlane(base_rank, first_lane);
+                my_rank = base_rank + local_rank;
                 active = false;
             }
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-            __builtin_amdgcn_wave_barrier();
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
         }
+#if defined(__GFX12__)
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
         if (valid) {
             const uint32_t g = s_gbase[e] + (my_rank >> 7);
             const uint32_t in_g = my_rank & 127u;

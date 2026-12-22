@@ -1,12 +1,15 @@
 //! Paged KV pool: fixed `block_size`-token pages (`i8` / `i4r`), a free-list
-//! allocator with `Vec<u32>` page refcounts, per-sequence [`SeqKvState`]
+//! and evictable VRAM prefix cache LRU allocator with `Vec<u32>` page refcounts
+//! and monotonic per-page generation counters, per-sequence [`SeqKvState`]
 //! (page table, token length, GDN ping-pong parity bit, rolling conv/QSA-tail
-//! ring cursor), speculative commit/rollback, and O(1)-per-page CoW
-//! [`PagedKvPool::fork_sequence`].
+//! ring cursor), speculative commit/rollback, zero-copy VRAM prefix
+//! resurrection, and CoW-aware write allocation / [`PagedKvPool::fork_sequence`].
 //!
 //! Physical page geometry is the paged kernel's consumer contract:
 //! `k_pages_i8 [n_pages, 2, 4, 256]` (`kernels/hip/gfx1201/ferrite_attn_qsa_decode.hip:12`).
 //! The pool owns page bookkeeping only — no GPU, no HTTP (ADR 0001).
+
+use std::collections::VecDeque;
 
 use serde::Serialize;
 
@@ -55,6 +58,39 @@ pub struct SeqKvState {
     pub draft_base: usize,
 }
 
+impl SeqKvState {
+    fn empty() -> Self {
+        Self {
+            page_table: Vec::new(),
+            token_len: 0,
+            gdn_ping_pong: 0,
+            ring_cursor: 0,
+            drafted: 0,
+            draft_base: 0,
+        }
+    }
+}
+
+/// Shared partial page that was Copy-on-Write detached during
+/// [`PagedKvPool::ensure_writable_range`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct CowDetach {
+    pub logical_page: usize,
+    pub old_page: PageId,
+    pub new_page: PageId,
+}
+
+/// Device-side updates produced by [`PagedKvPool::ensure_writable_range`].
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WriteAllocOutcome {
+    /// Newly mapped or CoW-detached `(logical_page, new_phys_page)` entries
+    /// that must be updated in the device page table.
+    pub table_updates: Vec<(usize, PageId)>,
+    /// Shared partial pages that were CoW-detached; the GPU backend must copy
+    /// `old_page -> new_page` across all QSA layers before writing new tokens into the tail.
+    pub cow_copies: Vec<CowDetach>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum PoolError {
     #[error("pool has no free page (capacity {capacity} pages exhausted)")]
@@ -71,11 +107,19 @@ pub enum PoolError {
     RollbackBeyondDraft { seq: SeqId, accepted: usize, base: usize, drafted: usize },
 }
 
-/// Fixed-page KV pool with free-list allocation, refcounted CoW forks and
-/// speculative commit/rollback.
+/// Fixed-page KV pool with free-list allocation, evictable VRAM prefix cache
+/// LRU, monotonic per-page generation counters, refcounted CoW forks/writes,
+/// and speculative commit/rollback.
 ///
 /// Invariants:
-/// - `page_refcounts[p] == 0` iff page `p` sits on the free list.
+/// - Every physical page `p` is in exactly one of three states:
+///   1. **In-use**: `page_refcounts[p] > 0` and `!in_cached_lru[p]`.
+///   2. **Free-immediate**: `page_refcounts[p] == 0`, `!in_cached_lru[p]`,
+///      and `p` sits once on `free_list` (preferred first by `alloc_page`).
+///   3. **Cached-evictable**: `page_refcounts[p] == 0`, `in_cached_lru[p]`,
+///      and `p` has a live entry in `cached_lru` (evicted FIFO/LRU only when
+///      `free_list` is empty).
+/// - `n_in_use + free_list.len() + cached_count == n_pages`.
 /// - A seq's page table never references a page with refcount 0.
 /// - `ring_cursor == token_len % ring_capacity` after every commit/rollback.
 #[derive(Clone, Debug)]
@@ -85,8 +129,23 @@ pub struct PagedKvPool {
     ring_capacity: usize,
     n_pages: usize,
     page_refcounts: Vec<u32>,
-    /// LIFO free list; `free_list[i]` is a page id with refcount 0.
+    /// Monotonic generation bumped every time `alloc_page` hands out page `p`.
+    page_gen: Vec<u64>,
+    /// Number of physical pages with `page_refcounts[p] > 0`.
+    n_in_use: usize,
+    /// LIFO free list; `free_list[i]` is a page id with refcount 0 and `!in_cached_lru`.
     free_list: Vec<PageId>,
+    /// FIFO/LRU queue of `(page_id, stamp)` entries for evictable VRAM prefix pages.
+    /// Entries whose stamp does not match `lru_stamp[p]` are stale and skipped lazily.
+    cached_lru: VecDeque<(PageId, u64)>,
+    /// Exact membership flag for evictable VRAM cache pages (`refcount == 0`).
+    in_cached_lru: Vec<bool>,
+    /// Latest valid `cached_lru` stamp for each page (`0` when not cached).
+    lru_stamp: Vec<u64>,
+    /// Monotonic clock assigning unique stamps for `cached_lru` pushes/touches.
+    lru_clock: u64,
+    /// Exact count of pages with `in_cached_lru[p] == true`.
+    cached_count: usize,
     seqs: Vec<Option<SeqKvState>>,
 }
 
@@ -105,6 +164,9 @@ impl PagedKvPool {
         let bytes_per_page = geometry.bytes_per_token() * block_size;
         let layout = PageLayout { dtype, block_size, bytes_per_page };
         let page_refcounts = vec![0_u32; n_pages];
+        let page_gen = vec![0_u64; n_pages];
+        let in_cached_lru = vec![false; n_pages];
+        let lru_stamp = vec![0_u64; n_pages];
         // Reverse so the first allocations hand out page 0, 1, 2, ... in order.
         let free_list: Vec<PageId> = (0..n_pages as PageId).rev().collect();
         Self {
@@ -113,7 +175,14 @@ impl PagedKvPool {
             ring_capacity,
             n_pages,
             page_refcounts,
+            page_gen,
+            n_in_use: 0,
             free_list,
+            cached_lru: VecDeque::new(),
+            in_cached_lru,
+            lru_stamp,
+            lru_clock: 0,
+            cached_count: 0,
             seqs: Vec::new(),
         }
     }
@@ -131,15 +200,30 @@ impl PagedKvPool {
         self.n_pages
     }
 
-    /// Number of sequence slots created by [`Self::new_seq`] (including
-    /// finished requests — the pool never retires seq ids).
+    /// Number of sequence slots created by [`Self::new_seq`] or
+    /// [`Self::ensure_seq_slot`].
     pub const fn n_seqs(&self) -> usize {
         self.seqs.len()
     }
 
     /// Pages currently referenced by at least one sequence.
     pub fn n_pages_in_use(&self) -> usize {
-        self.page_refcounts.iter().filter(|&&r| r > 0).count()
+        self.n_in_use
+    }
+
+    /// Unreferenced pages immediately available on the free list (not holding cached prefixes).
+    pub fn n_pages_free_immediate(&self) -> usize {
+        self.free_list.len()
+    }
+
+    /// Unreferenced pages currently retained in the evictable VRAM prefix cache LRU.
+    pub fn n_pages_cached(&self) -> usize {
+        self.cached_count
+    }
+
+    /// Total pages available for allocation (`free_list` + evictable `cached_lru`).
+    pub fn n_pages_available(&self) -> usize {
+        self.n_pages - self.n_in_use
     }
 
     /// Tokens one physical page holds.
@@ -147,28 +231,114 @@ impl PagedKvPool {
         self.layout.block_size
     }
 
-    /// Refcount of one page (0 = free).
+    /// Refcount of one page (0 = free or cached-evictable).
     pub fn page_refcount(&self, page: PageId) -> u32 {
         self.page_refcounts[page as usize]
+    }
+
+    /// Monotonic allocation generation counter of one physical page.
+    pub fn page_gen(&self, page: PageId) -> u64 {
+        self.page_gen[page as usize]
     }
 
     /// Create an empty sequence. Returns its [`SeqId`].
     pub fn new_seq(&mut self) -> SeqId {
         let id = self.seqs.len() as SeqId;
-        self.seqs.push(Some(SeqKvState {
-            page_table: Vec::new(),
-            token_len: 0,
-            gdn_ping_pong: 0,
-            ring_cursor: 0,
-            drafted: 0,
-            draft_base: 0,
-        }));
+        self.seqs.push(Some(SeqKvState::empty()));
         id
+    }
+
+    /// Ensure fixed sequence slot `seq` exists; if currently `None` (or beyond
+    /// `seqs.len()`), initialize it to an empty [`SeqKvState`].
+    pub fn ensure_seq_slot(&mut self, seq: SeqId) {
+        let idx = seq as usize;
+        if self.seqs.len() <= idx {
+            self.seqs.resize(idx + 1, None);
+        }
+        if self.seqs[idx].is_none() {
+            self.seqs[idx] = Some(SeqKvState::empty());
+        }
     }
 
     /// Borrow one sequence's state.
     pub fn seq(&self, seq: SeqId) -> Option<&SeqKvState> {
         self.seqs.get(seq as usize)?.as_ref()
+    }
+
+    /// Borrow one sequence's logical-to-physical page table.
+    pub fn page_table(&self, seq: SeqId) -> Result<&[PageId], PoolError> {
+        Ok(&self.state(seq)?.page_table)
+    }
+
+    /// Return the first `n_pages` `(page_id, page_gen)` pairs of `seq` for
+    /// recording a zero-copy VRAM prefix snapshot.
+    pub fn snapshot_page_gens(
+        &self,
+        seq: SeqId,
+        n_pages: usize,
+    ) -> Result<Vec<(PageId, u64)>, PoolError> {
+        let st = self.state(seq)?;
+        let count = n_pages.min(st.page_table.len());
+        let mut out = Vec::with_capacity(count);
+        for &page in &st.page_table[..count] {
+            let generation = if page != NO_PAGE { self.page_gen[page as usize] } else { 0 };
+            out.push((page, generation));
+        }
+        Ok(out)
+    }
+
+    /// Decrement refcounts for all pages in `seq` and remove `seq` (sets slot to `None`).
+    ///
+    /// When `retain_in_cache` is `true`, any page whose refcount drops to `0` is
+    /// moved to the back of `cached_lru` with its `page_gen` preserved so a later
+    /// sequence sharing the prefix can resurrect it zero-copy via
+    /// [`Self::adopt_prefix_pages`]. When `false`, pages dropping to `0` go
+    /// straight to `free_list`.
+    ///
+    /// Returns the `(PageId, page_gen)` pairs that belonged to `seq`.
+    pub fn free_seq(
+        &mut self,
+        seq: SeqId,
+        retain_in_cache: bool,
+    ) -> Result<Vec<(PageId, u64)>, PoolError> {
+        let st = self
+            .seqs
+            .get_mut(seq as usize)
+            .and_then(Option::take)
+            .ok_or(PoolError::UnknownSeq(seq))?;
+        let mut pages = Vec::with_capacity(st.page_table.len());
+        for &page in &st.page_table {
+            if page != NO_PAGE {
+                pages.push((page, self.page_gen[page as usize]));
+                self.release_page(page, retain_in_cache)?;
+            }
+        }
+        Ok(pages)
+    }
+
+    /// Free any existing pages on `seq` (if present) and reset `seq` to a fresh
+    /// empty [`SeqKvState`].
+    pub fn reset_seq(
+        &mut self,
+        seq: SeqId,
+        retain_in_cache: bool,
+    ) -> Result<Vec<(PageId, u64)>, PoolError> {
+        let idx = seq as usize;
+        if self.seqs.len() <= idx {
+            self.seqs.resize(idx + 1, None);
+        }
+        let mut pages = Vec::new();
+        if let Some(old) = self.seqs[idx].take() {
+            pages.reserve(old.page_table.len());
+            for &page in &old.page_table {
+                if page != NO_PAGE {
+                    pages.push((page, self.page_gen[page as usize]));
+                    self.release_page(page, retain_in_cache)?;
+                }
+            }
+        }
+        self.seqs[idx] = Some(SeqKvState::empty());
+        Ok(pages)
     }
 
     fn state(&self, seq: SeqId) -> Result<&SeqKvState, PoolError> {
@@ -179,27 +349,281 @@ impl PagedKvPool {
         self.seqs.get_mut(seq as usize).and_then(|s| s.as_mut()).ok_or(PoolError::UnknownSeq(seq))
     }
 
-    /// Free-list allocator: pop one page. Errors when the pool is exhausted.
-    pub fn alloc_page(&mut self) -> Result<PageId, PoolError> {
-        match self.free_list.pop() {
-            Some(p) => {
-                self.page_refcounts[p as usize] = 1;
-                Ok(p)
-            }
-            None => Err(PoolError::OutOfPages { capacity: self.n_pages }),
+    fn push_cached_lru(&mut self, page: PageId) {
+        let idx = page as usize;
+        debug_assert_eq!(self.page_refcounts[idx], 0);
+        debug_assert!(!self.in_cached_lru[idx]);
+        self.lru_clock += 1;
+        let stamp = self.lru_clock;
+        self.in_cached_lru[idx] = true;
+        self.lru_stamp[idx] = stamp;
+        self.cached_count += 1;
+        self.cached_lru.push_back((page, stamp));
+        self.maybe_compact_cached_lru();
+    }
+
+    fn maybe_compact_cached_lru(&mut self) {
+        let threshold = self.cached_count.saturating_mul(2).saturating_add(64);
+        if self.cached_lru.len() > threshold {
+            let in_cached = &self.in_cached_lru;
+            let refcounts = &self.page_refcounts;
+            let stamps = &self.lru_stamp;
+            self.cached_lru.retain(|&(p, stamp)| {
+                let idx = p as usize;
+                in_cached[idx] && refcounts[idx] == 0 && stamps[idx] == stamp
+            });
         }
     }
 
-    /// Free-list allocator: decrement a page's refcount; return it to the
-    /// free list only when the refcount reaches 0 (CoW shared pages survive).
-    pub fn free_page(&mut self, page: PageId) -> Result<(), PoolError> {
-        let r = &mut self.page_refcounts[page as usize];
+    fn release_page(&mut self, page: PageId, retain_in_cache: bool) -> Result<(), PoolError> {
+        let idx = page as usize;
+        let r = &mut self.page_refcounts[idx];
         if *r == 0 {
             return Err(PoolError::NotReferenced(page));
         }
         *r -= 1;
         if *r == 0 {
-            self.free_list.push(page);
+            self.n_in_use -= 1;
+            if retain_in_cache {
+                self.push_cached_lru(page);
+            } else {
+                self.free_list.push(page);
+            }
+        }
+        Ok(())
+    }
+
+    /// Allocate one physical page: pops from `free_list` first, then evicts the
+    /// oldest page from `cached_lru` FIFO/LRU if `free_list` is empty. Increments
+    /// `page_gen[p]` on every allocation. Errors only when every physical page is
+    /// actively referenced.
+    pub fn alloc_page(&mut self) -> Result<PageId, PoolError> {
+        if let Some(p) = self.free_list.pop() {
+            let idx = p as usize;
+            debug_assert_eq!(self.page_refcounts[idx], 0);
+            debug_assert!(!self.in_cached_lru[idx]);
+            self.in_cached_lru[idx] = false;
+            self.page_gen[idx] += 1;
+            self.page_refcounts[idx] = 1;
+            self.n_in_use += 1;
+            return Ok(p);
+        }
+
+        while let Some((p, stamp)) = self.cached_lru.pop_front() {
+            let idx = p as usize;
+            if !self.in_cached_lru[idx]
+                || self.page_refcounts[idx] > 0
+                || self.lru_stamp[idx] != stamp
+            {
+                continue;
+            }
+            self.in_cached_lru[idx] = false;
+            self.lru_stamp[idx] = 0;
+            self.cached_count -= 1;
+            self.page_gen[idx] += 1;
+            self.page_refcounts[idx] = 1;
+            self.n_in_use += 1;
+            return Ok(p);
+        }
+
+        Err(PoolError::OutOfPages { capacity: self.n_pages })
+    }
+
+    /// Free-list allocator: decrement a page's refcount; return it to the
+    /// free list only when the refcount reaches 0 (CoW shared pages survive).
+    pub fn free_page(&mut self, page: PageId) -> Result<(), PoolError> {
+        self.release_page(page, false)
+    }
+
+    /// Returns `true` iff every `(page, gen)` still holds its exact generation
+    /// in VRAM (either actively referenced or retained in `cached_lru` without
+    /// having been evicted or overwritten by any subsequent `alloc_page`).
+    pub fn are_cached_pages_valid(&self, pages: &[(PageId, u64)]) -> bool {
+        pages.iter().all(|&(p, g)| {
+            let idx = p as usize;
+            idx < self.n_pages
+                && self.page_gen[idx] == g
+                && (self.page_refcounts[idx] > 0 || self.in_cached_lru[idx])
+        })
+    }
+
+    /// Atomically attach an existing VRAM prefix (`pages`) to `dst_seq` zero-copy.
+    ///
+    /// If any page in `pages` was evicted or reused (`!are_cached_pages_valid`),
+    /// returns `Ok(false)` without mutating anything so the caller can fall back
+    /// to Host-RAM restore. Otherwise resets `dst_seq` (releasing any old pages
+    /// of `dst_seq` to `free_list`), attaches every page in `pages` (resurrecting
+    /// any `refcount == 0` pages from `cached_lru` and bumping refcounts), sets
+    /// `token_len`, `drafted = 0`, `draft_base = token_len`, and
+    /// `ring_cursor = token_len % ring_capacity`, and returns `Ok(true)`.
+    pub fn adopt_prefix_pages(
+        &mut self,
+        dst_seq: SeqId,
+        pages: &[(PageId, u64)],
+        token_len: usize,
+    ) -> Result<bool, PoolError> {
+        if !self.are_cached_pages_valid(pages) {
+            return Ok(false);
+        }
+
+        // Acquire references before releasing dst_seq's old pages so any overlap
+        // between old and adopted pages never drops transiently to refcount 0.
+        let mut new_table = Vec::with_capacity(pages.len());
+        for &(p, _) in pages {
+            let idx = p as usize;
+            if self.page_refcounts[idx] == 0 {
+                debug_assert!(self.in_cached_lru[idx]);
+                self.in_cached_lru[idx] = false;
+                self.lru_stamp[idx] = 0;
+                self.cached_count -= 1;
+                self.n_in_use += 1;
+            }
+            self.page_refcounts[idx] += 1;
+            new_table.push(p);
+        }
+
+        let dst_idx = dst_seq as usize;
+        if self.seqs.len() <= dst_idx {
+            self.seqs.resize(dst_idx + 1, None);
+        }
+        if let Some(old) = self.seqs[dst_idx].take() {
+            for &page in &old.page_table {
+                if page != NO_PAGE {
+                    self.release_page(page, false)?;
+                }
+            }
+        }
+
+        self.seqs[dst_idx] = Some(SeqKvState {
+            page_table: new_table,
+            token_len,
+            gdn_ping_pong: 0,
+            ring_cursor: token_len % self.ring_capacity,
+            drafted: 0,
+            draft_base: token_len,
+        });
+        Ok(true)
+    }
+
+    /// Refresh LRU recency of any valid unreferenced pages in `pages` that
+    /// currently reside in `cached_lru`.
+    pub fn touch_cached_pages(&mut self, pages: &[(PageId, u64)]) {
+        for &(p, g) in pages {
+            let idx = p as usize;
+            if idx < self.n_pages
+                && self.page_gen[idx] == g
+                && self.in_cached_lru[idx]
+                && self.page_refcounts[idx] == 0
+            {
+                self.lru_clock += 1;
+                let stamp = self.lru_clock;
+                self.lru_stamp[idx] = stamp;
+                self.cached_lru.push_back((p, stamp));
+            }
+        }
+        self.maybe_compact_cached_lru();
+    }
+
+    /// Ensure every logical page covering `start_pos .. start_pos + count` is
+    /// mapped and exclusively owned (`refcount == 1`) by `seq`.
+    ///
+    /// - Missing slots (`NO_PAGE` or beyond `page_table.len()`) allocate a fresh page.
+    /// - Shared slots (`refcount > 1`) CoW-detach into a fresh page; when the
+    ///   write starts mid-page (`pg * block_size < start_pos`), the detachment
+    ///   is recorded in [`WriteAllocOutcome::cow_copies`] so the GPU backend
+    ///   copies the preserved prefix slots `0 .. start_pos % block_size` before
+    ///   writing the new tail tokens.
+    /// - Atomic on [`PoolError::OutOfPages`]: if the pool lacks enough available
+    ///   pages for the entire range, returns `Err` without mutating any state.
+    pub fn ensure_writable_range(
+        &mut self,
+        seq: SeqId,
+        start_pos: usize,
+        count: usize,
+    ) -> Result<WriteAllocOutcome, PoolError> {
+        let _ = self.state(seq)?;
+        if count == 0 {
+            return Ok(WriteAllocOutcome::default());
+        }
+
+        let bs = self.layout.block_size;
+        let first_page = start_pos / bs;
+        let last_page_excl = (start_pos + count).div_ceil(bs);
+
+        let mut needed = 0usize;
+        {
+            let st = self.state(seq)?;
+            for pg in first_page..last_page_excl {
+                let current = st.page_table.get(pg).copied().unwrap_or(NO_PAGE);
+                if current == NO_PAGE || self.page_refcounts[current as usize] > 1 {
+                    needed += 1;
+                }
+            }
+        }
+        if needed > self.n_pages_available() {
+            return Err(PoolError::OutOfPages { capacity: self.n_pages });
+        }
+
+        {
+            let st = self.state_mut(seq)?;
+            if st.page_table.len() < last_page_excl {
+                st.page_table.resize(last_page_excl, NO_PAGE);
+            }
+        }
+
+        let mut outcome = WriteAllocOutcome::default();
+        for pg in first_page..last_page_excl {
+            let current = self.state(seq)?.page_table[pg];
+            if current != NO_PAGE && self.page_refcounts[current as usize] == 1 {
+                continue;
+            }
+            let fresh = self.alloc_page()?;
+            if current != NO_PAGE {
+                self.free_page(current)?;
+                if pg * bs < start_pos {
+                    outcome.cow_copies.push(CowDetach {
+                        logical_page: pg,
+                        old_page: current,
+                        new_page: fresh,
+                    });
+                }
+            }
+            self.state_mut(seq)?.page_table[pg] = fresh;
+            outcome.table_updates.push((pg, fresh));
+        }
+
+        Ok(outcome)
+    }
+
+    /// Set `seq`'s committed token length directly, clearing any pending draft
+    /// bookkeeping, syncing `ring_cursor = new_token_len % ring_capacity`, and
+    /// freeing any trailing pages past `new_token_len.div_ceil(block_size)`.
+    pub fn set_committed_len(
+        &mut self,
+        seq: SeqId,
+        new_token_len: usize,
+        retain_freed_in_cache: bool,
+    ) -> Result<(), PoolError> {
+        let bs = self.layout.block_size;
+        let keep_pages = new_token_len.div_ceil(bs);
+        let ring_capacity = self.ring_capacity;
+        let trailing = {
+            let st = self.state_mut(seq)?;
+            let tail = if st.page_table.len() > keep_pages {
+                st.page_table.split_off(keep_pages)
+            } else {
+                Vec::new()
+            };
+            st.token_len = new_token_len;
+            st.drafted = 0;
+            st.draft_base = new_token_len;
+            st.ring_cursor = new_token_len % ring_capacity;
+            tail
+        };
+        for page in trailing {
+            if page != NO_PAGE {
+                self.release_page(page, retain_freed_in_cache)?;
+            }
         }
         Ok(())
     }
@@ -341,6 +765,13 @@ impl PagedKvPool {
     /// sibling's pages are released first.
     pub fn fork_sequence(&mut self, src_seq: SeqId, dst_seq: SeqId) -> Result<(), PoolError> {
         let src = self.state(src_seq)?.clone();
+        // Bump refcounts first so shared pages (even if src_seq == dst_seq)
+        // never drop transiently to refcount 0 while releasing old dst pages.
+        for &page in &src.page_table {
+            if page != NO_PAGE {
+                self.page_refcounts[page as usize] += 1;
+            }
+        }
         // Release a previous sibling's pages so overwriting dst cannot leak.
         let old_pages: Vec<PageId> = self
             .seqs
@@ -351,12 +782,6 @@ impl PagedKvPool {
         for &page in &old_pages {
             if page != NO_PAGE {
                 self.free_page(page)?;
-            }
-        }
-        // Bump refcounts so the shared pages survive any later free.
-        for &page in &src.page_table {
-            if page != NO_PAGE {
-                self.page_refcounts[page as usize] += 1;
             }
         }
         let dst_state = SeqKvState {
@@ -588,5 +1013,374 @@ mod tests {
                 done += chunk;
             }
         }
+    }
+
+    fn assert_pool_invariants(pool: &PagedKvPool) {
+        let counted_in_use = pool.page_refcounts.iter().filter(|&&r| r > 0).count();
+        let counted_cached = pool.in_cached_lru.iter().filter(|&&c| c).count();
+        assert_eq!(pool.n_pages_in_use(), counted_in_use, "n_in_use must match refcounts");
+        assert_eq!(pool.n_pages_cached(), counted_cached, "cached_count must match flags");
+        assert_eq!(
+            pool.n_pages_in_use() + pool.n_pages_free_immediate() + pool.n_pages_cached(),
+            pool.n_pages(),
+            "in_use + free_immediate + cached must partition n_pages"
+        );
+        assert_eq!(
+            pool.n_pages_available(),
+            pool.n_pages_free_immediate() + pool.n_pages_cached(),
+            "n_pages_available must equal free_immediate + cached"
+        );
+        let mut seen_free = vec![false; pool.n_pages()];
+        for &p in &pool.free_list {
+            let idx = p as usize;
+            assert!(!seen_free[idx], "duplicate page {p} in free_list");
+            seen_free[idx] = true;
+            assert_eq!(pool.page_refcounts[idx], 0, "free_list page {p} must have refcount 0");
+            assert!(!pool.in_cached_lru[idx], "free_list page {p} must not be in cached_lru");
+        }
+        for p in 0..pool.n_pages() {
+            if pool.page_refcounts[p] > 0 {
+                assert!(!pool.in_cached_lru[p], "in-use page {p} must not be in cached_lru");
+                assert!(!seen_free[p], "in-use page {p} must not be in free_list");
+            }
+        }
+    }
+
+    #[test]
+    fn retain_in_cache_drains_free_list_first_then_evicts_lru_fifo_and_bumps_gen() {
+        let mut pool = pool_i8(4);
+        assert_pool_invariants(&pool);
+        let seq = pool.new_seq();
+        pool.commit_tokens_full_for_test(seq, 8); // pages 0, 1
+        assert_eq!(pool.page_table(seq).unwrap(), &[0, 1]);
+        assert_eq!(pool.page_gen(0), 1);
+        assert_eq!(pool.page_gen(1), 1);
+        assert_eq!(pool.n_pages_in_use(), 2);
+        assert_eq!(pool.n_pages_free_immediate(), 2);
+        assert_eq!(pool.n_pages_cached(), 0);
+        assert_eq!(pool.n_pages_available(), 2);
+
+        let retained = pool.free_seq(seq, true).unwrap();
+        assert_eq!(retained, vec![(0, 1), (1, 1)]);
+        assert_eq!(pool.seq(seq), None);
+        assert_eq!(pool.n_pages_in_use(), 0);
+        assert_eq!(pool.n_pages_free_immediate(), 2);
+        assert_eq!(pool.n_pages_cached(), 2);
+        assert_eq!(pool.n_pages_available(), 4);
+        assert!(pool.are_cached_pages_valid(&retained));
+        assert_pool_invariants(&pool);
+
+        // alloc_page() must drain free_list (pages 2, 3) BEFORE touching cached_lru.
+        let p2 = pool.alloc_page().unwrap();
+        let p3 = pool.alloc_page().unwrap();
+        assert_eq!((p2, p3), (2, 3));
+        assert_eq!(pool.page_gen(2), 1);
+        assert_eq!(pool.page_gen(3), 1);
+        assert_eq!(pool.n_pages_free_immediate(), 0);
+        assert_eq!(pool.n_pages_cached(), 2);
+        assert!(pool.are_cached_pages_valid(&retained));
+        assert_pool_invariants(&pool);
+
+        // Next alloc_page() must evict the oldest cached page (0) FIFO and bump page_gen.
+        let ev0 = pool.alloc_page().unwrap();
+        assert_eq!(ev0, 0);
+        assert_eq!(pool.page_gen(0), 2);
+        assert_eq!(pool.n_pages_cached(), 1);
+        assert!(!pool.are_cached_pages_valid(&retained), "evicting page 0 invalidates prefix");
+        assert!(pool.are_cached_pages_valid(&[(1, 1)]), "page 1 is still cached");
+        assert_pool_invariants(&pool);
+
+        // Next alloc_page() evicts page 1 and exhausts the pool.
+        let ev1 = pool.alloc_page().unwrap();
+        assert_eq!(ev1, 1);
+        assert_eq!(pool.page_gen(1), 2);
+        assert_eq!(pool.n_pages_cached(), 0);
+        assert_eq!(pool.n_pages_available(), 0);
+        assert!(!pool.are_cached_pages_valid(&[(1, 1)]));
+        assert_eq!(pool.alloc_page(), Err(PoolError::OutOfPages { capacity: 4 }));
+        assert_pool_invariants(&pool);
+    }
+
+    #[test]
+    fn adopt_prefix_pages_resurrects_from_cache_and_is_atomic_on_eviction() {
+        let mut pool = pool_i8(4);
+        pool.ensure_seq_slot(0);
+        pool.ensure_seq_slot(1);
+
+        // Seq 0 populates 8 tokens (pages 0, 1) and snapshots them.
+        pool.commit_tokens_full_for_test(0, 8);
+        let snap = pool.snapshot_page_gens(0, 2).unwrap();
+        assert_eq!(snap, vec![(0, 1), (1, 1)]);
+
+        // Seq 1 holds its own page (page 2).
+        pool.commit_tokens_full_for_test(1, 4);
+        assert_eq!(pool.page_table(1).unwrap(), &[2]);
+
+        // Free seq 0 into VRAM cache.
+        pool.free_seq(0, true).unwrap();
+        assert_eq!(pool.n_pages_cached(), 2);
+        assert_eq!(pool.n_pages_free_immediate(), 1); // page 3
+        assert_pool_invariants(&pool);
+
+        // Seq 1 adopts seq 0's cached prefix zero-copy: pages 0, 1 resurrected,
+        // old page 2 released to free_list.
+        assert!(pool.adopt_prefix_pages(1, &snap, 8).unwrap());
+        let st1 = pool.seq(1).unwrap();
+        assert_eq!(st1.page_table, vec![0, 1]);
+        assert_eq!(st1.token_len, 8);
+        assert_eq!(st1.drafted, 0);
+        assert_eq!(st1.draft_base, 8);
+        assert_eq!(st1.ring_cursor, 8);
+        assert_eq!(pool.n_pages_cached(), 0, "resurrected pages removed from cached_count");
+        assert_eq!(pool.n_pages_in_use(), 2);
+        assert_eq!(pool.n_pages_free_immediate(), 2);
+        assert_eq!(pool.page_refcount(0), 1);
+        assert_eq!(pool.page_refcount(1), 1);
+        assert_eq!(pool.page_refcount(2), 0);
+        assert_pool_invariants(&pool);
+
+        // Adopting the exact pages seq 1 already owns must not corrupt free_list or refcounts.
+        assert!(pool.adopt_prefix_pages(1, &snap, 8).unwrap());
+        assert_eq!(pool.page_refcount(0), 1);
+        assert_eq!(pool.page_refcount(1), 1);
+        assert_pool_invariants(&pool);
+
+        // Free seq 1 to cache, then drain free_list (2 pages) + evict 1 cached page (page 0).
+        pool.free_seq(1, true).unwrap();
+        assert_eq!(pool.n_pages_cached(), 2);
+        pool.ensure_seq_slot(2);
+        pool.commit_tokens_full_for_test(2, 12); // consumes 2 free pages + evicts page 0
+        assert_eq!(pool.n_pages_cached(), 1, "only page 1 remains cached");
+        let seq2_before = pool.seq(2).unwrap().clone();
+        assert_pool_invariants(&pool);
+
+        // Atomic failure: page 0 was evicted so adopt_prefix_pages returns Ok(false)
+        // and mutates neither seq 2 nor page 1's cached state.
+        assert!(!pool.adopt_prefix_pages(2, &snap, 8).unwrap());
+        assert_eq!(pool.seq(2).unwrap(), &seq2_before);
+        assert_eq!(pool.n_pages_cached(), 1);
+        assert_eq!(pool.page_refcount(1), 0);
+        assert_pool_invariants(&pool);
+
+        // Freeing a sequence with retain_in_cache = false must not leave pages adoptable.
+        let non_cached = pool.free_seq(2, false).unwrap();
+        assert!(!pool.are_cached_pages_valid(&non_cached));
+        assert!(!pool.adopt_prefix_pages(0, &non_cached, 12).unwrap());
+        assert_eq!(pool.seq(0), None, "failed adopt must not create or mutate dst_seq");
+        assert_pool_invariants(&pool);
+    }
+
+    #[test]
+    fn touch_and_resurrect_preserve_exact_lru_order_and_bound_queue() {
+        let mut pool = pool_i8(3);
+        let s0 = pool.new_seq();
+        let s1 = pool.new_seq();
+        let s2 = pool.new_seq();
+        pool.commit_tokens_full_for_test(s0, 4); // page 0
+        pool.commit_tokens_full_for_test(s1, 4); // page 1
+        pool.commit_tokens_full_for_test(s2, 4); // page 2
+        let p0 = pool.free_seq(s0, true).unwrap(); // cached order: [0]
+        let p1 = pool.free_seq(s1, true).unwrap(); // cached order: [0, 1]
+        let _p2 = pool.free_seq(s2, true).unwrap(); // cached order: [0, 1, 2]
+        assert_eq!(pool.n_pages_cached(), 3);
+
+        // Touch page 0 many times: moves 0 to MRU and exercises lazy compaction.
+        for _ in 0..150 {
+            pool.touch_cached_pages(&p0);
+        }
+        assert_eq!(pool.n_pages_cached(), 3);
+        assert!(pool.cached_lru.len() <= 70, "stale entries must be compacted");
+        assert_pool_invariants(&pool);
+
+        // Resurrect page 1 then re-cache it: cached order becomes [2, 0, 1].
+        assert!(pool.adopt_prefix_pages(s1, &p1, 4).unwrap());
+        assert_eq!(pool.n_pages_cached(), 2);
+        pool.free_seq(s1, true).unwrap();
+        assert_eq!(pool.n_pages_cached(), 3);
+        assert_pool_invariants(&pool);
+
+        // Eviction must strictly follow true LRU order: 2, then 0, then 1.
+        assert_eq!(pool.alloc_page().unwrap(), 2);
+        assert_eq!(pool.alloc_page().unwrap(), 0);
+        assert_eq!(pool.alloc_page().unwrap(), 1);
+        assert_eq!(pool.n_pages_cached(), 0);
+        assert_pool_invariants(&pool);
+    }
+
+    #[test]
+    fn ensure_writable_range_cow_detaches_partial_shared_pages_and_is_atomic_on_oom() {
+        let mut pool = pool_i8(5);
+        pool.ensure_seq_slot(0);
+        pool.ensure_seq_slot(1);
+        pool.ensure_seq_slot(2);
+
+        // Seq 0 writes 6 tokens (pages 0, 1; page 1 partial with 2 tokens).
+        let out0 = pool.ensure_writable_range(0, 0, 6).unwrap();
+        assert_eq!(out0.table_updates, vec![(0, 0), (1, 1)]);
+        assert!(out0.cow_copies.is_empty());
+        pool.set_committed_len(0, 6, false).unwrap();
+
+        // Seq 1 shares seq 0's 6-token prefix zero-copy.
+        let snap0 = pool.snapshot_page_gens(0, 2).unwrap();
+        assert!(pool.adopt_prefix_pages(1, &snap0, 6).unwrap());
+        assert_eq!(pool.page_refcount(0), 2);
+        assert_eq!(pool.page_refcount(1), 2);
+        assert_pool_invariants(&pool);
+
+        // Partial shared write on seq 1 starting at pos 6 (6 % 4 == 2 != 0) across
+        // logical page 1 (shared partial -> CoW copy required) and logical page 2 (fresh).
+        let out1 = pool.ensure_writable_range(1, 6, 4).unwrap();
+        assert_eq!(out1.table_updates, vec![(1, 2), (2, 3)]);
+        assert_eq!(
+            out1.cow_copies,
+            vec![CowDetach { logical_page: 1, old_page: 1, new_page: 2 }]
+        );
+        assert_eq!(pool.page_refcount(1), 1, "seq 0 retains original page 1");
+        assert_eq!(pool.page_refcount(2), 1, "seq 1 exclusively owns detached page 2");
+        assert_eq!(pool.page_refcount(3), 1, "seq 1 exclusively owns fresh page 3");
+        assert_pool_invariants(&pool);
+
+        // Re-writing unshared partial range on seq 1 is a no-op (no allocs, no CoW).
+        let out1_again = pool.ensure_writable_range(1, 7, 2).unwrap();
+        assert_eq!(out1_again, WriteAllocOutcome::default());
+
+        // Page-aligned write on a shared page detaches WITHOUT cow_copies.
+        let snap_p0 = pool.snapshot_page_gens(0, 1).unwrap();
+        assert!(pool.adopt_prefix_pages(2, &snap_p0, 4).unwrap());
+        assert_eq!(pool.page_refcount(0), 3);
+        let out2 = pool.ensure_writable_range(2, 0, 4).unwrap();
+        assert_eq!(out2.table_updates, vec![(0, 4)]);
+        assert!(
+            out2.cow_copies.is_empty(),
+            "page-aligned CoW detach needs no prefix copy"
+        );
+        assert_eq!(pool.page_refcount(0), 2);
+        assert_eq!(pool.n_pages_available(), 0);
+        assert_pool_invariants(&pool);
+
+        // Atomic OOM: free seq 2 so exactly 1 page is available, then ask seq 1
+        // for a write requiring 2 allocations (CoW on shared page 0? No, pages 3 & 4).
+        pool.free_seq(2, false).unwrap();
+        assert_eq!(pool.n_pages_available(), 1);
+        let seq1_before = pool.seq(1).unwrap().clone();
+        assert_eq!(
+            pool.ensure_writable_range(1, 10, 10), // covers logical pages 2 (owned), 3 (missing), 4 (missing) -> needs 2
+            Err(PoolError::OutOfPages { capacity: 5 })
+        );
+        assert_eq!(pool.seq(1).unwrap(), &seq1_before, "OOM must leave seq state untouched");
+        assert_eq!(pool.n_pages_available(), 1, "OOM must leak zero pages");
+
+        // Also verify OOM atomicity when the failing range begins with a shared CoW page.
+        assert_eq!(
+            pool.ensure_writable_range(0, 2, 10), // logical page 0 (shared -> 1), page 1 (owned -> 0), page 2 (missing -> 1) -> needs 2
+            Err(PoolError::OutOfPages { capacity: 5 })
+        );
+        assert_eq!(pool.page_refcount(0), 2, "OOM must not detach shared page 0");
+        assert_eq!(pool.n_pages_available(), 1);
+        assert_pool_invariants(&pool);
+    }
+
+    #[test]
+    fn set_committed_len_trims_trailing_pages_to_free_or_cache() {
+        let mut pool = pool_i8(8);
+        let seq = pool.new_seq();
+        pool.ensure_writable_range(seq, 0, 16).unwrap(); // 4 pages
+        pool.set_committed_len(seq, 16, false).unwrap();
+        assert_eq!(pool.page_table(seq).unwrap().len(), 4);
+        assert_eq!(pool.seq(seq).unwrap().ring_cursor, 16);
+
+        // Trim from 16 -> 10 tokens (keep 3 pages, release page 3 to free_list).
+        pool.set_committed_len(seq, 10, false).unwrap();
+        let st = pool.seq(seq).unwrap();
+        assert_eq!(st.token_len, 10);
+        assert_eq!(st.drafted, 0);
+        assert_eq!(st.draft_base, 10);
+        assert_eq!(st.ring_cursor, 10);
+        assert_eq!(st.page_table.len(), 3);
+        assert_eq!(pool.n_pages_in_use(), 3);
+        assert_eq!(pool.n_pages_cached(), 0);
+        assert_eq!(pool.n_pages_free_immediate(), 5);
+        assert_pool_invariants(&pool);
+
+        // Trim from 10 -> 4 tokens (keep 1 page, retain pages 1 & 2 in cache).
+        let snap3 = pool.snapshot_page_gens(seq, 3).unwrap();
+        pool.set_committed_len(seq, 4, true).unwrap();
+        assert_eq!(pool.page_table(seq).unwrap().len(), 1);
+        assert_eq!(pool.n_pages_in_use(), 1);
+        assert_eq!(pool.n_pages_cached(), 2);
+        assert!(pool.are_cached_pages_valid(&snap3));
+        assert_pool_invariants(&pool);
+    }
+
+    #[test]
+    fn four_concurrent_sequences_shared_prefix_diverge_speculate_and_reuse_slots() {
+        let mut pool = pool_i8(20);
+        for slot in 0..4 {
+            pool.ensure_seq_slot(slot);
+        }
+
+        // Slot 0 prefills a 10-token shared prefix (pages 0, 1 full; page 2 partial: 2 tokens).
+        pool.ensure_writable_range(0, 0, 10).unwrap();
+        pool.set_committed_len(0, 10, false).unwrap();
+        let prefix = pool.snapshot_page_gens(0, 3).unwrap();
+        assert_eq!(pool.n_pages_in_use(), 3);
+
+        // Slots 1, 2, 3 adopt the exact same 10-token prefix zero-copy.
+        for slot in 1..4 {
+            assert!(pool.adopt_prefix_pages(slot, &prefix, 10).unwrap());
+        }
+        assert_eq!(pool.n_pages_in_use(), 3, "4 concurrent slots share 3 physical pages");
+        for &(p, _) in &prefix {
+            assert_eq!(pool.page_refcount(p), 4);
+        }
+        assert_pool_invariants(&pool);
+
+        // Slot 0 writes tokens 10..16 (CoW-detaches partial page 2 + allocates page 3),
+        // then commits 14 tokens (page 3 stays partial).
+        let out0 = pool.ensure_writable_range(0, 10, 6).unwrap();
+        assert_eq!(out0.cow_copies.len(), 1);
+        assert_eq!(out0.cow_copies[0].logical_page, 2);
+        assert_eq!(out0.cow_copies[0].old_page, prefix[2].0);
+        pool.set_committed_len(0, 14, false).unwrap();
+
+        // Slot 1 writes tokens 10..20 (CoW-detaches partial page 2 + allocates pages 3, 4),
+        // then accepts only 2 new tokens -> trims back to 12 tokens (frees logical pages 3 & 4).
+        let out1 = pool.ensure_writable_range(1, 10, 10).unwrap();
+        assert_eq!(out1.cow_copies.len(), 1);
+        pool.set_committed_len(1, 12, false).unwrap();
+        assert_eq!(pool.page_table(1).unwrap().len(), 3);
+
+        // Slot 2 uses classic propose_draft + rollback_speculative on the shared partial page.
+        pool.propose_draft(2, 6).unwrap(); // tokens 10..15 -> CoW-detaches page 2 + new page 3
+        pool.rollback_speculative(2, 2).unwrap(); // keeps 12 tokens, frees rejected page 3
+        assert_eq!(pool.seq(2).unwrap().token_len, 12);
+        assert_eq!(pool.page_table(2).unwrap().len(), 3);
+        assert_pool_invariants(&pool);
+
+        // Slot 3 still holds the original shared partial page (now refcount 1).
+        // Free slot 3 with retain_in_cache = true: shared pages 0, 1 drop to refcount 3,
+        // while original page 2 drops to 0 and enters cached_lru!
+        assert_eq!(pool.page_refcount(prefix[2].0), 1);
+        pool.free_seq(3, true).unwrap();
+        assert_eq!(pool.n_pages_cached(), 1);
+        assert!(pool.are_cached_pages_valid(&prefix));
+        assert_pool_invariants(&pool);
+
+        // Reuse slot 3 via reset_seq and resurrect the full 10-token prefix zero-copy
+        // (pages 0, 1 active + page 2 resurrected from cached_lru).
+        pool.reset_seq(3, false).unwrap();
+        assert!(pool.adopt_prefix_pages(3, &prefix, 10).unwrap());
+        assert_eq!(pool.n_pages_cached(), 0);
+        assert_eq!(pool.page_refcount(prefix[0].0), 4);
+        assert_eq!(pool.page_refcount(prefix[2].0), 1);
+        assert_pool_invariants(&pool);
+
+        // Finish all 4 slots cleanly (slots 0, 1, 2 cached; slot 3 uncached after reset).
+        pool.free_seq(0, true).unwrap();
+        pool.free_seq(1, true).unwrap();
+        pool.free_seq(2, true).unwrap();
+        pool.free_seq(3, false).unwrap();
+        assert_eq!(pool.n_pages_in_use(), 0, "zero leaked pages after full 4-slot lifecycle");
+        assert_pool_invariants(&pool);
     }
 }

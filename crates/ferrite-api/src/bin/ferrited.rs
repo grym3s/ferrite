@@ -171,6 +171,24 @@ fn serve_max_prompt_tokens() -> usize {
         .filter(|v| *v > 0)
         .unwrap_or(DEFAULT_SERVE_MAX_PROMPT_TOKENS)
 }
+
+/// Ferrite v0.2: default and hard cap for live continuous-batching slots (`1..=4`).
+const DEFAULT_SERVE_MAX_SEQS: usize = 4;
+const MAX_SERVE_SEQS: usize = 4;
+
+fn serve_max_seqs_from_val(val: Option<&str>) -> usize {
+    val.and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(1, MAX_SERVE_SEQS))
+        .unwrap_or(DEFAULT_SERVE_MAX_SEQS)
+}
+
+/// Ferrite v0.2: live-serve concurrent sequence slot budget from
+/// `FERRITE_MAX_SEQS` (default `4`, clamped `1..=4`).
+fn serve_max_seqs() -> usize {
+    let env = std::env::var("FERRITE_MAX_SEQS").ok();
+    serve_max_seqs_from_val(env.as_deref())
+}
+
 /// Wave 81: live serve backend row capacity widened from 32 to 256 for fast
 /// long-context prefill (4-8x fewer trunk weight passes).
 const SERVE_MAX_T: usize = 2048;
@@ -202,8 +220,11 @@ struct Args {
     lean_graph: bool,
     /// Wave 29A: lockstep batched-decode sequence count C (1 = the
     /// single-sequence path; 2..=16 runs C concurrent sequences at batch
-    /// width T = C per decode step with the grouped-M16 MoE).
+    /// width T = C per decode step with the grouped-M16 MoE). With live serve
+    /// (`--live-gpu` without `--prompt`), caps `C` in `1..=4`.
     batch_seqs: usize,
+    /// Whether `--batch-seqs` was explicitly supplied on the command line.
+    batch_seqs_set: bool,
     /// Wave 32A: run one-shot `--prompt --live-gpu` decode with the
     /// lossless 5-layer DFlash2 speculative path (chain mode only: exact
     /// trunk, `--batch-seqs 1`).
@@ -553,7 +574,8 @@ fn serve_prefix_kv_ram_bytes() -> usize {
 
 /// One host-RAM prefix checkpoint (32 live slots): the recurrent state planes
 /// captured after prefilling exactly `prefix_tokens`, the PLE id window at
-/// that boundary, the first sampled token the trunk produced there, and
+/// that boundary, the first sampled token the trunk produced there, the
+/// shared paged VRAM `(PageId, page_gen)` table (`vram_pages`), and
 /// optionally the QSA KV page backup (`qsa_kv`) when offloaded from VRAM.
 struct PrefixCheckpoint {
     prefix_tokens: Vec<u32>,
@@ -569,33 +591,32 @@ struct PrefixCheckpoint {
     /// Wave 93: host-RAM QSA KV + block-key page backup for multi-session swap
     /// (`None` while the session is active in VRAM or after budget eviction).
     qsa_kv: Option<ferrite_runtime::gfx1201_backend::QsaKvPrefixBackup>,
+    /// Ferrite v0.2: `(PageId, page_gen)` snapshot of the shared paged QSA KV
+    /// pages covering `0..prefix_tokens.len()`, for zero-copy VRAM resurrection.
+    vram_pages: Vec<(ferrite_kv::PageId, u64)>,
+}
+
+/// Result of [`PrefixCheckpointCache::lookup_best_paged`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PagedPrefixHit {
+    Vram { slot_idx: usize, hit_len: usize },
+    Ram { slot_idx: usize, hit_len: usize },
 }
 
 /// LRU prefix checkpoint cache for `run_live_serve`.
-///
-/// The multi-turn agent pattern: every turn's prompt starts with the same
-/// ~17.5K-token system prompt, and turn N+1's prompt is turn N's prompt +
-/// response + new user text. `active_kv_tokens` tracks the EXACT token
-/// sequence currently resident in the VRAM QSA KV pages (the last request's
-/// prompt + its committed decode tokens, or the delta-prefilled span after
-/// a miss). A new request may only skip prefill of `0..hit_len` when
-/// `hit_len` is a shared prefix of BOTH the request and the resident KV
-/// pages AND a checkpoint exists at that boundary — the KV pages then need
-/// zero copies and only the ~60 MiB recurrent snapshot is restored. A
-/// request whose prompt diverges from the resident pages invalidates the
-/// active KV prefix before the full prefill rewrites the pages (or, in Wave 93,
-/// lazily offloads the outgoing >4096-token session's QSA KV pages to host RAM
-/// so concurrent subagents and the main session swap back in without cold prefill).
 struct PrefixCheckpointCache {
     slots: std::collections::VecDeque<PrefixCheckpoint>,
     max_slots: usize,
     max_kv_ram_bytes: usize,
+    #[allow(dead_code)]
     active_kv_tokens: Vec<u32>,
+    #[allow(dead_code)]
     active_kv_prefix_hash: Option<u64>,
 }
 
 /// FNV-1a over the token stream (same spirit as `ferrite_kv::chunk_hash`; the
 /// serve binary keeps it local).
+#[allow(dead_code)]
 fn prefix_hash(tokens: &[u32]) -> u64 {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &t in tokens {
@@ -606,6 +627,7 @@ fn prefix_hash(tokens: &[u32]) -> u64 {
     h
 }
 
+#[allow(dead_code)]
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
@@ -630,6 +652,7 @@ impl PrefixCheckpointCache {
     /// token list is a prefix of `prompt` AND whose boundary is still
     /// covered by the intact VRAM KV pages (`active_kv_prefix_hash` set).
     /// Touches the winning slot to MRU.
+    #[allow(dead_code)]
     fn lookup_hit(&mut self, prompt: &[u32]) -> Option<usize> {
         // Pages untrusted (an unrelated request rewrote them): no hit.
         if self.active_kv_prefix_hash.is_none() {
@@ -663,15 +686,123 @@ impl PrefixCheckpointCache {
         Some(len)
     }
 
+    /// Read-only probe for the best shared-paged prefix hit (no MRU mutation):
+    /// prefers the longest valid VRAM-resident prefix (`are_cached_pages_valid`),
+    /// otherwise returns the longest Host-RAM-backed prefix (`qsa_kv.is_some()`).
+    fn peek_best_paged(
+        &self,
+        prompt_ids: &[u32],
+        kv_pool: &ferrite_kv::PagedKvPool,
+    ) -> Option<PagedPrefixHit> {
+        let mut best_vram: Option<(usize, usize)> = None;
+        let mut best_ram: Option<(usize, usize)> = None;
+        for (i, s) in self.slots.iter().enumerate() {
+            let len = s.prefix_tokens.len();
+            if len == 0 || len > prompt_ids.len() || !prompt_ids.starts_with(&s.prefix_tokens) {
+                continue;
+            }
+            if len == prompt_ids.len() && s.first_token.is_none() {
+                continue;
+            }
+            if !s.vram_pages.is_empty()
+                && s.vram_pages.len() == len.div_ceil(kv_pool.block_size())
+                && kv_pool.are_cached_pages_valid(&s.vram_pages)
+            {
+                if best_vram.map_or(true, |(bl, _)| len > bl) {
+                    best_vram = Some((len, i));
+                }
+            } else if s.qsa_kv.is_some() && best_ram.map_or(true, |(bl, _)| len > bl) {
+                best_ram = Some((len, i));
+            }
+        }
+        if let Some((hit_len, slot_idx)) = best_vram {
+            Some(PagedPrefixHit::Vram { slot_idx, hit_len })
+        } else {
+            best_ram.map(|(hit_len, slot_idx)| PagedPrefixHit::Ram { slot_idx, hit_len })
+        }
+    }
+
+    /// Ferrite v0.2: find the best shared-paged prefix hit for `prompt_ids`,
+    /// preferring the longest VRAM-resident valid `page_gen` hit over Host-RAM
+    /// hits, and touch the matched slot to MRU (`slots.back()`). The returned
+    /// `slot_idx` is the slot's index AFTER moving to MRU (`slots.len() - 1`).
+    fn lookup_best_paged(
+        &mut self,
+        prompt_ids: &[u32],
+        kv_pool: &ferrite_kv::PagedKvPool,
+    ) -> Option<PagedPrefixHit> {
+        let hit = self.peek_best_paged(prompt_ids, kv_pool)?;
+        let old_idx = match hit {
+            PagedPrefixHit::Vram { slot_idx, .. } | PagedPrefixHit::Ram { slot_idx, .. } => {
+                slot_idx
+            }
+        };
+        let slot = self.slots.remove(old_idx).expect("slot index from peek_best_paged");
+        self.slots.push_back(slot);
+        let new_idx = self.slots.len() - 1;
+        Some(match hit {
+            PagedPrefixHit::Vram { hit_len, .. } => PagedPrefixHit::Vram {
+                slot_idx: new_idx,
+                hit_len,
+            },
+            PagedPrefixHit::Ram { hit_len, .. } => PagedPrefixHit::Ram {
+                slot_idx: new_idx,
+                hit_len,
+            },
+        })
+    }
+
+    /// Oldest (LRU) cached VRAM prefix eligible for Host-RAM offload:
+    /// `> 4096` tokens, `qsa_kv.is_none()`, valid `vram_pages`, and not a strict
+    /// prefix of another deeper valid VRAM checkpoint in the cache.
+    fn find_oldest_offloadable_vram_slot_idx(
+        &self,
+        kv_pool: &ferrite_kv::PagedKvPool,
+    ) -> Option<usize> {
+        for (i, s) in self.slots.iter().enumerate() {
+            let len = s.prefix_tokens.len();
+            if len <= 4096
+                || s.qsa_kv.is_some()
+                || s.vram_pages.is_empty()
+                || s.vram_pages.len() != len.div_ceil(kv_pool.block_size())
+                || !kv_pool.are_cached_pages_valid(&s.vram_pages)
+            {
+                continue;
+            }
+            let dominated = self.slots.iter().enumerate().any(|(j, other)| {
+                j != i
+                    && other.prefix_tokens.len() > len
+                    && other.prefix_tokens.starts_with(&s.prefix_tokens)
+                    && !other.vram_pages.is_empty()
+                    && kv_pool.are_cached_pages_valid(&other.vram_pages)
+            });
+            if !dominated {
+                return Some(i);
+            }
+        }
+        None
+    }
+
     /// Store a checkpoint at the MRU end, evicting the LRU slot past
-    /// `max_slots`. Re-storing the exact same prefix replaces the older slot.
-    fn store(&mut self, pc: PrefixCheckpoint) {
+    /// `max_slots`. Re-storing the exact same prefix replaces the older slot
+    /// while preserving any existing `qsa_kv` / `df_kv` / `first_token` not
+    /// provided by the replacement.
+    fn store(&mut self, mut pc: PrefixCheckpoint) {
         if let Some(idx) = self
             .slots
             .iter()
             .rposition(|s| s.prefix_tokens == pc.prefix_tokens)
         {
-            self.slots.remove(idx);
+            let old = self.slots.remove(idx).expect("rposition index valid");
+            if pc.qsa_kv.is_none() {
+                pc.qsa_kv = old.qsa_kv;
+            }
+            if pc.df_kv.is_none() {
+                pc.df_kv = old.df_kv;
+            }
+            if pc.first_token.is_none() {
+                pc.first_token = old.first_token;
+            }
         }
         while self.slots.len() >= self.max_slots {
             self.slots.pop_front();
@@ -689,6 +820,7 @@ impl PrefixCheckpointCache {
 
     /// Index of the deepest checkpoint whose `prefix_tokens` is a non-empty
     /// prefix of the outgoing >4096-token VRAM session (`active_kv_tokens`).
+    #[allow(dead_code)]
     fn find_outgoing_evict_slot_idx(&self) -> Option<usize> {
         if self.active_kv_prefix_hash.is_none() || self.active_kv_tokens.len() <= 4096 {
             return None;
@@ -768,6 +900,7 @@ impl PrefixCheckpointCache {
     /// Longest resumable prefix of `prompt` backed by a host-RAM `qsa_kv`
     /// snapshot (without requiring `active_kv_prefix_hash`). Touches the
     /// winning slot to MRU.
+    #[allow(dead_code)]
     fn lookup_ram_hit(&mut self, prompt: &[u32]) -> Option<usize> {
         let mut best: Option<(usize, usize)> = None;
         for (i, s) in self.slots.iter().enumerate() {
@@ -794,6 +927,7 @@ impl PrefixCheckpointCache {
 
     /// Record that VRAM QSA pages `0..tokens.len()` now hold exactly
     /// `tokens` (after a full or delta prefill).
+    #[allow(dead_code)]
     fn set_active_kv(&mut self, tokens: Vec<u32>) {
         self.active_kv_prefix_hash = Some(prefix_hash(&tokens));
         self.active_kv_tokens = tokens;
@@ -801,6 +935,7 @@ impl PrefixCheckpointCache {
 
     /// A request that will fully rewrite the KV pages drops the active
     /// prefix (checkpoints stay cached for the next shared-prefix turn).
+    #[allow(dead_code)]
     fn invalidate_active_kv(&mut self) {
         self.active_kv_prefix_hash = None;
         self.active_kv_tokens.clear();
@@ -818,10 +953,12 @@ fn usage() -> String {
          \x20 --max-seqs <n>      concurrent sequences, 1..=8 (default {DEFAULT_MAX_SEQS})\n\
          \x20 --check             validate model/config and exit 0\n\
          \x20 --live-gpu          serve on the live gfx1201 card: exact trunk + \
-         DFlash2 speculative decode, C=1 (requires FERRITE_REQUIRE_GPU=1 + flock \
-         {GFX1201_LOCK}, ADR 0004; env: FERRITE_SERVE_MAX_TOKENS default \
-         {DEFAULT_SERVE_MAX_TOKENS}, FERRITE_MAX_CONTEXT=<tokens> (QSA KV pool + \
-         serve prompt cap, default {DEFAULT_SERVE_MAX_PROMPT_TOKENS} = 640K), \
+         DFlash2 speculative decode, continuous batching C=1..=4 with shared \
+         paged QSA KV (requires FERRITE_REQUIRE_GPU=1 + flock {GFX1201_LOCK}, \
+         ADR 0004; env: FERRITE_MAX_SEQS default {DEFAULT_SERVE_MAX_SEQS}, \
+         FERRITE_SERVE_MAX_TOKENS default {DEFAULT_SERVE_MAX_TOKENS}, \
+         FERRITE_MAX_CONTEXT=<tokens> (shared QSA KV pool + serve prompt cap, \
+         default {DEFAULT_SERVE_MAX_PROMPT_TOKENS} = 640K), \
          FERRITE_SUFFIX_DRAFT=1, FERRITE_DRAFT_POLICY=1, FERRITE_DF_DRAFT_VOCAB=1, \
          FERRITE_ADAPTIVE_DRAFT=1, FERRITE_ADAPTIVE_HOLD=<1..64>, \
          FERRITE_ADAPTIVE_MIN_K=<1..7> (default {ADAPT_MIN_K}); live serve keeps \
@@ -862,6 +999,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut max_tokens = DEFAULT_MAX_TOKENS;
     let mut lean_graph = false;
     let mut batch_seqs = 1usize;
+    let mut batch_seqs_set = false;
     let mut dflash2 = false;
     let mut warmup_runs = 0usize;
     let mut adaptive_draft = false;
@@ -940,6 +1078,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
                 if !(1..=16).contains(&batch_seqs) {
                     return Err(format!("--batch-seqs must be 1..=16, got {batch_seqs}"));
                 }
+                batch_seqs_set = true;
             }
             "--help" | "-h" => {
                 println!("{}", usage());
@@ -965,8 +1104,14 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     if lean_graph && !live_gpu {
         return Err(format!("--lean-graph applies to --prompt --live-gpu only\n{}", usage()));
     }
-    if batch_seqs > 1 && (!live_gpu || prompt.is_none()) {
-        return Err(format!("--batch-seqs > 1 applies to --prompt --live-gpu only\n{}", usage()));
+    if batch_seqs > 1 && !live_gpu {
+        return Err(format!("--batch-seqs > 1 applies to --live-gpu only\n{}", usage()));
+    }
+    if batch_seqs_set && live_gpu && prompt.is_none() && batch_seqs > MAX_SERVE_SEQS {
+        return Err(format!(
+            "--batch-seqs with live serve supports 1..={MAX_SERVE_SEQS}, got {batch_seqs}\n{}",
+            usage()
+        ));
     }
     if batch_seqs > 1 && lean_graph {
         return Err(format!("--batch-seqs and --lean-graph are mutually exclusive\n{}", usage()));
@@ -1024,6 +1169,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         max_tokens,
         lean_graph,
         batch_seqs,
+        batch_seqs_set,
         dflash2,
         warmup_runs,
         adaptive_draft,
@@ -1146,15 +1292,18 @@ fn run_serve(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-/// Wave 77A: the persistent live-serve state (exact trunk + DFlash2, C=1).
+/// Ferrite v0.2: persistent live-serve state (exact trunk + DFlash2,
+/// true `C=1..=4` continuous batching with shared dynamic paged QSA KV).
 ///
 /// The `.rad` container and the DFlash2 kernel table are `Box::leak`ed at
 /// startup: the daemon never unloads the model, and the leak keeps the
-/// runner's kernel references (`Dflash2Runner<'static>`) and the gatherer's
+/// runners' kernel references (`Dflash2Runner<'static>`) and the gatherer's
 /// mmap borrows out of a self-referential struct.
 struct ServeState {
     backend: Gfx1201LiveBackend,
-    runner: ferrite_runtime::dflash2_runner::Dflash2Runner<'static>,
+    runners: Vec<ferrite_runtime::dflash2_runner::Dflash2Runner<'static>>,
+    max_seqs: usize,
+    kv_pool: ferrite_kv::PagedKvPool,
     rt: Arc<HipRuntime>,
     rad: &'static ferrite_weights::RadContainer,
     cfg: Qwen4ModelConfig,
@@ -1166,35 +1315,34 @@ struct ServeState {
     embd_vocab: usize,
     plane_ok: bool,
     mask_block: Vec<u16>,
+    /// Pinned host anchor staging: `max_seqs * DF_HIDDEN * 2` bytes (`32 KiB` for `C=4`).
     arow_pinned: PinnedHost,
     suffix_enabled: bool,
     policy_enabled: bool,
     adaptive_draft: bool,
     adaptive_hold: usize,
+    greedy_screened: bool,
     prefill_chunk: usize,
     serve_max: usize,
     /// Wave 78B: prompt cap for one request (`FERRITE_MAX_CONTEXT`).
     max_prompt: usize,
     /// Mid-prefill checkpoint interval in tokens (`FERRITE_MID_CKPT_STEP`, 0 disables).
     mid_ckpt_step: usize,
-    /// Wave 78B / Wave 93: host-RAM prefix checkpoint cache (32 LRU slots).
+    /// Wave 78B / Wave 93 / v0.2: host-RAM + paged-VRAM prefix checkpoint cache (32 LRU slots).
     prefix: PrefixCheckpointCache,
-    /// Reusable suffix/series drafter across requests (`reset()` clears dirty slots only).
-    suffix_drafter: Option<ferrite_runtime::SuffixDrafter>,
+    /// Reusable per-slot suffix/series drafters (`sync()` clears dirty slots only).
+    suffix_drafters: Vec<Option<ferrite_runtime::SuffixDrafter>>,
     /// Wave 83: cached single-token IDs for `<think>` and `</think>`.
     think_open_id: Option<u32>,
     think_close_id: Option<u32>,
     /// Wave 83: non-blocking background `ple_ngram` warmer completion flag
     /// (`FERRITE_BG_PREFAULT=1`).
     ple_warmed: Option<Arc<AtomicBool>>,
-    /// Keeps the DFlash2 scratch VRAM allocations alive for the lifetime of
-    /// `runner` (Wave 77A fix: dropping `sbuf`/`bbuf` at the end of
-    /// `setup_live_serve` freed the scratch pointers before the first request).
-    _sbuf: ferrite_hal::hip_ffi::VramBuffer,
+    /// Keeps the per-slot DFlash2 scratch VRAM allocations alive for the
+    /// lifetime of `runners`.
+    _sbufs: Vec<ferrite_hal::hip_ffi::VramBuffer>,
     _bbuf: ferrite_hal::hip_ffi::VramBuffer,
-    /// Wave 92: best-effort `hipHostRegister` userptr pin for `token_embd`
-    /// (`0.95 GiB`, bypasses `RLIMIT_MEMLOCK` so concurrent GPU-1 training
-    /// cannot evict embeddings from RAM).
+    /// Wave 92: best-effort `hipHostRegister` userptr pin for `token_embd`.
     _token_embd_pin: Option<HostPinnedGuard>,
     _lock: std::fs::File,
 }
@@ -1253,40 +1401,56 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         .map_err(|e| format!("device layout: {e}"))?;
     let weight_span = plan.vram_total_bytes.max(dev_total);
     let max_t = SERVE_MAX_T;
+    let max_seqs = if args.batch_seqs_set {
+        args.batch_seqs.clamp(1, MAX_SERVE_SEQS)
+    } else {
+        serve_max_seqs()
+    };
+    let qsa_pages = ferrite_runtime::layer_bindings::qsa_pages_from_env();
     let scratch_floor = {
         use ferrite_hal::arena::VramArenaPlanner;
-        use ferrite_runtime::layer_bindings::{
-            ActivationScratchLayout, ExactScratchLayout, qsa_pages_from_env,
-        };
+        use ferrite_runtime::layer_bindings::{ActivationScratchLayout, ExactScratchLayout};
         let mut planner = VramArenaPlanner::new(usize::MAX);
-        let layout = ActivationScratchLayout::carve(&mut planner, &cfg, max_t)
+        let _layout = ActivationScratchLayout::carve(&mut planner, &cfg, max_t)
             .map_err(|e| format!("scratch probe: {e}"))?;
-        let exact_layout = ExactScratchLayout::carve_exact_batched(
+        let _exact_layout = ExactScratchLayout::carve_exact_shared_paged(
             &mut planner,
             &cfg,
             max_t,
-            1,
-            // Wave 78A: the SAME `FERRITE_MAX_CONTEXT` resolution the backend
-            // carves with (default 256 pages; 655360 -> 163,840 pages).
-            qsa_pages_from_env(),
+            max_seqs,
+            qsa_pages,
         )
         .map_err(|e| format!("exact scratch probe: {e}"))?;
-        layout.total_bytes() + exact_layout.total_bytes()
+        // Use the planner's actual monotonic cursor instead of summing
+        // `layout.total_bytes() + exact_layout.total_bytes()` (which
+        // double-counted `ActivationScratchLayout` by 368 MiB).
+        planner.used_bytes()
     };
     let weight_reserve = scratch_floor.max(WEIGHT_RESERVE_SLACK);
     let capacity = weight_span as usize + weight_reserve + LIVE_ARENA_SLACK;
     let kernels = LoadedKernelTable::load(&rt).map_err(|e| format!("kernel table: {e}"))?;
-    let mut backend = Gfx1201LiveBackend::new_with_bindings_exact(
+    let mut backend = Gfx1201LiveBackend::new_with_bindings_exact_paged(
         rt.clone(),
         kernels,
         capacity,
         &cfg,
         max_t,
-        1,
+        max_seqs,
+        qsa_pages,
         &plan,
         Some(rad),
     )
     .map_err(|e| format!("live backend: {e}"))?;
+    let pool_pages = backend.qsa_pool_pages();
+    let mut kv_pool = ferrite_kv::PagedKvPool::new(
+        ferrite_kv::QsaKvGeometry::qwen4_35b_a3b(ferrite_kv::KvDtype::I8),
+        ferrite_kv::KvDtype::I8,
+        pool_pages,
+        64,
+    );
+    for s in 0..max_seqs {
+        kv_pool.ensure_seq_slot(s as u32);
+    }
     let ple_gatherer: PleNgramGatherer<'static> = PleNgramGatherer::new(rad);
     // Wave 47B warmers: token_embd synchronously (small), the multi-GiB PLE
     // n-gram table on a background thread joined before the first request.
@@ -1480,32 +1644,44 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         draft_head_topk_batch_listed: kfn("ferrite_dflash_draft_head_u2_topk_r4_batch_listed")?,
     };
     backend.open_setup_window();
-    let sbuf = VramBuffer::alloc(&rt, ferrite_runtime::dflash2_runner::DF_SCRATCH_CAP)
-        .map_err(|e| format!("dflash scratch: {e}"))?;
-    let mut splanner = ferrite_hal::arena::VramArenaPlanner::new(ferrite_runtime::dflash2_runner::DF_SCRATCH_CAP);
-    let scratch = Dflash2Scratch::carve(sbuf.ptr() as u64, &mut splanner)
-        .map_err(|e| format!("dflash scratch carve: {e}"))?;
-    // `Dflash2Runner::new` honors `FERRITE_DF_DRAFT_VOCAB=1` at construction.
-    let mut runner = Dflash2Runner::new(rt.clone(), backend.stream_handle(), ktab, df_bindings, scratch)
+    let mut sbufs: Vec<VramBuffer> = Vec::with_capacity(max_seqs);
+    let mut runners: Vec<Dflash2Runner<'static>> = Vec::with_capacity(max_seqs);
+    for _ in 0..max_seqs {
+        let sbuf = VramBuffer::alloc(&rt, ferrite_runtime::dflash2_runner::DF_SCRATCH_CAP)
+            .map_err(|e| format!("dflash scratch: {e}"))?;
+        let mut splanner = ferrite_hal::arena::VramArenaPlanner::new(
+            ferrite_runtime::dflash2_runner::DF_SCRATCH_CAP,
+        );
+        let scratch = Dflash2Scratch::carve(sbuf.ptr() as u64, &mut splanner)
+            .map_err(|e| format!("dflash scratch carve: {e}"))?;
+        // `Dflash2Runner::new` honors `FERRITE_DF_DRAFT_VOCAB=1` at construction.
+        let runner = Dflash2Runner::new(
+            rt.clone(),
+            backend.stream_handle(),
+            ktab,
+            df_bindings.clone(),
+            scratch,
+        )
         .map_err(|e| format!("dflash runner: {e}"))?;
-    // C=1 drafts through runners[0].scratch().blk; the batch scratch plane
-    // keeps the one-shot geometry available for future C>1 serve wiring.
+        runners.push(runner);
+        sbufs.push(sbuf);
+    }
     let bbuf = VramBuffer::alloc(&rt, ferrite_runtime::dflash2_runner::DF_BATCH_SCRATCH_CAP)
         .map_err(|e| format!("dflash batch scratch: {e}"))?;
-    let mut bplanner =
-        ferrite_hal::arena::VramArenaPlanner::new(ferrite_runtime::dflash2_runner::DF_BATCH_SCRATCH_CAP);
+    let mut bplanner = ferrite_hal::arena::VramArenaPlanner::new(
+        ferrite_runtime::dflash2_runner::DF_BATCH_SCRATCH_CAP,
+    );
     let batch_scratch = Dflash2BatchScratch::carve(bbuf.ptr() as u64, &mut bplanner)
         .map_err(|e| format!("dflash batch carve: {e}"))?;
-    runner.set_batch_scratch(batch_scratch);
+    runners[0].set_batch_scratch(batch_scratch);
     backend.freeze_allocs();
     let mut mask_row = vec![0u16; DF_HIDDEN];
     lookup
         .embed_token_bf16(rad, MASK_TOKEN, &mut mask_row)
         .map_err(|e| format!("mask embedding: {e}"))?;
-    // Rows 1..7 of the verify block stay MASK: one upload per request, held
-    // here as the 7-row staging block (the one-shot `block_host[DF_HIDDEN..]`).
+    // Rows 1..7 of the verify block stay MASK: one upload per slot/request.
     let mask_block: Vec<u16> = mask_row.repeat(DF_BLOCK - 1);
-    let arow_pinned = PinnedHost::alloc(&rt, DF_HIDDEN * 2)
+    let arow_pinned = PinnedHost::alloc(&rt, max_seqs * DF_HIDDEN * 2)
         .map_err(|e| format!("anchor pinned staging: {e}"))?;
     if let Some(h) = ple_warmer {
         let _ = h.join();
@@ -1522,19 +1698,26 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     let suffix_enabled = std::env::var("FERRITE_SUFFIX_DRAFT").map(|v| v == "1").unwrap_or(false);
     let policy_enabled = std::env::var("FERRITE_DRAFT_POLICY").map(|v| v == "1").unwrap_or(false)
         || args.draft_policy;
-    let suffix_drafter = (suffix_enabled || policy_enabled)
-        .then(|| ferrite_runtime::SuffixDrafter::new(3, 64, 1 << 16));
+    let suffix_drafters: Vec<Option<ferrite_runtime::SuffixDrafter>> = (0..max_seqs)
+        .map(|_| {
+            (suffix_enabled || policy_enabled)
+                .then(|| ferrite_runtime::SuffixDrafter::new(3, 64, 1 << 16))
+        })
+        .collect();
     let adaptive_draft = args.adaptive_draft
         || std::env::var("FERRITE_ADAPTIVE_DRAFT").map(|v| v == "1").unwrap_or(false);
-    // Wave 89: prewarm spec-verify HIP graphs at startup so the first request
-    // at Short / 30K / 50K pays zero Step-2 capture penalty.
+    let greedy_screened = std::env::var("FERRITE_GREEDY_SCREENED")
+        .map(|v| v == "1")
+        .unwrap_or(false);
+    // Ferrite v0.2: prewarm paged spec-verify AQL PassTapes / HIP graphs across
+    // `C=1..=max_seqs` and bucket positions so runtime capture stalls are zero.
     let prewarm_spec = std::env::var("FERRITE_PREWARM_SPEC")
         .map(|v| v != "0")
         .unwrap_or(true);
-    if prewarm_spec && backend.exact_hip_graph() {
-        let max_ctx_tokens = ferrite_runtime::layer_bindings::qsa_pages_from_env()
-            * ferrite_runtime::layer_bindings::EXACT_QSA_PAGE_SLOTS;
+    if prewarm_spec && (backend.exact_hip_graph() || backend.aql_tape_enabled()) {
+        let max_ctx_tokens = pool_pages * ferrite_runtime::layer_bindings::EXACT_QSA_PAGE_SLOTS;
         let widths: &[usize] = if adaptive_draft { &[4, 5, 6, 7, 8] } else { &[8] };
+        let active_c_values: Vec<usize> = (1..=max_seqs).collect();
         let bucket_positions: Vec<usize> = [0usize, 30_000, 50_000, 180_000]
             .into_iter()
             .filter(|&p| p + 8 <= max_ctx_tokens)
@@ -1542,10 +1725,10 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         if !bucket_positions.is_empty() {
             let pw_t0 = std::time::Instant::now();
             let n_graphs = backend
-                .prewarm_spec_verify_graphs(widths, &bucket_positions)
-                .map_err(|e| format!("prewarm_spec_verify_graphs: {e}"))?;
+                .prewarm_spec_verify_graphs_paged(&active_c_values, widths, &bucket_positions)
+                .map_err(|e| format!("prewarm_spec_verify_graphs_paged: {e}"))?;
             eprintln!(
-                "ferrited serve: prewarmed {n_graphs} spec-verify {} (widths={widths:?}, pos={bucket_positions:?}) in {:.0} ms",
+                "ferrited serve: prewarmed {n_graphs} paged spec-verify {} (C=1..={max_seqs}, widths={widths:?}, pos={bucket_positions:?}) in {:.0} ms",
                 if backend.aql_tape_enabled() { "AQL PassTapes" } else { "HIP graphs" },
                 pw_t0.elapsed().as_secs_f64() * 1000.0,
             );
@@ -1553,7 +1736,9 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     }
     Ok(ServeState {
         backend,
-        runner,
+        runners,
+        max_seqs,
+        kv_pool,
         rt,
         rad,
         cfg,
@@ -1576,19 +1761,19 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
             .and_then(|v| v.parse::<usize>().ok())
             .filter(|h| (1..=64).contains(h))
             .unwrap_or(args.adaptive_hold),
+        greedy_screened,
         prefill_chunk: serve_prefill_chunk(),
         serve_max: serve_max_tokens(),
         max_prompt: serve_max_prompt_tokens(),
         mid_ckpt_step: serve_mid_ckpt_step(),
-        // Wave 78B / Wave 93: 32 host-RAM checkpoint slots (supports multiple
-        // concurrent long-context subagents + mid-prefill checkpoints) with
-        // bounded host-RAM QSA KV backup (`FERRITE_PREFIX_KV_RAM_GIB`, default 16 GiB).
+        // Wave 78B / Wave 93 / v0.2: 32 host-RAM + paged-VRAM checkpoint slots
+        // with bounded host-RAM QSA KV backup (`FERRITE_PREFIX_KV_RAM_GIB`, default 16 GiB).
         prefix: PrefixCheckpointCache::with_kv_ram_budget(32, serve_prefix_kv_ram_bytes()),
-        suffix_drafter,
+        suffix_drafters,
         think_open_id,
         think_close_id,
         ple_warmed,
-        _sbuf: sbuf,
+        _sbufs: sbufs,
         _bbuf: bbuf,
         _token_embd_pin: token_embd_pin,
         _lock: lock,
@@ -1806,24 +1991,1350 @@ struct DraftPlan {
     step_t0: Option<std::time::Instant>,
 }
 
+/// Estimate the number of newly allocated physical QSA KV pages needed to admit
+/// a request of `prompt_len` tokens given `shared_pages` already resident in
+/// VRAM via zero-copy prefix adoption, plus a 64-page decode headroom reserve.
+fn estimate_needed_new_pages(prompt_len: usize, shared_pages: usize) -> usize {
+    prompt_len.div_ceil(4).saturating_sub(shared_pages) + 64
+}
+
+/// Backpressure admission decision (pure, unit-tested): always admit when no
+/// slot is currently active so a single large prompt never deadlocks against
+/// itself; when at least one slot is already active, require enough available
+/// physical pages in `PagedKvPool` to cover `needed_new_pages`.
+fn can_admit_request(
+    available_pages: usize,
+    needed_new_pages: usize,
+    any_slot_active: bool,
+) -> bool {
+    !any_slot_active || available_pages >= needed_new_pages
+}
+
+/// Shared per-sequence speculative block verifier for BOTH `C=1` (`row_base = 0`)
+/// and `C=2..=4` (`row_base = bi * block_len`). Implements exact greedy and
+/// exact Leviathan-Chen rejection sampling plus Wave 95 smooth `</think>`
+/// exit-bias ramp and hard cap. Returns `(k_accepted, n_commit)`.
 #[allow(clippy::too_many_arguments)]
-fn prepare_next_draft(
-    st: &mut ServeState,
-    policy: &mut Option<ferrite_runtime::DraftPolicy>,
-    adapt: &Option<AdaptiveDraft>,
-    generated: usize,
+fn verify_sequence_block<'a>(
+    block: &[u32],
+    out: &[(u32, f32)],
+    row_base: usize,
+    use_sampling: bool,
+    params: &SamplingParams,
+    track_seen: bool,
+    seen_tokens: &mut std::collections::HashSet<u32>,
+    rng_state: &mut u64,
+    think_open_id: Option<u32>,
+    think_close_id: Option<u32>,
+    in_think: bool,
+    think_tokens: u32,
+    budget: usize,
+    mut fill_topk: impl FnMut(usize, &mut Vec<(u32, f32)>),
+    token_text: impl Fn(u32) -> Option<&'a str>,
+    cands_buf: &mut Vec<(u32, f32)>,
+    dist_buf: &mut Vec<(u32, f32)>,
+    step_emitted: &mut Vec<u32>,
+) -> (usize, usize) {
+    let drafts = &block[1..];
+    step_emitted.clear();
+    let mut k = 0usize;
+    // Track `(sim_in_think, sim_think_tokens)` inside the verify loop BEFORE
+    // `n_commit` and `restore_spec_state_slots`:
+    // 1. Over the final 25% of `thinking_token_budget` (sampling mode), apply
+    //    a smooth `</think>` logit-bias ramp with sentence/newline boundary
+    //    preference so reasoning models wrap up cleanly.
+    // 2. If the hard cap is still reached at candidate `k`, force `</think>`
+    //    (either accepting a drafted `</think>` or ending the block at
+    //    `n_commit = k + 1` with `last_tok = </think>`) so GPU KV/GDN/PLE/
+    //    DFlash2 state stays 100% bit-exact with streamed tokens.
+    let think_budget = params.thinking_token_budget;
+    let mut sim_in_think = in_think;
+    let mut sim_think_tokens = think_tokens;
+
+    if use_sampling {
+        let mut broke = false;
+        while k < drafts.len() {
+            if sim_in_think
+                && think_budget > 0
+                && sim_think_tokens >= think_budget
+                && let Some(close_id) = think_close_id
+            {
+                sim_in_think = false;
+                step_emitted.push(close_id);
+                if track_seen {
+                    seen_tokens.insert(close_id);
+                }
+                if drafts[k] == close_id {
+                    k += 1;
+                    continue;
+                } else {
+                    broke = true;
+                    break;
+                }
+            }
+            fill_topk(row_base + k, cands_buf);
+            if sim_in_think
+                && think_budget > 0
+                && let Some(close_id) = think_close_id
+            {
+                let at_boundary = is_think_boundary_token(token_text(block[k]));
+                apply_think_exit_bias(
+                    cands_buf,
+                    close_id,
+                    sim_think_tokens,
+                    think_budget,
+                    at_boundary,
+                );
+            }
+            build_target_dist_into(cands_buf, params, seen_tokens, None, dist_buf);
+            let p_draft = dist_buf
+                .iter()
+                .find(|&&(id, _)| id == drafts[k])
+                .map_or(0.0, |&(_, p)| p);
+            if rand_f32(rng_state) < p_draft {
+                let tok_k = drafts[k];
+                step_emitted.push(tok_k);
+                if track_seen {
+                    seen_tokens.insert(tok_k);
+                }
+                advance_think_state(
+                    tok_k,
+                    think_open_id,
+                    think_close_id,
+                    &mut sim_in_think,
+                    &mut sim_think_tokens,
+                );
+                k += 1;
+            } else {
+                let repl = sample_from_topk_with_buf(
+                    cands_buf,
+                    params,
+                    seen_tokens,
+                    Some(drafts[k]),
+                    rng_state,
+                    out[row_base + k].0,
+                    dist_buf,
+                );
+                step_emitted.push(repl);
+                if track_seen {
+                    seen_tokens.insert(repl);
+                }
+                advance_think_state(
+                    repl,
+                    think_open_id,
+                    think_close_id,
+                    &mut sim_in_think,
+                    &mut sim_think_tokens,
+                );
+                broke = true;
+                break;
+            }
+        }
+        if !broke && k == drafts.len() {
+            if sim_in_think
+                && think_budget > 0
+                && sim_think_tokens >= think_budget
+                && let Some(close_id) = think_close_id
+            {
+                step_emitted.push(close_id);
+                if track_seen {
+                    seen_tokens.insert(close_id);
+                }
+            } else {
+                fill_topk(row_base + k, cands_buf);
+                if sim_in_think
+                    && think_budget > 0
+                    && let Some(close_id) = think_close_id
+                {
+                    let at_boundary = is_think_boundary_token(token_text(block[k]));
+                    apply_think_exit_bias(
+                        cands_buf,
+                        close_id,
+                        sim_think_tokens,
+                        think_budget,
+                        at_boundary,
+                    );
+                }
+                let bonus = sample_from_topk_with_buf(
+                    cands_buf,
+                    params,
+                    seen_tokens,
+                    None,
+                    rng_state,
+                    out[row_base + k].0,
+                    dist_buf,
+                );
+                step_emitted.push(bonus);
+                if track_seen {
+                    seen_tokens.insert(bonus);
+                }
+            }
+        }
+    } else {
+        let mut broke = false;
+        while k < drafts.len() {
+            if sim_in_think
+                && think_budget > 0
+                && sim_think_tokens >= think_budget
+                && let Some(close_id) = think_close_id
+            {
+                sim_in_think = false;
+                step_emitted.push(close_id);
+                if drafts[k] == close_id {
+                    k += 1;
+                    continue;
+                } else {
+                    broke = true;
+                    break;
+                }
+            }
+            let t_out = out[row_base + k].0;
+            step_emitted.push(t_out);
+            advance_think_state(
+                t_out,
+                think_open_id,
+                think_close_id,
+                &mut sim_in_think,
+                &mut sim_think_tokens,
+            );
+            if drafts[k] == t_out {
+                k += 1;
+            } else {
+                broke = true;
+                break;
+            }
+        }
+        if !broke && k == drafts.len() {
+            if sim_in_think
+                && think_budget > 0
+                && sim_think_tokens >= think_budget
+                && let Some(close_id) = think_close_id
+            {
+                step_emitted.push(close_id);
+            } else {
+                step_emitted.push(out[row_base + k].0);
+            }
+        }
+    }
+
+    let n_commit = (k + 1).min(budget);
+    step_emitted.truncate(n_commit);
+    (k, n_commit)
+}
+
+/// Queued incoming IPC request waiting for a free hardware slot or KV headroom.
+struct PendingRequest {
+    prompt_ids: Vec<u32>,
+    params: SamplingParams,
+    reply_tx: mpsc::Sender<TokenChunk>,
+}
+
+/// Lifecycle phase of an admitted request occupying a hardware slot (`0..max_seqs`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SeqPhase {
+    Prefill,
+    Decode,
+}
+
+/// Per-slot state for a live request in the `C=1..=4` continuous-batching scheduler.
+struct ActiveSeq {
+    slot: usize,
+    phase: SeqPhase,
+    prompt_ids: Vec<u32>,
+    params: SamplingParams,
+    reply_tx: mpsc::Sender<TokenChunk>,
+
+    serve_max: usize,
+    use_sampling: bool,
+    track_seen: bool,
+    rng_state: u64,
+    seen_tokens: std::collections::HashSet<u32>,
+    in_think: bool,
+    think_tokens: u32,
+
+    t0: std::time::Instant,
+    ttft: std::time::Duration,
+    decode_start: Option<std::time::Instant>,
+    hit_len: usize,
+    hit_kind: &'static str,
+    ram_load_ms: f64,
+    max_c_seen: usize,
+
     pos: usize,
+    generated: usize,
     last_tok: u32,
+    committed: Vec<u32>,
+    steps: u64,
+    accepted: u64,
+    drafted: u64,
+    suffix_hits: u64,
+    series_hits: u64,
+    eos: bool,
+    cancelled: bool,
+
+    ple_state: PleState,
+    mask_uploaded: bool,
+    policy: Option<ferrite_runtime::DraftPolicy>,
+    adapt: Option<AdaptiveDraft>,
+    ple_evict_cooldown: u32,
+
+    // Prefill progression & double-buffered PLE overlap state.
+    prefill_cursor: usize,
+    last_ckpt_at: usize,
+    prefill_ple_cold: bool,
+    cur_ple: Vec<u16>,
+    cur_ple_len: usize,
+    cur_ple_post_ids: [i64; 2],
+    next_ple: Vec<u16>,
+
+    // C=1 async draft overlap state (always drained before C>=2 or interleaved prefill).
+    inflight_draft: Option<(usize, u32)>,
+    next_draft: Option<DraftPlan>,
+    c1_block: Vec<u32>,
+}
+
+/// Reusable zero-alloc staging buffers owned by `run_live_serve`.
+struct ServeScratch {
+    cands_buf: Vec<(u32, f32)>,
+    dist_buf: Vec<(u32, f32)>,
+    to_send: Vec<u32>,
+    suffix_buf: [u32; ferrite_runtime::dflash2_runner::DF_BLOCK],
+    series_buf: [u32; ferrite_runtime::dflash2_runner::DF_BLOCK],
+    prefill_ids: Vec<i64>,
+    ple_ids_buf: Vec<i64>,
+    prefill_row_bufs: Vec<Vec<u16>>,
+    batch_ids: Vec<i64>,
+    batch_positions: Vec<u32>,
+    vrows: Vec<Vec<u16>>,
+    blocks: Vec<Vec<u32>>,
+    step_emitted: Vec<Vec<u32>>,
+}
+
+impl ServeScratch {
+    fn new(max_seqs: usize, prefill_chunk: usize, hidden_size: usize, plane_ok: bool) -> Self {
+        use ferrite_runtime::dflash2_runner::DF_BLOCK;
+        let max_verify_rows = max_seqs * DF_BLOCK;
+        Self {
+            cands_buf: Vec::with_capacity(64),
+            dist_buf: Vec::with_capacity(64),
+            to_send: Vec::with_capacity(DF_BLOCK),
+            suffix_buf: [0u32; DF_BLOCK],
+            series_buf: [0u32; DF_BLOCK],
+            prefill_ids: Vec::with_capacity(prefill_chunk),
+            ple_ids_buf: Vec::with_capacity(prefill_chunk),
+            prefill_row_bufs: if plane_ok {
+                Vec::new()
+            } else {
+                (0..prefill_chunk).map(|_| vec![0u16; hidden_size]).collect()
+            },
+            batch_ids: Vec::with_capacity(max_verify_rows),
+            batch_positions: Vec::with_capacity(max_verify_rows),
+            vrows: if plane_ok {
+                Vec::new()
+            } else {
+                (0..max_verify_rows).map(|_| vec![0u16; hidden_size]).collect()
+            },
+            blocks: (0..max_seqs).map(|_| Vec::with_capacity(DF_BLOCK)).collect(),
+            step_emitted: (0..max_seqs).map(|_| Vec::with_capacity(DF_BLOCK)).collect(),
+        }
+    }
+}
+
+/// Scheduler step error distinguishing single-slot faults from GPU-wide faults.
+enum SchedulerError {
+    Slot { slot: usize, msg: String },
+    Global(String),
+}
+
+/// Wave 95 adaptive prefill PLE eviction guard: gathers `ch`'s PLE n-gram rows
+/// into `dst`, switching immediately to `MADV_WILLNEED` + 16-thread parallel
+/// gather whenever page-cache eviction is detected.
+fn gather_chunk_ple(
+    ple_gatherer: &PleNgramGatherer<'_>,
+    ple_st: &mut PleState,
+    ch: &[u32],
+    ids_buf: &mut Vec<i64>,
+    dst: &mut Vec<u16>,
+    parallel_warm: bool,
+    cold: &mut bool,
+) {
+    let ple_emb = ferrite_runtime::ple_exact::PLE_EMBED_DIM;
+    ids_buf.clear();
+    ids_buf.extend(ch.iter().map(|&t| t as i64));
+    dst.resize(ch.len() * ple_emb, 0u16);
+    if !*cold && ch.len() >= 128 {
+        const PROBE_N: usize = 16;
+        let t_probe = std::time::Instant::now();
+        ple_gatherer.gather_tokens_bf16_serial(
+            ple_st,
+            &ids_buf[..PROBE_N],
+            &mut dst[..PROBE_N * ple_emb],
+        );
+        let rem_ids = &ids_buf[PROBE_N..];
+        let rem_dst = &mut dst[PROBE_N * ple_emb..];
+        if t_probe.elapsed().as_micros() > 1_500 {
+            *cold = true;
+            ple_gatherer.prefetch_tokens(ple_st, rem_ids);
+            ple_gatherer.gather_tokens_bf16_bounded(ple_st, rem_ids, rem_dst, 16);
+        } else if parallel_warm && rem_ids.len() >= 256 {
+            let t_rem = std::time::Instant::now();
+            ple_gatherer.gather_tokens_bf16_bounded(ple_st, rem_ids, rem_dst, 16);
+            if t_rem.elapsed().as_millis() > 40 {
+                *cold = true;
+            }
+        } else {
+            let t_rem = std::time::Instant::now();
+            ple_gatherer.gather_tokens_bf16_serial(ple_st, rem_ids, rem_dst);
+            if t_rem.elapsed().as_millis() > 40 {
+                *cold = true;
+            }
+        }
+        return;
+    }
+    if *cold {
+        ple_gatherer.prefetch_tokens(ple_st, ids_buf);
+    }
+    let t_g = std::time::Instant::now();
+    if (*cold && ch.len() >= 8) || (parallel_warm && ch.len() >= 256) {
+        ple_gatherer.gather_tokens_bf16_bounded(ple_st, ids_buf, dst, 16);
+    } else {
+        ple_gatherer.gather_tokens_bf16_serial(ple_st, ids_buf, dst);
+    }
+    if !*cold && ch.len() >= 32 && t_g.elapsed().as_millis() > 40 {
+        *cold = true;
+    }
+}
+
+/// Host-RAM lazy offload guard: before admitting a new request or when the
+/// shared paged KV pool is getting low (`< 16_384` available or immediately
+/// free pages), offload the oldest eligible cached VRAM prefix (`> 4096`
+/// tokens, `qsa_kv.is_none()`, valid `page_gen`) to Host RAM so sessions
+/// later evicted from VRAM still restore in ~150 ms instead of cold prefill.
+fn maybe_offload_oldest_vram_prefix(
+    st: &mut ServeState,
+    needed_new_pages: usize,
+) -> Result<(), SchedulerError> {
+    if st.prefix.max_kv_ram_bytes == 0 {
+        return Ok(());
+    }
+    let pressure_floor = needed_new_pages.max(16_384);
+    if st.kv_pool.n_pages_available() >= 16_384
+        && st.kv_pool.n_pages_free_immediate() >= pressure_floor
+    {
+        return Ok(());
+    }
+    let Some(out_idx) = st.prefix.find_oldest_offloadable_vram_slot_idx(&st.kv_pool) else {
+        return Ok(());
+    };
+    let n_pages = st.prefix.slots[out_idx].vram_pages.len();
+    let est_bytes = n_pages.saturating_mul(45_000);
+    let reclaimable = st.prefix.reclaimable_same_session_kv_bytes(out_idx);
+    let mem_avail = ferrite_runtime::ple_exact::mem_available_bytes().unwrap_or(0);
+    if est_bytes <= st.prefix.max_kv_ram_bytes
+        && mem_avail.saturating_add(reclaimable as u64) >= 20 * (1u64 << 30) + est_bytes as u64
+    {
+        let phys_ids: Vec<u32> = st.prefix.slots[out_idx]
+            .vram_pages
+            .iter()
+            .map(|&(p, _)| p)
+            .collect();
+        let backup = st
+            .backend
+            .save_qsa_kv_pages(&phys_ids)
+            .map_err(|e| SchedulerError::Global(format!("save_qsa_kv_pages offload: {e}")))?;
+        st.prefix.attach_qsa_kv(out_idx, backup);
+    }
+    Ok(())
+}
+
+/// Outcome of applying a prefix cache lookup to a freshly admitted (or
+/// pre-chunk-0) hardware slot.
+struct PrefixApplyOutcome {
+    hit_len: usize,
+    hit_kind: &'static str,
+    ram_load_ms: f64,
+    ple_ids: [i64; 2],
+    first_token: Option<u32>,
+}
+
+/// Apply the best VRAM or Host-RAM prefix hit to hardware `slot` (or reset
+/// `slot` cleanly on a cold miss). Never clones the 60 MiB recurrent checkpoint
+/// or 10 MiB DFlash2 KV snapshot.
+fn apply_prefix_hit_to_slot(
+    st: &mut ServeState,
+    slot: usize,
+    prompt_ids: &[u32],
+    other_active: bool,
+    vram_only: bool,
+) -> Result<PrefixApplyOutcome, SchedulerError> {
+    use ferrite_runtime::dflash2_runner::Dflash2Runner;
+
+    let hit_opt = if vram_only {
+        match st.prefix.peek_best_paged(prompt_ids, &st.kv_pool) {
+            Some(PagedPrefixHit::Vram { .. }) => st.prefix.lookup_best_paged(prompt_ids, &st.kv_pool),
+            _ => None,
+        }
+    } else {
+        st.prefix.lookup_best_paged(prompt_ids, &st.kv_pool)
+    };
+
+    if let Some(hit) = hit_opt {
+        match hit {
+            PagedPrefixHit::Vram { slot_idx, hit_len } => {
+                let vram_pages = st.prefix.slots[slot_idx].vram_pages.clone();
+                let adopted = st
+                    .kv_pool
+                    .adopt_prefix_pages(slot as u32, &vram_pages, hit_len)
+                    .map_err(|e| SchedulerError::Slot {
+                        slot,
+                        msg: format!("adopt_prefix_pages: {e}"),
+                    })?;
+                if adopted {
+                    let pt = st
+                        .kv_pool
+                        .page_table(slot as u32)
+                        .map_err(|e| SchedulerError::Slot {
+                            slot,
+                            msg: format!("page_table after adopt: {e}"),
+                        })?;
+                    st.backend
+                        .upload_page_table_slot(slot, pt)
+                        .map_err(|e| {
+                            SchedulerError::Global(format!("upload_page_table_slot {slot}: {e}"))
+                        })?;
+                    let ckpt_slot = &st.prefix.slots[slot_idx];
+                    st.backend
+                        .restore_recurrent_checkpoint_slot(slot, &ckpt_slot.ckpt)
+                        .map_err(|e| {
+                            SchedulerError::Global(format!(
+                                "restore_recurrent_checkpoint_slot {slot}: {e}"
+                            ))
+                        })?;
+                    if let Some(ref df_kv) = ckpt_slot.df_kv {
+                        let res = if other_active {
+                            st.runners[slot].restore_kv_window_preserving_vocab(df_kv)
+                        } else {
+                            st.runners[slot].restore_kv_window(df_kv)
+                        };
+                        res.map_err(|e| {
+                            SchedulerError::Global(format!("restore_kv_window slot {slot}: {e}"))
+                        })?;
+                    } else {
+                        Dflash2Runner::reset_slot_context_state(&mut st.runners, slot, other_active)
+                            .map_err(|e| {
+                                SchedulerError::Global(format!(
+                                    "reset_slot_context_state {slot}: {e}"
+                                ))
+                            })?;
+                    }
+                    return Ok(PrefixApplyOutcome {
+                        hit_len,
+                        hit_kind: "vram",
+                        ram_load_ms: 0.0,
+                        ple_ids: ckpt_slot.ple_ids,
+                        first_token: ckpt_slot.first_token,
+                    });
+                }
+            }
+            PagedPrefixHit::Ram { slot_idx, hit_len } => {
+                let expected_pages = hit_len.div_ceil(st.kv_pool.block_size());
+                let backup_ok = st.prefix.slots[slot_idx]
+                    .qsa_kv
+                    .as_ref()
+                    .is_some_and(|b| b.n_pages == expected_pages);
+                if backup_ok {
+                    let t_l = std::time::Instant::now();
+                    st.kv_pool
+                        .reset_seq(slot as u32, false)
+                        .map_err(|e| SchedulerError::Slot {
+                            slot,
+                            msg: format!("reset_seq before ram hit: {e}"),
+                        })?;
+                    let alloc_res = st.kv_pool.ensure_writable_range(slot as u32, 0, hit_len);
+                    if let Ok(_alloc) = alloc_res {
+                        st.kv_pool
+                            .set_committed_len(slot as u32, hit_len, false)
+                            .map_err(|e| SchedulerError::Slot {
+                                slot,
+                                msg: format!("set_committed_len ram hit: {e}"),
+                            })?;
+                        let phys: Vec<u32> = st
+                            .kv_pool
+                            .page_table(slot as u32)
+                            .map_err(|e| SchedulerError::Slot {
+                                slot,
+                                msg: format!("page_table ram hit: {e}"),
+                            })?
+                            .to_vec();
+                        st.backend
+                            .upload_page_table_slot(slot, &phys)
+                            .map_err(|e| {
+                                SchedulerError::Global(format!(
+                                    "upload_page_table_slot ram {slot}: {e}"
+                                ))
+                            })?;
+                        {
+                            let backup = st.prefix.slots[slot_idx]
+                                .qsa_kv
+                                .as_ref()
+                                .expect("verified backup_ok");
+                            st.backend
+                                .restore_qsa_kv_pages(&phys, backup)
+                                .map_err(|e| {
+                                    SchedulerError::Global(format!(
+                                        "restore_qsa_kv_pages slot {slot}: {e}"
+                                    ))
+                                })?;
+                        }
+                        let ram_load_ms = t_l.elapsed().as_secs_f64() * 1000.0;
+                        let snap = st
+                            .kv_pool
+                            .snapshot_page_gens(slot as u32, phys.len())
+                            .map_err(|e| SchedulerError::Slot {
+                                slot,
+                                msg: format!("snapshot_page_gens ram hit: {e}"),
+                            })?;
+                        st.prefix.slots[slot_idx].vram_pages = snap;
+                        let ckpt_slot = &st.prefix.slots[slot_idx];
+                        st.backend
+                            .restore_recurrent_checkpoint_slot(slot, &ckpt_slot.ckpt)
+                            .map_err(|e| {
+                                SchedulerError::Global(format!(
+                                    "restore_recurrent_checkpoint_slot ram {slot}: {e}"
+                                ))
+                            })?;
+                        if let Some(ref df_kv) = ckpt_slot.df_kv {
+                            let res = if other_active {
+                                st.runners[slot].restore_kv_window_preserving_vocab(df_kv)
+                            } else {
+                                st.runners[slot].restore_kv_window(df_kv)
+                            };
+                            res.map_err(|e| {
+                                SchedulerError::Global(format!(
+                                    "restore_kv_window ram slot {slot}: {e}"
+                                ))
+                            })?;
+                        } else {
+                            Dflash2Runner::reset_slot_context_state(
+                                &mut st.runners,
+                                slot,
+                                other_active,
+                            )
+                            .map_err(|e| {
+                                SchedulerError::Global(format!(
+                                    "reset_slot_context_state ram {slot}: {e}"
+                                ))
+                            })?;
+                        }
+                        return Ok(PrefixApplyOutcome {
+                            hit_len,
+                            hit_kind: "ram",
+                            ram_load_ms,
+                            ple_ids: ckpt_slot.ple_ids,
+                            first_token: ckpt_slot.first_token,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    if vram_only {
+        return Ok(PrefixApplyOutcome {
+            hit_len: 0,
+            hit_kind: "miss",
+            ram_load_ms: 0.0,
+            ple_ids: PleState::cold().ids,
+            first_token: None,
+        });
+    }
+
+    // Cold miss: reset KV pool slot, GPU recurrent slot, and DFlash2 runner slot.
+    st.kv_pool
+        .reset_seq(slot as u32, false)
+        .map_err(|e| SchedulerError::Slot {
+            slot,
+            msg: format!("reset_seq cold: {e}"),
+        })?;
+    st.backend
+        .reset_decode_slot(slot)
+        .map_err(|e| SchedulerError::Global(format!("reset_decode_slot {slot}: {e}")))?;
+    Dflash2Runner::reset_slot_context_state(&mut st.runners, slot, other_active)
+        .map_err(|e| SchedulerError::Global(format!("reset_slot_context_state cold {slot}: {e}")))?;
+    Ok(PrefixApplyOutcome {
+        hit_len: 0,
+        hit_kind: "miss",
+        ram_load_ms: 0.0,
+        ple_ids: PleState::cold().ids,
+        first_token: None,
+    })
+}
+
+/// Drain any immediately queued requests from the IPC channel into `pending_queue`.
+fn drain_incoming_requests(
+    req_rx: &mpsc::Receiver<(Vec<u32>, SamplingParams, mpsc::Sender<TokenChunk>)>,
+    pending_queue: &mut std::collections::VecDeque<PendingRequest>,
+    channel_closed: &mut bool,
+) {
+    loop {
+        match req_rx.try_recv() {
+            Ok((prompt_ids, params, reply_tx)) => {
+                pending_queue.push_back(PendingRequest {
+                    prompt_ids,
+                    params,
+                    reply_tx,
+                });
+            }
+            Err(mpsc::TryRecvError::Empty) => break,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                *channel_closed = true;
+                break;
+            }
+        }
+    }
+}
+
+/// Cleanly finish and discard any speculative C=1 `inflight_draft` on `seq`
+/// before switching to interleaved prefill, `C>=2` batching, or slot retirement.
+fn drain_inflight_draft(st: &mut ServeState, seq: &mut ActiveSeq) -> Result<(), SchedulerError> {
+    if seq.inflight_draft.take().is_some() {
+        st.runners[seq.slot]
+            .finish_draft_7_tokens()
+            .map_err(|e| {
+                SchedulerError::Global(format!("drain inflight draft slot {}: {e}", seq.slot))
+            })?;
+    }
+    seq.next_draft = None;
+    seq.c1_block.clear();
+    Ok(())
+}
+
+/// Admit pending requests into free hardware slots subject to `PagedKvPool`
+/// backpressure and lazy Host-RAM offload protection.
+fn admit_pending_requests(
+    st: &mut ServeState,
+    slots: &mut [Option<ActiveSeq>],
+    pending_queue: &mut std::collections::VecDeque<PendingRequest>,
+    scratch: &mut ServeScratch,
+) -> Result<(), SchedulerError> {
+    use ferrite_runtime::dflash2_runner::DF_BLOCK;
+
+    loop {
+        let Some(free_slot) = slots.iter().position(|s| s.is_none()) else {
+            break;
+        };
+        let Some(front) = pending_queue.front() else {
+            break;
+        };
+        // Reject invalid prompts immediately so they never stall backpressure.
+        if front.prompt_ids.is_empty() || front.prompt_ids.len() > st.max_prompt {
+            let bad = pending_queue.pop_front().expect("front exists");
+            eprintln!(
+                "ferrited serve: rejecting invalid prompt of {} tokens (cap={})",
+                bad.prompt_ids.len(),
+                st.max_prompt
+            );
+            drop(bad.reply_tx);
+            continue;
+        }
+        let any_active = slots.iter().any(|s| s.is_some());
+        let peek_hit = st.prefix.peek_best_paged(&front.prompt_ids, &st.kv_pool);
+        let shared_pages = match peek_hit {
+            Some(PagedPrefixHit::Vram { hit_len, .. }) => hit_len / st.kv_pool.block_size(),
+            _ => 0,
+        };
+        let needed_new_pages = estimate_needed_new_pages(front.prompt_ids.len(), shared_pages);
+        if !can_admit_request(st.kv_pool.n_pages_available(), needed_new_pages, any_active) {
+            break;
+        }
+        // Drain any C=1 inflight draft before admission GPU ops (H2D/D2H/reset).
+        for s in slots.iter_mut().flatten() {
+            drain_inflight_draft(st, s)?;
+        }
+        maybe_offload_oldest_vram_prefix(st, needed_new_pages)?;
+
+        let req = pending_queue.pop_front().expect("front exists");
+        let t0 = std::time::Instant::now();
+        let other_active = slots.iter().any(|s| s.is_some());
+        let outcome = apply_prefix_hit_to_slot(st, free_slot, &req.prompt_ids, other_active, false)?;
+
+        if !st.backend.ple_prefaulted()
+            && st.ple_warmed.as_ref().is_some_and(|w| w.load(Ordering::Acquire))
+        {
+            st.backend.set_ple_prefaulted(true);
+        }
+
+        let serve_max = if req.params.max_tokens > 0 {
+            st.serve_max.min(req.params.max_tokens as usize)
+        } else {
+            st.serve_max
+        };
+        let use_sampling = req.params.temperature > 0.0;
+        let track_seen = use_sampling && req.params.presence_penalty != 0.0;
+        let rng_state = if req.params.seed != 0 {
+            req.params.seed
+        } else {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos() as u64)
+                .unwrap_or(0x517C_C1B7_2722_0A95)
+                ^ (req.prompt_ids.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                ^ ((free_slot as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9))
+        };
+        let in_think =
+            st.think_open_id.is_some() && req.prompt_ids.last().copied() == st.think_open_id;
+        let mut ple_state = PleState::cold();
+        ple_state.ids = outcome.ple_ids;
+        let active_c_now = slots.iter().filter(|s| s.is_some()).count() + 1;
+
+        let exact_first = if outcome.hit_len == req.prompt_ids.len() {
+            outcome.first_token
+        } else {
+            None
+        };
+
+        slots[free_slot] = Some(ActiveSeq {
+            slot: free_slot,
+            phase: SeqPhase::Prefill,
+            prompt_ids: req.prompt_ids,
+            params: req.params,
+            reply_tx: req.reply_tx,
+            serve_max,
+            use_sampling,
+            track_seen,
+            rng_state,
+            seen_tokens: std::collections::HashSet::new(),
+            in_think,
+            think_tokens: 0,
+            t0,
+            ttft: std::time::Duration::ZERO,
+            decode_start: None,
+            hit_len: outcome.hit_len,
+            hit_kind: outcome.hit_kind,
+            ram_load_ms: outcome.ram_load_ms,
+            max_c_seen: active_c_now,
+            pos: outcome.hit_len,
+            generated: 0,
+            last_tok: 0,
+            committed: Vec::new(),
+            steps: 0,
+            accepted: 0,
+            drafted: 0,
+            suffix_hits: 0,
+            series_hits: 0,
+            eos: false,
+            cancelled: false,
+            ple_state,
+            mask_uploaded: false,
+            policy: st
+                .policy_enabled
+                .then(|| ferrite_runtime::DraftPolicy::new(DF_BLOCK, 0.03, true, 0.0)),
+            adapt: st
+                .adaptive_draft
+                .then(|| AdaptiveDraft::with_hold(st.adaptive_hold)),
+            ple_evict_cooldown: 0,
+            prefill_cursor: outcome.hit_len,
+            last_ckpt_at: outcome.hit_len,
+            prefill_ple_cold: !st.backend.ple_prefaulted(),
+            cur_ple: Vec::new(),
+            cur_ple_len: 0,
+            cur_ple_post_ids: outcome.ple_ids,
+            next_ple: Vec::new(),
+            inflight_draft: None,
+            next_draft: None,
+            c1_block: Vec::with_capacity(DF_BLOCK),
+        });
+
+        // Exact full-prompt cache hit: emit the cached first token and enter Decode immediately.
+        if let Some(first) = exact_first {
+            finish_prefill_to_decode(st, slots, free_slot, first, None, scratch)?;
+        }
+    }
+    Ok(())
+}
+
+/// Finalize prefill on `slot`: stream `first`, save end-of-prompt checkpoint,
+/// immediately ingest final DFlash2 taps (before `st.taps_dev` can be used by
+/// another slot), seed listed draft vocab & suffix drafter, and transition to
+/// `SeqPhase::Decode` (or retire immediately if finished).
+fn finish_prefill_to_decode(
+    st: &mut ServeState,
+    slots: &mut [Option<ActiveSeq>],
+    slot: usize,
+    first: u32,
+    pending_final_ingest: Option<(u64, usize, usize, usize)>,
+    _scratch: &mut ServeScratch,
+) -> Result<(), SchedulerError> {
+    use ferrite_runtime::dflash2_runner::{Dflash2Runner, INGEST_PREFILL_MAX_T};
+
+    let (hi, should_ckpt, need_decode, prompt_ids_len) = {
+        let seq = slots[slot].as_mut().expect("active slot");
+        seq.ttft = seq.t0.elapsed();
+        seq.generated = 1;
+        seq.last_tok = first;
+        if seq.track_seen {
+            seq.seen_tokens.insert(first);
+        }
+        advance_think_state(
+            first,
+            st.think_open_id,
+            st.think_close_id,
+            &mut seq.in_think,
+            &mut seq.think_tokens,
+        );
+        let reply = ReplySender(&seq.reply_tx);
+        if reply.send(first).is_ok() {
+            seq.eos = is_stop_token_id(st.tok.eos(), st.tok.eot(), st.tok.token_text(first), first);
+        } else {
+            seq.cancelled = true;
+        }
+        let hi = seq.pos;
+        let should_ckpt = hi > seq.last_ckpt_at;
+        let need_decode = !seq.eos && !seq.cancelled && seq.generated < seq.serve_max;
+        (hi, should_ckpt, need_decode, seq.prompt_ids.len())
+    };
+
+    if should_ckpt {
+        let ckpt = st
+            .backend
+            .save_recurrent_checkpoint_slot(slot)
+            .map_err(|e| {
+                SchedulerError::Global(format!("end-of-prompt checkpoint slot {slot}: {e}"))
+            })?;
+        let vram_pages = st
+            .kv_pool
+            .snapshot_page_gens(slot as u32, hi.div_ceil(st.kv_pool.block_size()))
+            .map_err(|e| SchedulerError::Slot {
+                slot,
+                msg: format!("snapshot_page_gens end: {e}"),
+            })?;
+        let seq = slots[slot].as_mut().expect("active slot");
+        seq.last_ckpt_at = hi;
+        st.prefix.store(PrefixCheckpoint {
+            prefix_tokens: seq.prompt_ids.clone(),
+            ckpt,
+            ple_ids: seq.ple_state.ids,
+            first_token: Some(first),
+            df_kv: None,
+            qsa_kv: None,
+            vram_pages,
+        });
+    }
+
+    if need_decode {
+        if let Some((base_off, start_pos, len, row_stride)) = pending_final_ingest {
+            for (row_off, n, end) in
+                prefill_ingest_slices(start_pos, len, INGEST_PREFILL_MAX_T, row_stride)
+            {
+                st.runners[slot]
+                    .ingest_context_taps_prefill(
+                        st.taps_dev + base_off + row_off,
+                        n,
+                        end - n,
+                        row_stride,
+                    )
+                    .map_err(|e| {
+                        SchedulerError::Global(format!("prefill ingest final slot {slot}: {e}"))
+                    })?;
+            }
+        }
+        {
+            let seq = slots[slot].as_ref().expect("active slot");
+            if let Some(ckpt_slot) = st.prefix.slots.back_mut()
+                && ckpt_slot.prefix_tokens.len() == prompt_ids_len
+                && ckpt_slot.prefix_tokens == seq.prompt_ids
+                && ckpt_slot.df_kv.is_none()
+            {
+                ckpt_slot.df_kv = st.runners[slot].save_kv_window().ok();
+            }
+        }
+        let seq = slots[slot].as_mut().expect("active slot");
+        let _ = Dflash2Runner::note_prompt_tokens_slot(&mut st.runners, slot, &seq.prompt_ids);
+        let _ = Dflash2Runner::note_context_token_slot(&mut st.runners, slot, first);
+        if let Some(sd) = st.suffix_drafters[slot].as_mut() {
+            sd.sync(&seq.prompt_ids);
+            sd.append(&[first]);
+        }
+        seq.decode_start = Some(std::time::Instant::now());
+        seq.phase = SeqPhase::Decode;
+        Ok(())
+    } else {
+        retire_slot(st, slots, slot, None)
+    }
+}
+
+/// Execute ONE chunked prefill step on `slot`. Uses full `st.prefill_chunk`
+/// (up to 2048) with double-buffered GPU-CPU PLE overlap when no other slot is
+/// decoding, and caps at `st.prefill_chunk.min(1024)` when interleaved with
+/// active decoding slots so sibling decode latency stays smooth.
+fn step_prefill_chunk(
+    st: &mut ServeState,
+    slots: &mut [Option<ActiveSeq>],
+    slot: usize,
+    has_other_decode: bool,
+    scratch: &mut ServeScratch,
+) -> Result<(), SchedulerError> {
+    use ferrite_runtime::dflash2_runner::{DF_K_FC, DF_WINDOW, INGEST_PREFILL_MAX_T};
+
+    if !st.backend.ple_prefaulted()
+        && st.ple_warmed.as_ref().is_some_and(|w| w.load(Ordering::Acquire))
+    {
+        st.backend.set_ple_prefaulted(true);
+    }
+
+    // Opportunistic burst prefix sharing: if this slot arrived in a concurrent
+    // burst with `hit_len == 0` and has not started chunk 0 yet, check whether
+    // an earlier sibling just populated a zero-copy VRAM prefix for it!
+    let can_reprobe = slots[slot]
+        .as_ref()
+        .is_some_and(|seq| seq.prefill_cursor == 0 && seq.hit_len == 0 && seq.cur_ple_len == 0);
+    if can_reprobe {
+        let other_active = slots.iter().enumerate().any(|(i, s)| i != slot && s.is_some());
+        let prompt_clone = slots[slot].as_ref().expect("active slot").prompt_ids.clone();
+        let outcome = apply_prefix_hit_to_slot(st, slot, &prompt_clone, other_active, true)?;
+        if outcome.hit_len > 0 {
+            let exact_first = {
+                let seq = slots[slot].as_mut().expect("active slot");
+                seq.hit_len = outcome.hit_len;
+                seq.hit_kind = outcome.hit_kind;
+                seq.pos = outcome.hit_len;
+                seq.prefill_cursor = outcome.hit_len;
+                seq.last_ckpt_at = outcome.hit_len;
+                seq.ple_state.ids = outcome.ple_ids;
+                seq.cur_ple_post_ids = outcome.ple_ids;
+                if outcome.hit_len == seq.prompt_ids.len() {
+                    outcome.first_token
+                } else {
+                    None
+                }
+            };
+            if let Some(first) = exact_first {
+                return finish_prefill_to_decode(st, slots, slot, first, None, scratch);
+            }
+        }
+    }
+
+    let chunk_cap = if has_other_decode {
+        st.prefill_chunk.min(1024)
+    } else {
+        st.prefill_chunk
+    };
+
+    // Ensure `cur_ple` is gathered for the current chunk starting at `prefill_cursor`.
+    let (start, chunk_len, hi, is_final_chunk, use_sampling, prompt_len) = {
+        let seq = slots[slot].as_mut().expect("active slot");
+        let start = seq.prefill_cursor;
+        let rem = seq.prompt_ids.len().saturating_sub(start);
+        if rem == 0 {
+            return Err(SchedulerError::Slot {
+                slot,
+                msg: "prefill entered with empty remaining prompt".to_string(),
+            });
+        }
+        if seq.cur_ple_len == 0 {
+            let len = rem.min(chunk_cap);
+            gather_chunk_ple(
+                &st.ple_gatherer,
+                &mut seq.ple_state,
+                &seq.prompt_ids[start..start + len],
+                &mut scratch.ple_ids_buf,
+                &mut seq.cur_ple,
+                true,
+                &mut seq.prefill_ple_cold,
+            );
+            seq.cur_ple_len = len;
+            seq.cur_ple_post_ids = seq.ple_state.ids;
+            let next_start = start + len;
+            if seq.prefill_ple_cold && next_start < seq.prompt_ids.len() {
+                let next_len = (seq.prompt_ids.len() - next_start).min(chunk_cap);
+                scratch.ple_ids_buf.clear();
+                scratch
+                    .ple_ids_buf
+                    .extend(seq.prompt_ids[next_start..next_start + next_len].iter().map(|&t| t as i64));
+                st.ple_gatherer
+                    .prefetch_tokens(&seq.ple_state, &scratch.ple_ids_buf);
+            }
+        }
+        let chunk_len = seq.cur_ple_len;
+        let hi = start + chunk_len;
+        let is_final = hi == seq.prompt_ids.len();
+        (start, chunk_len, hi, is_final, seq.use_sampling, seq.prompt_ids.len())
+    };
+
+    // Allocate/CoW-detach shared paged KV entries for `start..hi` and upload page-table deltas.
+    let alloc = st
+        .kv_pool
+        .ensure_writable_range(slot as u32, start, chunk_len)
+        .map_err(|e| SchedulerError::Slot {
+            slot,
+            msg: format!("prefill kv_pool ensure_writable_range: {e}"),
+        })?;
+    for cow in &alloc.cow_copies {
+        st.backend
+            .copy_qsa_kv_page(cow.old_page, cow.new_page)
+            .map_err(|e| {
+                SchedulerError::Global(format!(
+                    "prefill copy_qsa_kv_page {}->{}: {e}",
+                    cow.old_page, cow.new_page
+                ))
+            })?;
+    }
+    if !alloc.table_updates.is_empty() {
+        st.backend
+            .update_page_table_entries(slot, &alloc.table_updates)
+            .map_err(|e| {
+                SchedulerError::Global(format!("prefill update_page_table_entries {slot}: {e}"))
+            })?;
+    }
+    st.backend
+        .flush_gdn_snap_slot(slot)
+        .map_err(|e| SchedulerError::Global(format!("prefill flush_gdn_snap_slot {slot}: {e}")))?;
+    st.backend
+        .set_active_slots(&[slot as u32])
+        .map_err(|e| SchedulerError::Global(format!("prefill set_active_slots {slot}: {e}")))?;
+    st.backend.set_spec_anchor_mode(false);
+    st.backend.set_lm_topk_gpu(use_sampling);
+    st.backend
+        .set_lm_head_screened(!use_sampling && st.greedy_screened);
+
+    // Stage token ids & BF16 embeddings for `start..hi`.
+    let seq_ref = slots[slot].as_ref().expect("active slot");
+    let chunk = &seq_ref.prompt_ids[start..hi];
+    scratch.prefill_ids.clear();
+    scratch.prefill_ids.extend(chunk.iter().map(|&t| t as i64));
+    let refs: Vec<&[u16]> = if st.plane_ok {
+        let plane = st.embd_plane.expect("plane_ok implies a plane");
+        let mut out_refs = Vec::with_capacity(chunk.len());
+        for &t in chunk {
+            if (t as usize) >= st.embd_vocab {
+                return Err(SchedulerError::Slot {
+                    slot,
+                    msg: format!("prefill token {t} out of embedding vocab {}", st.embd_vocab),
+                });
+            }
+            let off = t as usize * st.cfg.hidden_size * 2;
+            out_refs.push(unsafe {
+                std::slice::from_raw_parts(plane.as_ptr().add(off).cast::<u16>(), st.cfg.hidden_size)
+            });
+        }
+        out_refs
+    } else {
+        if scratch.prefill_row_bufs.len() < chunk.len() {
+            scratch
+                .prefill_row_bufs
+                .resize_with(chunk.len(), || vec![0u16; st.cfg.hidden_size]);
+        }
+        for (j, &t) in chunk.iter().enumerate() {
+            st.lookup
+                .embed_token_bf16(st.rad, t, &mut scratch.prefill_row_bufs[j])
+                .map_err(|e| SchedulerError::Slot {
+                    slot,
+                    msg: format!("prefill embed token {t}: {e}"),
+                })?;
+        }
+        scratch.prefill_row_bufs[..chunk.len()]
+            .iter()
+            .map(|r| r.as_slice())
+            .collect()
+    };
+
+    let ctrl = StepControlSlot::default();
+    if is_final_chunk {
+        let (argmax_tok, _) = {
+            let seq = slots[slot].as_ref().expect("active slot");
+            st.backend
+                .execute_exact_trunk_prefill_final_chunk(
+                    ctrl,
+                    &refs,
+                    &scratch.prefill_ids,
+                    start,
+                    Some(PleSeam::GpuPreGathered(&seq.cur_ple)),
+                )
+                .map_err(|e| {
+                    SchedulerError::Global(format!("prefill final chunk slot {slot}: {e}"))
+                })?
+        };
+        let first = {
+            let seq = slots[slot].as_mut().expect("active slot");
+            seq.cur_ple_len = 0;
+            seq.cur_ple.clear();
+            seq.next_ple.clear();
+            seq.ple_state.ids = seq.cur_ple_post_ids;
+            seq.prefill_cursor = hi;
+            seq.pos = hi;
+            if seq.use_sampling {
+                st.backend
+                    .lm_head_topk_from_last_step_into(0, 64, &mut scratch.cands_buf);
+                sample_from_topk_with_buf(
+                    &scratch.cands_buf,
+                    &seq.params,
+                    &seq.seen_tokens,
+                    None,
+                    &mut seq.rng_state,
+                    argmax_tok,
+                    &mut scratch.dist_buf,
+                )
+            } else {
+                argmax_tok
+            }
+        };
+        st.kv_pool
+            .set_committed_len(slot as u32, hi, false)
+            .map_err(|e| SchedulerError::Slot {
+                slot,
+                msg: format!("kv_pool set_committed_len final: {e}"),
+            })?;
+        let df_window_start = prompt_len.saturating_sub(DF_WINDOW);
+        let pending_final_ingest = if should_ingest_prefill_chunk(hi, prompt_len, DF_WINDOW) {
+            let skip = df_window_start.saturating_sub(start);
+            let row_stride = DF_K_FC * 2;
+            let base_off = (skip * row_stride) as u64;
+            Some((base_off, start + skip, chunk_len - skip, row_stride))
+        } else {
+            None
+        };
+        finish_prefill_to_decode(st, slots, slot, first, pending_final_ingest, scratch)
+    } else {
+        // Non-final chunk: launch GPU asynchronously, overlap next-chunk PLE
+        // gather on CPU, synchronize, ingest DFlash2 window taps, and save
+        // tiered mid-prefill checkpoint with `vram_pages`.
+        {
+            let seq = slots[slot].as_ref().expect("active slot");
+            st.backend
+                .execute_exact_trunk_prefill_chunk_no_tail_async(
+                    ctrl,
+                    &refs,
+                    &scratch.prefill_ids,
+                    start,
+                    Some(PleSeam::GpuPreGathered(&seq.cur_ple)),
+                )
+                .map_err(|e| {
+                    SchedulerError::Global(format!("prefill async chunk slot {slot}: {e}"))
+                })?;
+        }
+        let (next_len, next_post_ids, cur_post_ids) = {
+            let seq = slots[slot].as_mut().expect("active slot");
+            let cur_post = seq.cur_ple_post_ids;
+            let next_len = (seq.prompt_ids.len() - hi).min(chunk_cap);
+            gather_chunk_ple(
+                &st.ple_gatherer,
+                &mut seq.ple_state,
+                &seq.prompt_ids[hi..hi + next_len],
+                &mut scratch.ple_ids_buf,
+                &mut seq.next_ple,
+                false,
+                &mut seq.prefill_ple_cold,
+            );
+            let next_post = seq.ple_state.ids;
+            let look_start = hi + next_len;
+            if seq.prefill_ple_cold && look_start < seq.prompt_ids.len() {
+                let look_len = (seq.prompt_ids.len() - look_start).min(chunk_cap);
+                scratch.ple_ids_buf.clear();
+                scratch.ple_ids_buf.extend(
+                    seq.prompt_ids[look_start..look_start + look_len]
+                        .iter()
+                        .map(|&t| t as i64),
+                );
+                st.ple_gatherer
+                    .prefetch_tokens(&seq.ple_state, &scratch.ple_ids_buf);
+            }
+            (next_len, next_post, cur_post)
+        };
+        st.backend
+            .finish_async_prefill_chunk()
+            .map_err(|e| SchedulerError::Global(format!("prefill chunk sync slot {slot}: {e}")))?;
+
+        let df_window_start = prompt_len.saturating_sub(DF_WINDOW);
+        if should_ingest_prefill_chunk(hi, prompt_len, DF_WINDOW) {
+            let skip = df_window_start.saturating_sub(start);
+            let row_stride = DF_K_FC * 2;
+            let base_off = (skip * row_stride) as u64;
+            for (row_off, n, end) in prefill_ingest_slices(
+                start + skip,
+                chunk_len - skip,
+                INGEST_PREFILL_MAX_T,
+                row_stride,
+            ) {
+                st.runners[slot]
+                    .ingest_context_taps_prefill(
+                        st.taps_dev + base_off + row_off,
+                        n,
+                        end - n,
+                        row_stride,
+                    )
+                    .map_err(|e| {
+                        SchedulerError::Global(format!("prefill ingest slot {slot}: {e}"))
+                    })?;
+            }
+        }
+
+        st.kv_pool
+            .set_committed_len(slot as u32, hi, false)
+            .map_err(|e| SchedulerError::Slot {
+                slot,
+                msg: format!("kv_pool set_committed_len mid: {e}"),
+            })?;
+
+        let eff_ckpt_step = mid_ckpt_step_for_pos(hi, st.mid_ckpt_step);
+        let save_mid_ckpt = {
+            let seq = slots[slot].as_ref().expect("active slot");
+            eff_ckpt_step > 0
+                && hi + 2048 < seq.prompt_ids.len()
+                && hi / eff_ckpt_step > seq.last_ckpt_at / eff_ckpt_step
+        };
+        if save_mid_ckpt {
+            let ckpt = st
+                .backend
+                .save_recurrent_checkpoint_slot(slot)
+                .map_err(|e| {
+                    SchedulerError::Global(format!(
+                        "mid-prefill checkpoint slot {slot} pos {hi}: {e}"
+                    ))
+                })?;
+            let vram_pages = st
+                .kv_pool
+                .snapshot_page_gens(slot as u32, hi.div_ceil(st.kv_pool.block_size()))
+                .map_err(|e| SchedulerError::Slot {
+                    slot,
+                    msg: format!("snapshot_page_gens mid: {e}"),
+                })?;
+            let seq = slots[slot].as_mut().expect("active slot");
+            seq.last_ckpt_at = hi;
+            st.prefix.store(PrefixCheckpoint {
+                prefix_tokens: seq.prompt_ids[..hi].to_vec(),
+                ckpt,
+                ple_ids: cur_post_ids,
+                first_token: None,
+                df_kv: None,
+                qsa_kv: None,
+                vram_pages,
+            });
+        }
+
+        let seq = slots[slot].as_mut().expect("active slot");
+        std::mem::swap(&mut seq.cur_ple, &mut seq.next_ple);
+        seq.cur_ple_len = next_len;
+        seq.cur_ple_post_ids = next_post_ids;
+        seq.prefill_cursor = hi;
+        seq.pos = hi;
+        Ok(())
+    }
+}
+
+/// Prepare the next C=1 speculative draft for hardware `slot` (supporting
+/// `DraftPolicy`, `SuffixDrafter`/series lookup, `AdaptiveDraft`, and async
+/// GPU DFlash2 overlap).
+fn prepare_next_draft_slot(
+    st: &mut ServeState,
+    seq: &mut ActiveSeq,
     step_label: u64,
-    mask_uploaded: &mut bool,
     suffix_buf: &mut [u32],
     series_buf: &mut [u32],
-    block: &mut Vec<u32>,
-    inflight_draft: &mut Option<(usize, u32)>,
-) -> Result<DraftPlan, String> {
+) -> Result<DraftPlan, SchedulerError> {
     use ferrite_runtime::dflash2_runner::{DF_BLOCK, DF_HIDDEN};
-    let step_t0 = policy.is_some().then(std::time::Instant::now);
-    let k_draft = adapt.as_ref().map_or(DF_BLOCK - 1, |ad| ad.next_k());
+    let slot = seq.slot;
+    let step_t0 = seq.policy.is_some().then(std::time::Instant::now);
+    let k_draft = seq.adapt.as_ref().map_or(DF_BLOCK - 1, |ad| ad.next_k());
     let mut block_len = 1 + k_draft;
     let mut used_suffix = false;
     let mut used_series = false;
@@ -1831,12 +3342,12 @@ fn prepare_next_draft(
     let mut lookup_match = 0usize;
     let mut policy_gpu_t: Option<usize> = None;
 
-    if let Some(pol) = policy.as_mut() {
+    if let Some(pol) = seq.policy.as_mut() {
         if !pol.draft_next() {
             used_plain = true;
             block_len = 1;
-            block.clear();
-            block.push(last_tok);
+            seq.c1_block.clear();
+            seq.c1_block.push(seq.last_tok);
         } else {
             let tok_ref = &st.tok;
             let tok_bytes = |t: u32| -> Option<&str> { tok_ref.token_text(t) };
@@ -1844,13 +3355,12 @@ fn prepare_next_draft(
                 let ids = tok_ref.encode(s);
                 if ids.len() == 1 { Some(ids[0]) } else { None }
             };
-            let sd = st
-                .suffix_drafter
+            let sd = st.suffix_drafters[slot]
                 .as_mut()
                 .expect("policy_enabled wires the suffix drafter");
             let (lookup_k, m_lu, lookup_from_series) = lookup_series_first(
                 sd,
-                generated,
+                seq.generated,
                 k_draft,
                 suffix_buf,
                 series_buf,
@@ -1861,9 +3371,9 @@ fn prepare_next_draft(
             let pick = pol.choose(DF_BLOCK, lookup_k, lookup_match);
             if pick.lookup && lookup_k > 0 {
                 let t = pick.t.clamp(2, lookup_k + 1).min(block_len);
-                block.clear();
-                block.push(last_tok);
-                block.extend_from_slice(&suffix_buf[..t - 1]);
+                seq.c1_block.clear();
+                seq.c1_block.push(seq.last_tok);
+                seq.c1_block.extend_from_slice(&suffix_buf[..t - 1]);
                 block_len = t;
                 if lookup_from_series {
                     used_series = true;
@@ -1874,7 +3384,7 @@ fn prepare_next_draft(
                 policy_gpu_t = Some(pick.t.max(2).min(block_len));
             }
         }
-    } else if let Some(sd) = st.suffix_drafter.as_mut() {
+    } else if let Some(sd) = st.suffix_drafters[slot].as_mut() {
         let tok_ref = &st.tok;
         let tok_bytes = |t: u32| -> Option<&str> { tok_ref.token_text(t) };
         let tok_piece = |s: &str| -> Option<u32> {
@@ -1883,19 +3393,17 @@ fn prepare_next_draft(
         };
         let (k_lu, m_lu, from_series) = lookup_series_first(
             sd,
-            generated,
+            seq.generated,
             k_draft,
             suffix_buf,
             series_buf,
             &tok_bytes,
             &tok_piece,
         );
-        // A series layout wins at width; a plain n-gram match must also
-        // be deep enough to trust (the Wave 75C rule).
         if k_lu >= k_draft && (from_series || m_lu >= 5) {
-            block.clear();
-            block.push(last_tok);
-            block.extend_from_slice(&suffix_buf[..k_draft]);
+            seq.c1_block.clear();
+            seq.c1_block.push(seq.last_tok);
+            seq.c1_block.extend_from_slice(&suffix_buf[..k_draft]);
             block_len = 1 + k_draft;
             if from_series {
                 used_series = true;
@@ -1905,12 +3413,15 @@ fn prepare_next_draft(
         }
     }
 
-    // The GPU draft runs unless a lookup/plain round replaced it.
     if !used_suffix && !used_series && !used_plain {
+        let last_tok = seq.last_tok;
         let arow = unsafe {
             std::slice::from_raw_parts_mut(st.arow_pinned.as_mut_ptr() as *mut u16, DF_HIDDEN)
         };
-        if let Some(plane) = st.embd_plane.filter(|_| st.plane_ok) {
+        if let Some(plane) = st
+            .embd_plane
+            .filter(|_| st.plane_ok && (last_tok as usize) < st.embd_vocab)
+        {
             let byte_off = last_tok as usize * DF_HIDDEN * 2;
             unsafe {
                 std::ptr::copy_nonoverlapping(
@@ -1922,9 +3433,12 @@ fn prepare_next_draft(
         } else {
             st.lookup
                 .embed_token_bf16(st.rad, last_tok, arow)
-                .map_err(|e| format!("embed anchor {last_tok}: {e}"))?;
+                .map_err(|e| SchedulerError::Slot {
+                    slot,
+                    msg: format!("embed anchor {last_tok}: {e}"),
+                })?;
         }
-        let blk = st.runner.scratch().blk;
+        let blk = st.runners[slot].scratch().blk;
         st.rt
             .memcpy_htod_async(
                 blk as *mut std::os::raw::c_void,
@@ -1932,8 +3446,8 @@ fn prepare_next_draft(
                 DF_HIDDEN * 2,
                 st.backend.stream_handle(),
             )
-            .map_err(|e| format!("anchor emb h2d: {e}"))?;
-        if !*mask_uploaded {
+            .map_err(|e| SchedulerError::Global(format!("anchor emb h2d slot {slot}: {e}")))?;
+        if !seq.mask_uploaded {
             st.rt
                 .memcpy_htod_async(
                     (blk + (DF_HIDDEN * 2) as u64) as *mut std::os::raw::c_void,
@@ -1941,13 +3455,15 @@ fn prepare_next_draft(
                     (DF_BLOCK - 1) * DF_HIDDEN * 2,
                     st.backend.stream_handle(),
                 )
-                .map_err(|e| format!("mask emb h2d: {e}"))?;
-            *mask_uploaded = true;
+                .map_err(|e| SchedulerError::Global(format!("mask emb h2d slot {slot}: {e}")))?;
+            seq.mask_uploaded = true;
         }
-        st.runner
-            .launch_draft_7_tokens_with_anchor_async(blk, pos, last_tok)
-            .map_err(|e| format!("draft step {step_label}: {e}"))?;
-        *inflight_draft = Some((pos, last_tok));
+        st.runners[slot]
+            .launch_draft_7_tokens_with_anchor_async(blk, seq.pos, last_tok)
+            .map_err(|e| {
+                SchedulerError::Global(format!("draft step {step_label} slot {slot}: {e}"))
+            })?;
+        seq.inflight_draft = Some((seq.pos, last_tok));
     }
 
     Ok(DraftPlan {
@@ -1962,645 +3478,203 @@ fn prepare_next_draft(
     })
 }
 
-/// Wave 77A: serve ONE request end to end: reset -> chunked prefill (any
-/// prompt up to `SERVE_MAX_PROMPT_TOKENS`) -> the C=1 DFlash2 spec loop,
-/// streaming every committed token into `reply` as it is verified. Stops on
-/// client cancel (send error), an EOS token, or `serve_max` tokens.
-fn serve_one_request(
+/// Zero-regression `C=1` speculative decode step for ANY single active hardware
+/// slot `slot in 0..max_seqs`: preserves Wave 90A async draft overlap, anchor
+/// PLE + `prestage_step_inputs`, `spec_ingest_overlap`, `SuffixDrafter`,
+/// `AdaptiveDraft`, and `DraftPolicy`.
+#[allow(clippy::too_many_arguments)]
+fn step_decode_c1(
     st: &mut ServeState,
-    prompt_ids: &[u32],
-    params: SamplingParams,
-    reply: &ReplySender<'_>,
-) -> Result<(), String> {
-    use ferrite_runtime::dflash2_runner::{
-        DF_BLOCK, DF_HIDDEN, DF_K_FC, DF_WINDOW, INGEST_PREFILL_MAX_T,
-    };
-    if prompt_ids.is_empty() {
-        return Err("empty prompt".to_string());
-    }
-    if prompt_ids.len() > st.max_prompt {
-        return Err(format!(
-            "prompt of {} tokens exceeds the serve cap of {}",
-            prompt_ids.len(),
-            st.max_prompt
-        ));
-    }
-    let serve_max = if params.max_tokens > 0 {
-        st.serve_max.min(params.max_tokens as usize)
-    } else {
-        st.serve_max
-    };
-    let use_sampling = params.temperature > 0.0;
-    st.backend.set_lm_topk_gpu(use_sampling);
-    let greedy_screened = std::env::var("FERRITE_GREEDY_SCREENED").map(|v| v == "1").unwrap_or(false);
-    st.backend.set_lm_head_screened(!use_sampling && greedy_screened);
-    let track_seen = use_sampling && params.presence_penalty != 0.0;
-    let mut rng_state: u64 = if params.seed != 0 {
-        params.seed
-    } else {
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos() as u64)
-            .unwrap_or(0x517C_C1B7_2722_0A95)
-            ^ (prompt_ids.len() as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)
-    };
-    let mut seen_tokens: std::collections::HashSet<u32> = std::collections::HashSet::new();
-    let mut dist_buf: Vec<(u32, f32)> = if use_sampling {
-        Vec::with_capacity(64)
-    } else {
-        Vec::new()
-    };
-    let mut cands_buf: Vec<(u32, f32)> = if use_sampling {
-        Vec::with_capacity(64)
-    } else {
-        Vec::new()
-    };
-    let think_open_id = st.think_open_id;
-    let think_close_id = st.think_close_id;
-    let mut in_think = think_open_id.is_some() && prompt_ids.last().copied() == think_open_id;
-    let mut think_tokens = 0u32;
+    slots: &mut [Option<ActiveSeq>],
+    slot: usize,
+    has_prefill_slot: bool,
+    req_rx: &mpsc::Receiver<(Vec<u32>, SamplingParams, mpsc::Sender<TokenChunk>)>,
+    pending_queue: &mut std::collections::VecDeque<PendingRequest>,
+    channel_closed: &mut bool,
+    scratch: &mut ServeScratch,
+) -> Result<(), SchedulerError> {
+    use ferrite_runtime::dflash2_runner::{Dflash2Runner, DF_BLOCK, DF_HIDDEN};
 
-    let ctrl = StepControlSlot::default();
-    // --- 0. Wave 78B / Wave 93: prefix checkpoint lookup + multi-session host-RAM QSA KV swap ---
-    let vram_hit = st.prefix.lookup_hit(prompt_ids).unwrap_or(0);
-    // Wave 80/81: protect a warm long-context session (>4096 tokens) from being
-    // evicted by a short auxiliary background request (<=4096 tokens, vram_hit==0).
-    let shield_active = vram_hit == 0
-        && prompt_ids.len() <= 4096
-        && st.prefix.active_kv_tokens.len() > 4096;
-    let mut hit_len = vram_hit;
-    let mut ram_save_ms = 0.0f64;
-    let mut ram_load_ms = 0.0f64;
-    if vram_hit == 0 && !shield_active {
-        // Step A: Lazy offload outgoing VRAM session (>4096 tokens) to host RAM.
-        if st.prefix.max_kv_ram_bytes > 0
-            && let Some(out_idx) = st.prefix.find_outgoing_evict_slot_idx()
-            && st.prefix.slots[out_idx].qsa_kv.is_none()
-        {
-            let n_pages = st.prefix.slots[out_idx].prefix_tokens.len().div_ceil(4);
-            let est_bytes = n_pages.saturating_mul(45_000);
-            let reclaimable = st.prefix.reclaimable_same_session_kv_bytes(out_idx);
-            let mem_avail = ferrite_runtime::ple_exact::mem_available_bytes().unwrap_or(0);
-            if est_bytes <= st.prefix.max_kv_ram_bytes
-                && mem_avail.saturating_add(reclaimable as u64)
-                    >= 20 * (1u64 << 30) + est_bytes as u64
-            {
-                let t_s = std::time::Instant::now();
-                let backup = st
-                    .backend
-                    .save_qsa_kv_prefix_pages(n_pages)
-                    .map_err(|e| format!("save_qsa_kv_prefix_pages: {e}"))?;
-                ram_save_ms = t_s.elapsed().as_secs_f64() * 1000.0;
-                st.prefix.attach_qsa_kv(out_idx, backup);
-            }
-        }
-        // Step B: Restore incoming session from Host-RAM QSA KV if cached.
-        if let Some(ram_hit) = st.prefix.lookup_ram_hit(prompt_ids) {
-            let t_l = std::time::Instant::now();
-            let prefix_tokens = {
-                let slot = st.prefix.slots.back().expect("ram hit implies MRU slot");
-                st.backend
-                    .restore_qsa_kv_prefix_pages(slot.qsa_kv.as_ref().expect("ram hit has qsa_kv"))
-                    .map_err(|e| format!("restore_qsa_kv_prefix_pages: {e}"))?;
-                slot.prefix_tokens.clone()
-            };
-            ram_load_ms = t_l.elapsed().as_secs_f64() * 1000.0;
-            st.prefix.set_active_kv(prefix_tokens);
-            hit_len = ram_hit;
-        }
-    }
-    let serve_max = if shield_active {
-        // Keep short shielded requests within the backed-up 8192-token page span
-        // (leaving 8 tokens of spec-verify slack).
-        serve_max.min(8192usize.saturating_sub(prompt_ids.len() + 8).max(1))
-    } else {
-        serve_max
-    };
-    let (shield_backup, shield_prev_kv) = if shield_active {
-        let active_pages = st.prefix.active_kv_tokens.len().div_ceil(4);
-        let max_gen = serve_max;
-        let shield_pages = (prompt_ids.len() + max_gen + 8)
-            .div_ceil(4)
-            .min(active_pages);
-        let backup = st
-            .backend
-            .save_qsa_kv_prefix_pages(shield_pages)
-            .map_err(|e| format!("save_qsa_kv_prefix_pages: {e}"))?;
-        let prev_kv = st.prefix.active_kv_tokens.clone();
-        (Some(backup), Some(prev_kv))
-    } else {
-        (None, None)
-    };
-    // --- 1. per-request reset: trunk planes, drafter window, PLE ---
-    // On a prefix hit the checkpoint restore below replaces the zeroing
-    // reset: the QSA KV pages 0..hit_len stay intact in VRAM (zero copies)
-    // and the recurrent planes are reloaded from the host snapshot.
-    if hit_len == 0 {
-        st.backend
-            .reset_all_decode_state(1)
-            .map_err(|e| format!("reset_all_decode_state: {e}"))?;
-        if !shield_active {
-            st.prefix.invalidate_active_kv();
-        }
-    }
-    let mut ple_states = vec![PleState::cold()];
-    if hit_len > 0 {
-        let slot = st.prefix.slots.back().expect("a hit implies a slot");
-        st.backend
-            .restore_recurrent_checkpoint(&slot.ckpt)
-            .map_err(|e| format!("restore_recurrent_checkpoint: {e}"))?;
-        if let Some(ref df_kv) = slot.df_kv {
-            st.runner
-                .restore_kv_window(df_kv)
-                .map_err(|e| format!("restore_kv_window: {e}"))?;
-        } else {
-            st.runner.reset_window_state();
-        }
-        ple_states[0].ids = slot.ple_ids;
-    } else {
-        st.runner.reset_window_state();
-    }
-    let mut policy: Option<ferrite_runtime::DraftPolicy> =
-        st.policy_enabled.then(|| ferrite_runtime::DraftPolicy::new(DF_BLOCK, 0.03, true, 0.0));
-    let mut adapt: Option<AdaptiveDraft> =
-        st.adaptive_draft.then(|| AdaptiveDraft::with_hold(st.adaptive_hold));
-
-    // --- 2. chunked prefill (SERVE_PREFILL_CHUNK rows per launch).
-    // Wave 78B: on a prefix hit only prompt_ids[hit_len..] is prefilled;
-    // the trunk resumes from the restored recurrent state at hit_len.
-    // Wave 79B: the chunk widens to the serve carve's row capacity
-    // (default 32) and the DFlash2 tap ingest only fires for chunks that
-    // end inside the drafter's sliding window. ---
-    let t0 = std::time::Instant::now();
-    st.backend.set_spec_anchor_mode(false);
-    let prefill_chunk = st.prefill_chunk;
-    let mut pos = hit_len;
-    let mut first = if hit_len > 0 {
-        st.prefix
-            .slots
-            .back()
-            .expect("a hit implies a slot")
-            .first_token
-            .unwrap_or(0)
-    } else {
-        0u32
-    };
     if !st.backend.ple_prefaulted()
         && st.ple_warmed.as_ref().is_some_and(|w| w.load(Ordering::Acquire))
     {
         st.backend.set_ple_prefaulted(true);
     }
-    let mid_ckpt_step = st.mid_ckpt_step;
-    let mut last_ckpt_at = hit_len;
-    let mut row_bufs: Vec<Vec<u16>> = if st.plane_ok {
-        Vec::new()
-    } else {
-        (0..prefill_chunk).map(|_| vec![0u16; st.cfg.hidden_size]).collect()
-    };
-    // Wave 82: async double-buffered GPU-CPU PLE prefill pipeline. While chunk
-    // `ci` executes on GPU via `execute_exact_trunk_prefill_chunk_no_tail_async`,
-    // CPU threads gather chunk `ci+1`'s PLE n-gram rows into `next_ple` (plus
-    // MADV_WILLNEED lookahead for `ci+2`), hiding cold PLE faults + gather time
-    // completely behind the ~80-150 ms GPU trunk pass.
-    let chunks: Vec<&[u32]> = prompt_ids[hit_len..].chunks(prefill_chunk).collect();
+
     let ple_emb = ferrite_runtime::ple_exact::PLE_EMBED_DIM;
-    let ple_prefaulted = st.backend.ple_prefaulted();
-    let ple_gatherer = &st.ple_gatherer;
-    let mut prefill_ple_cold = !ple_prefaulted;
-    let mut cur_ple: Vec<u16> = Vec::new();
-    let mut next_ple: Vec<u16> = Vec::new();
-    let mut ple_ids_buf: Vec<i64> = Vec::with_capacity(prefill_chunk.min(prompt_ids.len() - hit_len));
-    let mut prefill_ids: Vec<i64> = Vec::with_capacity(prefill_chunk.min(prompt_ids.len() - hit_len));
-    // Adaptive prefill PLE eviction guard: even when `ple_prefaulted` was true
-    // at startup, concurrent host memory pressure can evict parts of the 19 GiB
-    // PLE table from page cache. Measure gather latency and switch immediately
-    // to `MADV_WILLNEED` + 16-thread parallel gather for chunk 0's remainder
-    // and all subsequent chunks.
-    let gather_chunk_ple = |ple_st: &mut PleState,
-                            ch: &[u32],
-                            ids_buf: &mut Vec<i64>,
-                            dst: &mut Vec<u16>,
-                            parallel_warm: bool,
-                            cold: &mut bool| {
-        ids_buf.clear();
-        ids_buf.extend(ch.iter().map(|&t| t as i64));
-        dst.resize(ch.len() * ple_emb, 0u16);
-        if !*cold && ch.len() >= 128 {
-            const PROBE_N: usize = 16;
-            let t_probe = std::time::Instant::now();
-            ple_gatherer.gather_tokens_bf16_serial(
-                ple_st,
-                &ids_buf[..PROBE_N],
-                &mut dst[..PROBE_N * ple_emb],
-            );
-            let rem_ids = &ids_buf[PROBE_N..];
-            let rem_dst = &mut dst[PROBE_N * ple_emb..];
-            if t_probe.elapsed().as_micros() > 1_500 {
-                *cold = true;
-                ple_gatherer.prefetch_tokens(ple_st, rem_ids);
-                ple_gatherer.gather_tokens_bf16_bounded(ple_st, rem_ids, rem_dst, 16);
-            } else if parallel_warm && rem_ids.len() >= 256 {
-                let t_rem = std::time::Instant::now();
-                ple_gatherer.gather_tokens_bf16_bounded(ple_st, rem_ids, rem_dst, 16);
-                if t_rem.elapsed().as_millis() > 40 {
-                    *cold = true;
-                }
-            } else {
-                let t_rem = std::time::Instant::now();
-                ple_gatherer.gather_tokens_bf16_serial(ple_st, rem_ids, rem_dst);
-                if t_rem.elapsed().as_millis() > 40 {
-                    *cold = true;
-                }
-            }
-            return;
-        }
-        if *cold {
-            ple_gatherer.prefetch_tokens(ple_st, ids_buf);
-        }
-        let t_g = std::time::Instant::now();
-        if (*cold && ch.len() >= 8) || (parallel_warm && ch.len() >= 256) {
-            ple_gatherer.gather_tokens_bf16_bounded(ple_st, ids_buf, dst, 16);
-        } else {
-            ple_gatherer.gather_tokens_bf16_serial(ple_st, ids_buf, dst);
-        }
-        if !*cold && ch.len() >= 32 && t_g.elapsed().as_millis() > 40 {
-            *cold = true;
-        }
+    let ctrl = StepControlSlot::default();
+    let seq = slots[slot].as_mut().expect("active c=1 slot");
+    seq.steps += 1;
+    let step_num = seq.steps;
+    st.backend.set_lm_topk_gpu(seq.use_sampling);
+    st.backend
+        .set_lm_head_screened(!seq.use_sampling && st.greedy_screened);
+
+    let plan = if let Some(plan) = seq.next_draft.take() {
+        plan
+    } else {
+        prepare_next_draft_slot(st, seq, step_num, &mut scratch.suffix_buf, &mut scratch.series_buf)?
     };
-    let mut cur_ple_ids = ple_states[0].ids;
-    let mut pending_final_ingest: Option<(u64, usize, usize, usize)> = None;
-    if let Some(&first_chunk) = chunks.first() {
-        gather_chunk_ple(
-            &mut ple_states[0],
-            first_chunk,
-            &mut ple_ids_buf,
-            &mut cur_ple,
-            true,
-            &mut prefill_ple_cold,
-        );
-        cur_ple_ids = ple_states[0].ids;
-        if prefill_ple_cold && chunks.len() >= 2 {
-            ple_ids_buf.clear();
-            ple_ids_buf.extend(chunks[1].iter().map(|&t| t as i64));
-            st.ple_gatherer.prefetch_tokens(&ple_states[0], &ple_ids_buf);
-        }
+    let step_t0 = plan.step_t0;
+    let k_draft = plan.k_draft;
+    let mut block_len = plan.block_len;
+    let used_suffix = plan.used_suffix;
+    let used_series = plan.used_series;
+    let used_plain = plan.used_plain;
+    let lookup_match = plan.lookup_match;
+    if used_series {
+        seq.series_hits += 1;
+    } else if used_suffix {
+        seq.suffix_hits += 1;
     }
-    for (ci, &chunk) in chunks.iter().enumerate() {
-        let hi = pos + chunk.len();
-        let is_final_chunk = ci + 1 == chunks.len();
-        prefill_ids.clear();
-        prefill_ids.extend(chunk.iter().map(|&t| t as i64));
-        let refs: Vec<&[u16]> = if st.plane_ok {
-            let plane = st.embd_plane.expect("plane_ok implies a plane");
-            chunk
-                .iter()
-                .map(|&t| {
-                    let off = t as usize * st.cfg.hidden_size * 2;
-                    unsafe {
-                        std::slice::from_raw_parts(plane.as_ptr().add(off).cast::<u16>(), st.cfg.hidden_size)
-                    }
-                })
-                .collect()
-        } else {
-            for (j, &t) in chunk.iter().enumerate() {
-                st.lookup
-                    .embed_token_bf16(st.rad, t, &mut row_bufs[j])
-                    .map_err(|e| format!("embed token {t}: {e}"))?;
-            }
-            row_bufs[..chunk.len()].iter().map(|r| r.as_slice()).collect()
-        };
-        let ple_arg = Some(PleSeam::GpuPreGathered(&cur_ple));
-        let mut next_ple_ids = cur_ple_ids;
-        if is_final_chunk {
-            // Wave 83: run Layers 0..39 on all chunk rows, then run ONLY the
-            // final row (`chunk.len() - 1`) through the T=1 tail + LM head +
-            // 62 KiB D2H readback (slot 0 of host_partial_{logits,ids}).
-            let (argmax_tok, _) = st
-                .backend
-                .execute_exact_trunk_prefill_final_chunk(ctrl, &refs, &prefill_ids, pos, ple_arg)
-                .map_err(|e| format!("prefill chunk {ci}: {e}"))?;
-            first = if use_sampling {
-                st.backend.lm_head_topk_from_last_step_into(0, 64, &mut cands_buf);
-                sample_from_topk_with_buf(
-                    &cands_buf,
-                    &params,
-                    &seen_tokens,
-                    None,
-                    &mut rng_state,
-                    argmax_tok,
-                    &mut dist_buf,
-                )
-            } else {
-                argmax_tok
-            };
-        } else {
-            // Wave 81/82: non-final prefill chunks skip the 508 MB LM head + D2H
-            // readback and launch asynchronously so CPU gathers chunk `ci+1` PLE
-            // concurrently while the GPU executes chunk `ci`.
-            st.backend
-                .execute_exact_trunk_prefill_chunk_no_tail_async(ctrl, &refs, &prefill_ids, pos, ple_arg)
-                .map_err(|e| format!("prefill chunk {ci}: {e}"))?;
-            gather_chunk_ple(
-                &mut ple_states[0],
-                chunks[ci + 1],
-                &mut ple_ids_buf,
-                &mut next_ple,
-                false,
-                &mut prefill_ple_cold,
-            );
-            next_ple_ids = ple_states[0].ids;
-            if prefill_ple_cold && ci + 2 < chunks.len() {
-                ple_ids_buf.clear();
-                ple_ids_buf.extend(chunks[ci + 2].iter().map(|&t| t as i64));
-                st.ple_gatherer.prefetch_tokens(&ple_states[0], &ple_ids_buf);
-            }
-            st.backend
-                .finish_async_prefill_chunk()
-                .map_err(|e| format!("prefill chunk {ci} sync: {e}"))?;
-        }
-        // Wave 79B: skip the drafter ingest for chunks that end outside the
-        // sliding window; Wave 84 / Wave 88: ingest the surviving window suffix
-        // in `INGEST_PREFILL_MAX_T` (2048)-token slices via `ingest_context_taps_prefill`,
-        // skipping any pre-window tokens inside a straddling chunk. On the final
-        // chunk, defer the ingest until AFTER `ttft` and `reply.send(first)`.
-        let df_window_start = prompt_ids.len().saturating_sub(DF_WINDOW);
-        if should_ingest_prefill_chunk(hi, prompt_ids.len(), DF_WINDOW) {
-            let skip = df_window_start.saturating_sub(pos);
-            let row_stride = DF_K_FC * 2;
-            let base_off = (skip * row_stride) as u64;
-            if is_final_chunk {
-                pending_final_ingest = Some((base_off, pos + skip, chunk.len() - skip, row_stride));
-            } else {
-                for (row_off, n, end) in prefill_ingest_slices(
-                    pos + skip,
-                    chunk.len() - skip,
-                    INGEST_PREFILL_MAX_T,
-                    row_stride,
-                ) {
-                    st.runner
-                        .ingest_context_taps_prefill(
-                            st.taps_dev + base_off + row_off,
-                            n,
-                            end - n,
-                            row_stride,
-                        )
-                        .map_err(|e| format!("prefill ingest {ci}: {e}"))?;
-                }
-            }
-        }
-        pos = hi;
-        // Tiered mid-prefill checkpoints (`4K` <= 32K, `8K` <= 64K, `32K` > 64K
-        // via `mid_ckpt_step_for_pos`; `0` disables) so brand-new sessions
-        // sharing a static tools/system prefix get immediate zero-copy VRAM
-        // hits, while skipping the final 2K tail since end-of-prompt checkpoint
-        // runs right after TTFT.
-        let eff_ckpt_step = mid_ckpt_step_for_pos(pos, mid_ckpt_step);
-        if !shield_active
-            && eff_ckpt_step > 0
-            && pos + 2048 < prompt_ids.len()
-            && pos / eff_ckpt_step > last_ckpt_at / eff_ckpt_step
-        {
-            last_ckpt_at = pos;
-            let ckpt = st
-                .backend
-                .save_recurrent_checkpoint()
-                .map_err(|e| format!("mid-prefill checkpoint {pos}: {e}"))?;
-            st.prefix.store(PrefixCheckpoint {
-                prefix_tokens: prompt_ids[..pos].to_vec(),
-                ckpt,
-                ple_ids: cur_ple_ids,
-                first_token: if is_final_chunk { Some(first) } else { None },
-                df_kv: None,
-                qsa_kv: None,
+
+    let pre_ids = seq.ple_state.ids;
+    let verify_len = plan.policy_gpu_t.unwrap_or(block_len);
+    let draft_inflight = seq.inflight_draft.is_some();
+
+    // Ensure shared paged QSA KV pages cover `seq.pos .. seq.pos + verify_len`
+    // BEFORE `prestage_step_inputs` / `execute_exact_trunk_step_positions*`.
+    let alloc = match st
+        .kv_pool
+        .ensure_writable_range(slot as u32, seq.pos, verify_len)
+    {
+        Ok(a) => a,
+        Err(e) => {
+            let _ = drain_inflight_draft(st, seq);
+            return Err(SchedulerError::Slot {
+                slot,
+                msg: format!("c1 kv_pool ensure_writable_range: {e}"),
             });
         }
-        if !is_final_chunk {
-            std::mem::swap(&mut cur_ple, &mut next_ple);
-            cur_ple_ids = next_ple_ids;
-        }
-    }
-    st.backend.set_spec_anchor_mode(true);
-    let ttft = t0.elapsed();
-
-    // --- 3. C=1 DFlash2 spec verify loop, streaming every commit ---
-    let mut generated = 1usize; // the prefill's first argmax
-    // Wave 78B: every token whose KV landed in the VRAM pages after the
-    // prompt (the committed decode stream); extends the resident prefix.
-    let mut committed: Vec<u32> = Vec::new();
-    let mut steps = 0u64;
-    let mut accepted = 0u64;
-    let mut drafted = 0u64;
-    let mut suffix_hits = 0u64;
-    let mut series_hits = 0u64;
-    let mut mask_uploaded = false;
-    let mut cancelled = false;
-    let mut eos = false;
-    let mut suffix_buf = [0u32; DF_BLOCK];
-    let mut series_buf = [0u32; DF_BLOCK];
-    let mut block: Vec<u32> = Vec::with_capacity(DF_BLOCK);
-    let mut step_emitted: Vec<u32> = Vec::with_capacity(DF_BLOCK);
-    let mut to_send: Vec<u32> = Vec::with_capacity(DF_BLOCK);
-    let mut ids: Vec<i64> = Vec::with_capacity(DF_BLOCK);
-    let mut positions = [0u32; DF_BLOCK];
-    let mut vrows: Vec<Vec<u16>> = if st.plane_ok {
-        Vec::new()
-    } else {
-        (0..DF_BLOCK).map(|_| vec![0u16; st.cfg.hidden_size]).collect()
     };
-    let mut last_tok = first;
-    if track_seen {
-        seen_tokens.insert(first);
+    for cow in &alloc.cow_copies {
+        st.backend
+            .copy_qsa_kv_page(cow.old_page, cow.new_page)
+            .map_err(|e| {
+                SchedulerError::Global(format!(
+                    "c1 copy_qsa_kv_page {}->{}: {e}",
+                    cow.old_page, cow.new_page
+                ))
+            })?;
     }
-    advance_think_state(
-        first,
-        think_open_id,
-        think_close_id,
-        &mut in_think,
-        &mut think_tokens,
-    );
-    if reply.send(first).is_ok() {
-        // the prefill token streams first; EOS there ends the request too
-        eos = is_stop_token_id(st.tok.eos(), st.tok.eot(), st.tok.token_text(first), first);
-    } else {
-        cancelled = true;
+    if !alloc.table_updates.is_empty() {
+        st.backend
+            .update_page_table_entries(slot, &alloc.table_updates)
+            .map_err(|e| {
+                SchedulerError::Global(format!("c1 update_page_table_entries {slot}: {e}"))
+            })?;
     }
-    // Wave 83 / Wave 87 / Wave 88: save end-of-prompt checkpoint (does not touch
-    // `st.taps_dev`), then queue final-chunk `ingest_context_taps_prefill`
-    // asynchronously on GPU while CPU executes `note_prompt_tokens`,
-    // `note_context_token`, and `SuffixDrafter::sync` in parallel.
-    if !shield_active && pos > last_ckpt_at {
-        last_ckpt_at = pos;
-        let ckpt = st
+    st.backend
+        .set_active_slots(&[slot as u32])
+        .map_err(|e| SchedulerError::Global(format!("c1 set_active_slots {slot}: {e}")))?;
+    st.backend.set_spec_anchor_mode(true);
+
+    let mut positions = [0u32; DF_BLOCK];
+    for (t, pslot) in positions.iter_mut().enumerate().take(verify_len) {
+        *pslot = (seq.pos + t) as u32;
+    }
+    scratch.batch_ids.clear();
+    scratch.batch_ids.push(seq.last_tok as i64);
+    let ple_prefaulted = st.backend.ple_prefaulted();
+    let use_ple_madvise = !ple_prefaulted || seq.ple_evict_cooldown > 0;
+    if draft_inflight {
+        if use_ple_madvise {
+            st.ple_gatherer
+                .prefetch_tokens(&seq.ple_state, &scratch.batch_ids[..1]);
+        }
+        let host_ple = st
             .backend
-            .save_recurrent_checkpoint()
-            .map_err(|e| format!("end-of-prompt checkpoint: {e}"))?;
-        st.prefix.store(PrefixCheckpoint {
-            prefix_tokens: prompt_ids.to_vec(),
-            ckpt,
-            ple_ids: ple_states[0].ids,
-            first_token: Some(first),
-            df_kv: None,
-            qsa_kv: None,
-        });
+            .host_ple_e_mut_slice(ple_emb)
+            .map_err(|e| SchedulerError::Global(format!("host_ple_e anchor step {step_num}: {e}")))?;
+        let t_ple0 = std::time::Instant::now();
+        st.ple_gatherer
+            .gather_tokens_bf16_serial(&mut seq.ple_state, &scratch.batch_ids[..1], host_ple);
+        if ple_prefaulted && !use_ple_madvise && t_ple0.elapsed().as_micros() > 200 {
+            seq.ple_evict_cooldown = 64;
+        }
+        st.backend
+            .prestage_step_inputs(ctrl, &positions[..verify_len], true)
+            .map_err(|e| SchedulerError::Global(format!("prestage step {step_num}: {e}")))?;
     }
-    if !shield_active {
-        st.prefix.set_active_kv(prompt_ids.to_vec());
-        debug_assert_eq!(last_ckpt_at, pos);
+    if seq.inflight_draft.take().is_some() {
+        let draft = st.runners[slot]
+            .finish_draft_7_tokens()
+            .map_err(|e| SchedulerError::Global(format!("draft step {step_num} slot {slot}: {e}")))?;
+        seq.c1_block.clear();
+        seq.c1_block.push(seq.last_tok);
+        seq.c1_block.extend_from_slice(&draft);
+        seq.c1_block.truncate(block_len);
+        if let Some(t) = plan.policy_gpu_t {
+            block_len = t;
+            seq.c1_block.truncate(block_len);
+        }
     }
-    if !eos && !cancelled && generated < serve_max {
-        if let Some((base_off, start_pos, len, row_stride)) = pending_final_ingest.take() {
-            for (row_off, n, end) in
-                prefill_ingest_slices(start_pos, len, INGEST_PREFILL_MAX_T, row_stride)
-            {
-                st.runner
-                    .ingest_context_taps_prefill(
-                        st.taps_dev + base_off + row_off,
-                        n,
-                        end - n,
-                        row_stride,
-                    )
-                    .map_err(|e| format!("prefill ingest final: {e}"))?;
+    seq.drafted += (block_len - 1) as u64;
+    for &tok in &seq.c1_block[1..] {
+        scratch.batch_ids.push(tok as i64);
+    }
+
+    let ple_gather_start = usize::from(draft_inflight);
+    let ple_tail_len = block_len - ple_gather_start;
+    if ple_tail_len > 0 {
+        let tail_ids = &scratch.batch_ids[ple_gather_start..block_len];
+        let host_ple = st
+            .backend
+            .host_ple_e_mut_slice(block_len * ple_emb)
+            .map_err(|e| SchedulerError::Global(format!("host_ple_e tail step {step_num}: {e}")))?;
+        let tail_dst = &mut host_ple[ple_gather_start * ple_emb..block_len * ple_emb];
+        let use_tail_madvise = !ple_prefaulted || seq.ple_evict_cooldown > 0;
+        if use_tail_madvise {
+            seq.ple_evict_cooldown = seq.ple_evict_cooldown.saturating_sub(1);
+            st.ple_gatherer.prefetch_tokens(&seq.ple_state, tail_ids);
+            if ple_tail_len >= 2 {
+                st.ple_gatherer
+                    .gather_tokens_bf16_bounded(&mut seq.ple_state, tail_ids, tail_dst, 8);
+            } else {
+                st.ple_gatherer
+                    .gather_tokens_bf16_serial(&mut seq.ple_state, tail_ids, tail_dst);
             }
-        }
-        // Wave 89: snapshot the DFlash2 sliding window AFTER `pending_final_ingest`
-        // finishes so the stored end-of-prompt checkpoint holds the full <= 2048 context.
-        if !shield_active
-            && let Some(slot) = st.prefix.slots.back_mut()
-            && slot.prefix_tokens == prompt_ids
-            && slot.df_kv.is_none()
-        {
-            slot.df_kv = st.runner.save_kv_window().ok();
-        }
-    }
-    st.runner.note_prompt_tokens(prompt_ids);
-    st.runner.note_context_token(first);
-    if let Some(sd) = st.suffix_drafter.as_mut() {
-        sd.sync(prompt_ids);
-        sd.append(&[first]);
-    }
-    let decode_start = std::time::Instant::now();
-    let mut inflight_draft: Option<(usize, u32)> = None;
-    let mut next_draft: Option<DraftPlan> = None;
-    let ple_emb = ferrite_runtime::ple_exact::PLE_EMBED_DIM;
-    // Wave 91: adaptive page-cache eviction guard. When host RAM pressure
-    // (e.g. a concurrent GPU-1 training job) evicts parts of the 19 GiB
-    // `ple_ngram` mmap even after startup prefault, `gather_tokens_bf16_serial`
-    // hits serial NVMe major faults (>200 us). Flipping to `prefetch_tokens`
-    // (`MADV_WILLNEED`) + 8-thread `gather_tokens_bf16_bounded` for the next
-    // 64 steps queues NVMe reads in parallel, with zero overhead when hot.
-    let mut ple_evict_cooldown: u32 = 0;
-    while !cancelled && !eos && generated < serve_max {
-        if !st.backend.ple_prefaulted()
-            && st.ple_warmed.as_ref().is_some_and(|w| w.load(Ordering::Acquire))
-        {
-            st.backend.set_ple_prefaulted(true);
-        }
-        steps += 1;
-        let plan = if let Some(plan) = next_draft.take() {
-            plan
         } else {
-            prepare_next_draft(
-                st,
-                &mut policy,
-                &adapt,
-                generated,
-                pos,
-                last_tok,
-                steps,
-                &mut mask_uploaded,
-                &mut suffix_buf,
-                &mut series_buf,
-                &mut block,
-                &mut inflight_draft,
-            )?
-        };
-        let step_t0 = plan.step_t0;
-        let k_draft = plan.k_draft;
-        let mut block_len = plan.block_len;
-        let used_suffix = plan.used_suffix;
-        let used_series = plan.used_series;
-        let used_plain = plan.used_plain;
-        let lookup_match = plan.lookup_match;
-        if used_series {
-            series_hits += 1;
-        } else if used_suffix {
-            suffix_hits += 1;
-        }
-        // Wave 90A: overlap CPU verify-input prep with the in-flight GPU
-        // DFlash2 draft before `finish_draft_7_tokens()` stalls on
-        // `stream_synchronize`. `positions`, the anchor token id, and the
-        // anchor PLE row (`t = 0`) depend only on `(pos, last_tok, pre_ids)`,
-        // with zero GPU/stream interaction.
-        let pre_ids = ple_states[0].ids;
-        for (t, slot) in positions.iter_mut().enumerate() {
-            *slot = (pos + t) as u32;
-        }
-        ids.clear();
-        ids.push(last_tok as i64);
-        let ple_prefaulted = st.backend.ple_prefaulted();
-        let use_ple_madvise = !ple_prefaulted || ple_evict_cooldown > 0;
-        let draft_inflight = inflight_draft.is_some();
-        let verify_len = plan.policy_gpu_t.unwrap_or(block_len);
-        if draft_inflight {
-            if use_ple_madvise {
-                st.ple_gatherer.prefetch_tokens(&ple_states[0], &ids[..1]);
-            }
-            let host_ple = st
-                .backend
-                .host_ple_e_mut_slice(ple_emb)
-                .map_err(|e| format!("host_ple_e anchor step {steps}: {e}"))?;
-            let t_ple0 = std::time::Instant::now();
-            st.ple_gatherer.gather_tokens_bf16_serial(
-                &mut ple_states[0],
-                &ids[..1],
-                host_ple,
-            );
-            if ple_prefaulted && !use_ple_madvise && t_ple0.elapsed().as_micros() > 200 {
-                ple_evict_cooldown = 64;
-            }
-            st.backend
-                .prestage_step_inputs(ctrl, &positions[..verify_len], true)
-                .map_err(|e| format!("prestage step {steps}: {e}"))?;
-        }
-        if inflight_draft.take().is_some() {
-            let draft = st
-                .runner
-                .finish_draft_7_tokens()
-                .map_err(|e| format!("draft step {steps}: {e}"))?;
-            block.clear();
-            block.push(last_tok);
-            block.extend_from_slice(&draft);
-            block.truncate(block_len);
-            if let Some(t) = plan.policy_gpu_t {
-                block_len = t;
-                block.truncate(block_len);
+            let t_ple = std::time::Instant::now();
+            st.ple_gatherer
+                .gather_tokens_bf16_serial(&mut seq.ple_state, tail_ids, tail_dst);
+            if t_ple.elapsed().as_micros() > 200 {
+                seq.ple_evict_cooldown = 64;
             }
         }
-        drafted += block_len as u64 - 1;
-        // --- verify: ONE T = block_len trunk block ---
+    }
+
+    let mut async_ingest_fired = false;
+    let ingest_done_ev_opt = if st.backend.spec_ingest_overlap_enabled() {
+        st.backend.ingest_done_event_handle()
+    } else {
+        None
+    };
+
+    let out = {
         let arow_view: Option<&[u16]> = if !used_suffix && !used_series && !used_plain {
-            Some(unsafe { std::slice::from_raw_parts(st.arow_pinned.as_ptr() as *const u16, DF_HIDDEN) })
+            Some(unsafe {
+                std::slice::from_raw_parts(st.arow_pinned.as_ptr() as *const u16, DF_HIDDEN)
+            })
         } else {
             None
         };
-        debug_assert_eq!(block.len(), block_len);
-        debug_assert_eq!(block[0], last_tok);
-        for &tok in &block[1..] {
-            ids.push(tok as i64);
-        }
         let mut refs_stack: [&[u16]; DF_BLOCK] = [&[]; DF_BLOCK];
         if let Some(plane) = st.embd_plane.filter(|_| st.plane_ok) {
-            for (t, &tok) in block.iter().enumerate() {
+            for (t, &tok) in seq.c1_block.iter().enumerate() {
                 if t == 0
                     && let Some(arow_s) = arow_view
                 {
                     refs_stack[t] = arow_s;
                 } else {
                     if (tok as usize) >= st.embd_vocab {
-                        return Err(format!(
-                            "verify block token {tok} out of embedding vocab {}",
-                            st.embd_vocab
-                        ));
+                        return Err(SchedulerError::Slot {
+                            slot,
+                            msg: format!(
+                                "verify block token {tok} out of embedding vocab {}",
+                                st.embd_vocab
+                            ),
+                        });
                     }
                     let byte_off = tok as usize * st.cfg.hidden_size * 2;
                     refs_stack[t] = unsafe {
@@ -2612,11 +3686,14 @@ fn serve_one_request(
                 }
             }
         } else {
-            for (t, &tok) in block.iter().enumerate() {
+            for (t, &tok) in seq.c1_block.iter().enumerate() {
                 if t > 0 || arow_view.is_none() {
                     st.lookup
-                        .embed_token_bf16(st.rad, tok, &mut vrows[t])
-                        .map_err(|e| format!("verify embed: {e}"))?;
+                        .embed_token_bf16(st.rad, tok, &mut scratch.vrows[t])
+                        .map_err(|e| SchedulerError::Slot {
+                            slot,
+                            msg: format!("verify embed: {e}"),
+                        })?;
                 }
             }
             for t in 0..block_len {
@@ -2625,50 +3702,13 @@ fn serve_one_request(
                 {
                     arow_s
                 } else {
-                    vrows[t].as_slice()
+                    scratch.vrows[t].as_slice()
                 };
             }
         }
-        let ple_gather_start = usize::from(draft_inflight);
-        let ple_tail_len = block_len - ple_gather_start;
-        if ple_tail_len > 0 {
-            let tail_ids = &ids[ple_gather_start..block_len];
-            let host_ple = st
-                .backend
-                .host_ple_e_mut_slice(block_len * ple_emb)
-                .map_err(|e| format!("host_ple_e tail step {steps}: {e}"))?;
-            let tail_dst = &mut host_ple[ple_gather_start * ple_emb..block_len * ple_emb];
-            let use_tail_madvise = !ple_prefaulted || ple_evict_cooldown > 0;
-            if use_tail_madvise {
-                ple_evict_cooldown = ple_evict_cooldown.saturating_sub(1);
-                st.ple_gatherer.prefetch_tokens(&ple_states[0], tail_ids);
-                if ple_tail_len >= 2 {
-                    st.ple_gatherer
-                        .gather_tokens_bf16_bounded(&mut ple_states[0], tail_ids, tail_dst, 8);
-                } else {
-                    st.ple_gatherer
-                        .gather_tokens_bf16_serial(&mut ple_states[0], tail_ids, tail_dst);
-                }
-            } else {
-                let t_ple = std::time::Instant::now();
-                st.ple_gatherer
-                    .gather_tokens_bf16_serial(&mut ple_states[0], tail_ids, tail_dst);
-                if t_ple.elapsed().as_micros() > 200 {
-                    ple_evict_cooldown = 64;
-                }
-            }
-        }
-        // `execute_exact_trunk_step_positions*` calls `wait_spec_restore()`
-        // after staging QSA/embed/control H2Ds and before `ple_seam_work` +
-        // the trunk graph, keeping any aux-stream restore overlap maximal.
-        let mut async_ingest_fired = false;
-        let ingest_done_ev_opt = if st.backend.spec_ingest_overlap_enabled() {
-            st.backend.ingest_done_event_handle()
-        } else {
-            None
-        };
+
         let verify_res = if let Some(ingest_done_ev) = ingest_done_ev_opt {
-            let runner = &mut st.runner;
+            let runner = &mut st.runners[slot];
             let taps_dev = st.taps_dev;
             let mut on_taps_ready =
                 |aux_st: *mut std::ffi::c_void, tap_ev: *mut std::ffi::c_void| {
@@ -2685,7 +3725,7 @@ fn serve_one_request(
             st.backend.execute_exact_trunk_step_positions_with_tap_hook(
                 ctrl,
                 &refs_stack[..block_len],
-                &ids,
+                &scratch.batch_ids,
                 &positions[..block_len],
                 Some(PleSeam::GpuHostPinned),
                 Some(&mut on_taps_ready),
@@ -2694,358 +3734,719 @@ fn serve_one_request(
             st.backend.execute_exact_trunk_step_positions(
                 ctrl,
                 &refs_stack[..block_len],
-                &ids,
+                &scratch.batch_ids,
                 &positions[..block_len],
                 Some(PleSeam::GpuHostPinned),
             )
         };
-        let out = match verify_res {
+        match verify_res {
             Ok(out) => out,
             Err(e) => {
                 if async_ingest_fired
                     && let Some(ingest_done_ev) = ingest_done_ev_opt
                 {
-                    let _ = st.runner.commit_ingested_kv(0, pos, ingest_done_ev);
+                    let _ = st.runners[slot].commit_ingested_kv(0, seq.pos, ingest_done_ev);
                 }
-                return Err(format!("verify step {steps}: {e}"));
-            }
-        };
-        // --- acceptance + rollback (greedy or exact Leviathan-Chen sampling) ---
-        if steps == 1 {
-            committed.push(first);
-        }
-        let drafts = &block[1..];
-        step_emitted.clear();
-        let mut k = 0usize;
-        // Track `(sim_in_think, sim_think_tokens)` inside the verify loop
-        // BEFORE `n_commit` and `restore_spec_state_seqs`:
-        // 1. Over the final 25% of `thinking_token_budget`, apply a smooth
-        //    `</think>` logit-bias ramp (with extra sentence/newline boundary
-        //    preference) so reasoning models wrap up cleanly instead of getting
-        //    hard-chopped mid-word.
-        // 2. If the hard cap is still reached at slot `k`, force `</think>` at
-        //    slot `k` (either accepting a drafted `</think>` or ending the
-        //    block at `n_commit = k + 1` with `last_tok = </think>`) so GPU
-        //    KV/GDN/PLE/DFlash2 state stays 100% bit-exact with streamed tokens.
-        let think_budget = params.thinking_token_budget;
-        let mut sim_in_think = in_think;
-        let mut sim_think_tokens = think_tokens;
-        if use_sampling {
-            let mut broke = false;
-            while k < drafts.len() {
-                if sim_in_think
-                    && think_budget > 0
-                    && sim_think_tokens >= think_budget
-                    && let Some(close_id) = think_close_id
-                {
-                    sim_in_think = false;
-                    step_emitted.push(close_id);
-                    if track_seen {
-                        seen_tokens.insert(close_id);
-                    }
-                    if drafts[k] == close_id {
-                        k += 1;
-                        continue;
-                    } else {
-                        broke = true;
-                        break;
-                    }
-                }
-                st.backend
-                    .lm_head_topk_from_last_step_into(k, 64, &mut cands_buf);
-                if sim_in_think
-                    && think_budget > 0
-                    && let Some(close_id) = think_close_id
-                {
-                    let at_boundary = is_think_boundary_token(st.tok.token_text(block[k]));
-                    apply_think_exit_bias(
-                        &mut cands_buf,
-                        close_id,
-                        sim_think_tokens,
-                        think_budget,
-                        at_boundary,
-                    );
-                }
-                build_target_dist_into(&cands_buf, &params, &seen_tokens, None, &mut dist_buf);
-                let p_draft = dist_buf
-                    .iter()
-                    .find(|&&(id, _)| id == drafts[k])
-                    .map_or(0.0, |&(_, p)| p);
-                if rand_f32(&mut rng_state) < p_draft {
-                    let tok_k = drafts[k];
-                    step_emitted.push(tok_k);
-                    if track_seen {
-                        seen_tokens.insert(tok_k);
-                    }
-                    advance_think_state(
-                        tok_k,
-                        think_open_id,
-                        think_close_id,
-                        &mut sim_in_think,
-                        &mut sim_think_tokens,
-                    );
-                    k += 1;
-                } else {
-                    let repl = sample_from_topk_with_buf(
-                        &cands_buf,
-                        &params,
-                        &seen_tokens,
-                        Some(drafts[k]),
-                        &mut rng_state,
-                        out[k].0,
-                        &mut dist_buf,
-                    );
-                    step_emitted.push(repl);
-                    if track_seen {
-                        seen_tokens.insert(repl);
-                    }
-                    advance_think_state(
-                        repl,
-                        think_open_id,
-                        think_close_id,
-                        &mut sim_in_think,
-                        &mut sim_think_tokens,
-                    );
-                    broke = true;
-                    break;
-                }
-            }
-            if !broke && k == drafts.len() {
-                if sim_in_think
-                    && think_budget > 0
-                    && sim_think_tokens >= think_budget
-                    && let Some(close_id) = think_close_id
-                {
-                    step_emitted.push(close_id);
-                    if track_seen {
-                        seen_tokens.insert(close_id);
-                    }
-                } else {
-                    st.backend
-                        .lm_head_topk_from_last_step_into(k, 64, &mut cands_buf);
-                    if sim_in_think
-                        && think_budget > 0
-                        && let Some(close_id) = think_close_id
-                    {
-                        let at_boundary = is_think_boundary_token(st.tok.token_text(block[k]));
-                        apply_think_exit_bias(
-                            &mut cands_buf,
-                            close_id,
-                            sim_think_tokens,
-                            think_budget,
-                            at_boundary,
-                        );
-                    }
-                    let bonus = sample_from_topk_with_buf(
-                        &cands_buf,
-                        &params,
-                        &seen_tokens,
-                        None,
-                        &mut rng_state,
-                        out[k].0,
-                        &mut dist_buf,
-                    );
-                    step_emitted.push(bonus);
-                    if track_seen {
-                        seen_tokens.insert(bonus);
-                    }
-                }
-            }
-        } else {
-            let mut broke = false;
-            while k < drafts.len() {
-                if sim_in_think
-                    && think_budget > 0
-                    && sim_think_tokens >= think_budget
-                    && let Some(close_id) = think_close_id
-                {
-                    sim_in_think = false;
-                    step_emitted.push(close_id);
-                    if drafts[k] == close_id {
-                        k += 1;
-                        continue;
-                    } else {
-                        broke = true;
-                        break;
-                    }
-                }
-                let t_out = out[k].0;
-                step_emitted.push(t_out);
-                advance_think_state(
-                    t_out,
-                    think_open_id,
-                    think_close_id,
-                    &mut sim_in_think,
-                    &mut sim_think_tokens,
-                );
-                if drafts[k] == t_out {
-                    k += 1;
-                } else {
-                    broke = true;
-                    break;
-                }
-            }
-            if !broke && k == drafts.len() {
-                if sim_in_think
-                    && think_budget > 0
-                    && sim_think_tokens >= think_budget
-                    && let Some(close_id) = think_close_id
-                {
-                    step_emitted.push(close_id);
-                } else {
-                    step_emitted.push(out[k].0);
-                }
+                return Err(SchedulerError::Global(format!(
+                    "verify step {step_num} slot {slot}: {e}"
+                )));
             }
         }
-        let budget = serve_max - generated;
-        let n_commit = (k + 1).min(budget);
-        step_emitted.truncate(n_commit);
-        accepted += k as u64;
-        if let Some(ad) = adapt.as_mut() {
-            ad.observe(k_draft, k);
-        }
-        if let Err(e) = st.backend.restore_spec_state_seqs(&[n_commit], block_len) {
-            if async_ingest_fired
-                && let Some(ingest_done_ev) = ingest_done_ev_opt
-            {
-                let _ = st.runner.commit_ingested_kv(0, pos, ingest_done_ev);
-            }
-            return Err(format!("restore step {steps}: {e}"));
-        }
-        // The PLE id window must end at the last committed draft (the seam
-        // advanced it by the whole block; overwrite with the committed pair).
-        ple_states[0].ids = if k >= 1 {
-            [block[k] as i64, block[k - 1] as i64]
-        } else {
-            [block[0] as i64, pre_ids[0]]
-        };
-        if n_commit > 0 {
-            if async_ingest_fired
-                && let Some(ingest_done_ev) = ingest_done_ev_opt
-            {
-                st.runner
-                    .commit_ingested_kv(n_commit, pos + n_commit, ingest_done_ev)
-                    .map_err(|e| format!("commit_ingested_kv step {steps}: {e}"))?;
-            } else {
-                st.runner
-                    .ingest_context_taps(st.taps_dev, n_commit, pos + n_commit)
-                    .map_err(|e| format!("ingest step {steps}: {e}"))?;
-            }
-        } else if async_ingest_fired
+    };
+
+    if step_num == 1 {
+        seq.committed.push(seq.last_tok);
+    }
+    let budget = seq.serve_max.saturating_sub(seq.generated);
+    let backend_ref = &st.backend;
+    let tok_ref = &st.tok;
+    let (k_acc, n_commit) = verify_sequence_block(
+        &seq.c1_block,
+        &out,
+        0,
+        seq.use_sampling,
+        &seq.params,
+        seq.track_seen,
+        &mut seq.seen_tokens,
+        &mut seq.rng_state,
+        st.think_open_id,
+        st.think_close_id,
+        seq.in_think,
+        seq.think_tokens,
+        budget,
+        |row, buf| backend_ref.lm_head_topk_from_last_step_into(row, 64, buf),
+        |tid| tok_ref.token_text(tid),
+        &mut scratch.cands_buf,
+        &mut scratch.dist_buf,
+        &mut scratch.step_emitted[0],
+    );
+    seq.accepted += k_acc as u64;
+    if let Some(ad) = seq.adapt.as_mut() {
+        ad.observe(k_draft, k_acc);
+    }
+
+    if let Err(e) = st
+        .backend
+        .restore_spec_state_slots(&[slot as u32], &[n_commit], block_len)
+    {
+        if async_ingest_fired
             && let Some(ingest_done_ev) = ingest_done_ev_opt
         {
-            st.runner
-                .commit_ingested_kv(0, pos, ingest_done_ev)
-                .map_err(|e| format!("commit_ingested_kv sync step {steps}: {e}"))?;
+            let _ = st.runners[slot].commit_ingested_kv(0, seq.pos, ingest_done_ev);
         }
-        to_send.clear();
-        for &tok in &step_emitted {
-            generated += 1;
-            last_tok = tok;
-            committed.push(tok);
-            st.runner.note_context_token(tok);
-            if let Some(sd) = st.suffix_drafter.as_mut() {
+        return Err(SchedulerError::Global(format!(
+            "restore step {step_num} slot {slot}: {e}"
+        )));
+    }
+
+    let last_idx = n_commit.saturating_sub(1);
+    seq.ple_state.ids = if last_idx >= 1 {
+        [
+            seq.c1_block[last_idx] as i64,
+            seq.c1_block[last_idx - 1] as i64,
+        ]
+    } else {
+        [seq.c1_block[0] as i64, pre_ids[0]]
+    };
+
+    st.kv_pool
+        .set_committed_len(slot as u32, seq.pos + n_commit, false)
+        .map_err(|e| SchedulerError::Slot {
+            slot,
+            msg: format!("c1 set_committed_len: {e}"),
+        })?;
+
+    if n_commit > 0 {
+        if async_ingest_fired
+            && let Some(ingest_done_ev) = ingest_done_ev_opt
+        {
+            st.runners[slot]
+                .commit_ingested_kv(n_commit, seq.pos + n_commit, ingest_done_ev)
+                .map_err(|e| {
+                    SchedulerError::Global(format!("commit_ingested_kv step {step_num}: {e}"))
+                })?;
+        } else {
+            st.runners[slot]
+                .ingest_context_taps(st.taps_dev, n_commit, seq.pos + n_commit)
+                .map_err(|e| {
+                    SchedulerError::Global(format!("ingest step {step_num} slot {slot}: {e}"))
+                })?;
+        }
+    } else if async_ingest_fired
+        && let Some(ingest_done_ev) = ingest_done_ev_opt
+    {
+        st.runners[slot]
+            .commit_ingested_kv(0, seq.pos, ingest_done_ev)
+            .map_err(|e| {
+                SchedulerError::Global(format!("commit_ingested_kv sync step {step_num}: {e}"))
+            })?;
+    }
+
+    scratch.to_send.clear();
+    for &tok in &scratch.step_emitted[0] {
+        seq.generated += 1;
+        seq.last_tok = tok;
+        seq.committed.push(tok);
+        let _ = Dflash2Runner::note_context_token_slot(&mut st.runners, slot, tok);
+        if let Some(sd) = st.suffix_drafters[slot].as_mut() {
+            sd.append(&[tok]);
+        }
+        scratch.to_send.push(tok);
+        if is_stop_token_id(st.tok.eos(), st.tok.eot(), st.tok.token_text(tok), tok) {
+            seq.eos = true;
+            break;
+        }
+        advance_think_state(
+            tok,
+            st.think_open_id,
+            st.think_close_id,
+            &mut seq.in_think,
+            &mut seq.think_tokens,
+        );
+    }
+    seq.pos += n_commit;
+    if let (Some(pol), Some(t0)) = (seq.policy.as_mut(), step_t0) {
+        let step_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let used_lookup = used_suffix || used_series;
+        pol.observe(used_lookup, block_len, k_acc, lookup_match, step_ms);
+        pol.observe_round(
+            !used_plain,
+            !used_plain && !used_lookup,
+            block_len,
+            n_commit,
+            step_ms,
+        );
+    }
+    seq.c1_block.clear();
+
+    // Before launching next-step `inflight_draft` on C=1, check whether a new
+    // request arrived or a prefill slot is waiting; if so, skip the speculative
+    // launch so the scheduler immediately admits/prefills on the next tick.
+    drain_incoming_requests(req_rx, pending_queue, channel_closed);
+    let can_spec_launch = !seq.eos
+        && seq.generated < seq.serve_max
+        && !has_prefill_slot
+        && pending_queue.is_empty()
+        && !STOPPING.load(Ordering::Relaxed);
+    if can_spec_launch {
+        seq.next_draft = Some(prepare_next_draft_slot(
+            st,
+            seq,
+            step_num + 1,
+            &mut scratch.suffix_buf,
+            &mut scratch.series_buf,
+        )?);
+    }
+
+    let reply = ReplySender(&seq.reply_tx);
+    if reply.send_batch(&scratch.to_send).is_err() {
+        seq.cancelled = true;
+        drain_inflight_draft(st, seq)?;
+    }
+
+    let done = seq.eos || seq.cancelled || seq.generated >= seq.serve_max;
+    if done {
+        if seq.inflight_draft.is_some() {
+            drain_inflight_draft(st, seq)?;
+        }
+        retire_slot(st, slots, slot, None)?;
+    }
+    Ok(())
+}
+
+/// Lockstep `C = 2..=4` continuous-batching speculative decode step:
+/// ONE batched DFlash2 draft + ONE trunk verify launch + independent per-slot
+/// verification (supporting mixed greedy + sampling + thinking budgets) +
+/// ONE batched spec rollback + ONE batched DFlash2 tap ingest.
+fn step_decode_batch(
+    st: &mut ServeState,
+    slots: &mut [Option<ActiveSeq>],
+    active_slots: &[usize],
+    scratch: &mut ServeScratch,
+) -> Result<(), SchedulerError> {
+    use ferrite_runtime::dflash2_runner::{Dflash2Runner, DF_BLOCK, DF_HIDDEN};
+
+    if !st.backend.ple_prefaulted()
+        && st.ple_warmed.as_ref().is_some_and(|w| w.load(Ordering::Acquire))
+    {
+        st.backend.set_ple_prefaulted(true);
+    }
+
+    let c = active_slots.len();
+    debug_assert!((2..=MAX_SERVE_SEQS).contains(&c));
+
+    // Drain any leftover C=1 inflight drafts first.
+    for &s in active_slots {
+        if let Some(seq) = slots[s].as_mut() {
+            drain_inflight_draft(st, seq)?;
+            seq.max_c_seen = seq.max_c_seen.max(c);
+        }
+    }
+
+    // Choose uniform per-sequence verify block width (`4..=8`).
+    let block_len = if st.adaptive_draft {
+        active_slots
+            .iter()
+            .filter_map(|&s| slots[s].as_ref().and_then(|seq| seq.adapt.as_ref()))
+            .map(|ad| 1 + ad.next_k())
+            .min()
+            .unwrap_or(DF_BLOCK)
+            .clamp(4, DF_BLOCK)
+    } else {
+        DF_BLOCK
+    };
+    let k_draft = block_len - 1;
+
+    let any_sampling = active_slots
+        .iter()
+        .any(|&s| slots[s].as_ref().is_some_and(|seq| seq.use_sampling));
+    st.backend.set_lm_topk_gpu(any_sampling);
+    st.backend
+        .set_lm_head_screened(!any_sampling && st.greedy_screened);
+
+    // Ensure shared paged QSA KV pages for ALL active slots BEFORE staging or GPU launch.
+    for &s in active_slots {
+        let pos = slots[s].as_ref().expect("active slot").pos;
+        let alloc = st
+            .kv_pool
+            .ensure_writable_range(s as u32, pos, block_len)
+            .map_err(|e| SchedulerError::Slot {
+                slot: s,
+                msg: format!("batch kv_pool ensure_writable_range: {e}"),
+            })?;
+        for cow in &alloc.cow_copies {
+            st.backend
+                .copy_qsa_kv_page(cow.old_page, cow.new_page)
+                .map_err(|e| {
+                    SchedulerError::Global(format!(
+                        "batch copy_qsa_kv_page {}->{}: {e}",
+                        cow.old_page, cow.new_page
+                    ))
+                })?;
+        }
+        if !alloc.table_updates.is_empty() {
+            st.backend
+                .update_page_table_entries(s, &alloc.table_updates)
+                .map_err(|e| {
+                    SchedulerError::Global(format!(
+                        "batch update_page_table_entries slot {s}: {e}"
+                    ))
+                })?;
+        }
+    }
+
+    // Optional per-sequence strong SuffixDrafter / series substitution.
+    let mut used_lookup = [false; MAX_SERVE_SEQS];
+    if st.suffix_enabled || st.policy_enabled {
+        let tok_ref = &st.tok;
+        let tok_bytes = |t: u32| -> Option<&str> { tok_ref.token_text(t) };
+        let tok_piece = |s: &str| -> Option<u32> {
+            let ids = tok_ref.encode(s);
+            if ids.len() == 1 { Some(ids[0]) } else { None }
+        };
+        for (bi, &s) in active_slots.iter().enumerate() {
+            if let Some(sd) = st.suffix_drafters[s].as_mut() {
+                let seq = slots[s].as_mut().expect("active slot");
+                let (k_lu, m_lu, from_series) = lookup_series_first(
+                    sd,
+                    seq.generated,
+                    k_draft,
+                    &mut scratch.suffix_buf,
+                    &mut scratch.series_buf,
+                    &tok_bytes,
+                    &tok_piece,
+                );
+                if k_lu >= k_draft && (from_series || m_lu >= 5) {
+                    scratch.blocks[bi].clear();
+                    scratch.blocks[bi].push(seq.last_tok);
+                    scratch.blocks[bi].extend_from_slice(&scratch.suffix_buf[..k_draft]);
+                    used_lookup[bi] = true;
+                    if from_series {
+                        seq.series_hits += 1;
+                    } else {
+                        seq.suffix_hits += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // Batched GPU DFlash2 draft (skipped only if every active sequence hit a strong lookup).
+    if !used_lookup[..c].iter().all(|&u| u) {
+        let mut ebuf_ptrs: Vec<u64> = Vec::with_capacity(c);
+        let mut pos_starts: Vec<usize> = Vec::with_capacity(c);
+        let mut anchor_tokens: Vec<u32> = Vec::with_capacity(c);
+        let arow_base = st.arow_pinned.as_mut_ptr() as *mut u16;
+        for (bi, &s) in active_slots.iter().enumerate() {
+            let seq = slots[s].as_mut().expect("active slot");
+            let last_tok = seq.last_tok;
+            let arow = unsafe {
+                std::slice::from_raw_parts_mut(arow_base.add(bi * DF_HIDDEN), DF_HIDDEN)
+            };
+            if let Some(plane) = st
+                .embd_plane
+                .filter(|_| st.plane_ok && (last_tok as usize) < st.embd_vocab)
+            {
+                let byte_off = last_tok as usize * DF_HIDDEN * 2;
+                unsafe {
+                    std::ptr::copy_nonoverlapping(
+                        plane.as_ptr().add(byte_off),
+                        arow.as_mut_ptr().cast::<u8>(),
+                        DF_HIDDEN * 2,
+                    );
+                }
+            } else {
+                st.lookup
+                    .embed_token_bf16(st.rad, last_tok, arow)
+                    .map_err(|e| SchedulerError::Slot {
+                        slot: s,
+                        msg: format!("batch embed anchor {last_tok}: {e}"),
+                    })?;
+            }
+            let blk = st.runners[s].scratch().blk;
+            let src_ptr = unsafe {
+                (st.arow_pinned.as_ptr() as *const u8).add(bi * DF_HIDDEN * 2)
+                    as *const std::os::raw::c_void
+            };
+            st.rt
+                .memcpy_htod_async(
+                    blk as *mut std::os::raw::c_void,
+                    src_ptr,
+                    DF_HIDDEN * 2,
+                    st.backend.stream_handle(),
+                )
+                .map_err(|e| {
+                    SchedulerError::Global(format!("batch anchor emb h2d slot {s}: {e}"))
+                })?;
+            if !seq.mask_uploaded {
+                st.rt
+                    .memcpy_htod_async(
+                        (blk + (DF_HIDDEN * 2) as u64) as *mut std::os::raw::c_void,
+                        st.mask_block.as_ptr() as *const std::os::raw::c_void,
+                        (DF_BLOCK - 1) * DF_HIDDEN * 2,
+                        st.backend.stream_handle(),
+                    )
+                    .map_err(|e| {
+                        SchedulerError::Global(format!("batch mask emb h2d slot {s}: {e}"))
+                    })?;
+                seq.mask_uploaded = true;
+            }
+            ebuf_ptrs.push(blk);
+            pos_starts.push(seq.pos);
+            anchor_tokens.push(last_tok);
+        }
+        let gpu_drafts = Dflash2Runner::draft_7_tokens_batch_with_anchors_slots(
+            &mut st.runners,
+            active_slots,
+            &ebuf_ptrs,
+            &pos_starts,
+            &anchor_tokens,
+        )
+        .map_err(|e| SchedulerError::Global(format!("batch draft C={c}: {e}")))?;
+
+        for bi in 0..c {
+            if !used_lookup[bi] {
+                scratch.blocks[bi].clear();
+                scratch.blocks[bi].push(anchor_tokens[bi]);
+                scratch.blocks[bi].extend_from_slice(&gpu_drafts[bi][..k_draft]);
+            }
+        }
+    }
+
+    // Stage packed `[c * block_len]` BF16 embeddings first (validating vocab
+    // bounds for every slot before mutating any slot's `ple_state`/`steps`),
+    // then pack positions, token IDs, and PLE rows.
+    let total_rows = c * block_len;
+    let batch_refs: Vec<&[u16]> = if let Some(plane) = st.embd_plane.filter(|_| st.plane_ok) {
+        let mut refs = Vec::with_capacity(total_rows);
+        for (bi, &s) in active_slots.iter().enumerate() {
+            for &tok in &scratch.blocks[bi] {
+                if (tok as usize) >= st.embd_vocab {
+                    return Err(SchedulerError::Slot {
+                        slot: s,
+                        msg: format!(
+                            "batch verify token {tok} out of embedding vocab {}",
+                            st.embd_vocab
+                        ),
+                    });
+                }
+                let byte_off = tok as usize * st.cfg.hidden_size * 2;
+                refs.push(unsafe {
+                    std::slice::from_raw_parts(
+                        plane.as_ptr().add(byte_off).cast::<u16>(),
+                        st.cfg.hidden_size,
+                    )
+                });
+            }
+        }
+        refs
+    } else {
+        let mut row_idx = 0usize;
+        for (bi, &s) in active_slots.iter().enumerate() {
+            for &tok in &scratch.blocks[bi] {
+                st.lookup
+                    .embed_token_bf16(st.rad, tok, &mut scratch.vrows[row_idx])
+                    .map_err(|e| SchedulerError::Slot {
+                        slot: s,
+                        msg: format!("batch verify embed {tok}: {e}"),
+                    })?;
+                row_idx += 1;
+            }
+        }
+        scratch.vrows[..total_rows]
+            .iter()
+            .map(|r| r.as_slice())
+            .collect()
+    };
+
+    let ple_emb = ferrite_runtime::ple_exact::PLE_EMBED_DIM;
+    scratch.batch_positions.clear();
+    scratch.batch_ids.clear();
+    let mut pre_ids = [[0i64; 2]; MAX_SERVE_SEQS];
+    for (bi, &s) in active_slots.iter().enumerate() {
+        let seq = slots[s].as_mut().expect("active slot");
+        seq.steps += 1;
+        seq.drafted += k_draft as u64;
+        pre_ids[bi] = seq.ple_state.ids;
+        for t in 0..block_len {
+            scratch.batch_positions.push((seq.pos + t) as u32);
+            scratch.batch_ids.push(scratch.blocks[bi][t] as i64);
+        }
+    }
+
+    let ple_prefaulted = st.backend.ple_prefaulted();
+    {
+        let host_ple = st
+            .backend
+            .host_ple_e_mut_slice(total_rows * ple_emb)
+            .map_err(|e| SchedulerError::Global(format!("batch host_ple_e C={c}: {e}")))?;
+        for (bi, &s) in active_slots.iter().enumerate() {
+            let seq = slots[s].as_mut().expect("active slot");
+            let row_ids = &scratch.batch_ids[bi * block_len..(bi + 1) * block_len];
+            let row_dst = &mut host_ple[bi * block_len * ple_emb..(bi + 1) * block_len * ple_emb];
+            let use_madvise = !ple_prefaulted || seq.ple_evict_cooldown > 0;
+            if use_madvise {
+                seq.ple_evict_cooldown = seq.ple_evict_cooldown.saturating_sub(1);
+                st.ple_gatherer.prefetch_tokens(&seq.ple_state, row_ids);
+                if block_len >= 2 {
+                    st.ple_gatherer
+                        .gather_tokens_bf16_bounded(&mut seq.ple_state, row_ids, row_dst, 8);
+                } else {
+                    st.ple_gatherer
+                        .gather_tokens_bf16_serial(&mut seq.ple_state, row_ids, row_dst);
+                }
+            } else {
+                let t_ple = std::time::Instant::now();
+                st.ple_gatherer
+                    .gather_tokens_bf16_serial(&mut seq.ple_state, row_ids, row_dst);
+                if t_ple.elapsed().as_micros() > 200 {
+                    seq.ple_evict_cooldown = 64;
+                }
+            }
+        }
+    }
+
+    // ONE trunk verify launch for all `C` active sequences.
+    let active_slots_u32: Vec<u32> = active_slots.iter().map(|&s| s as u32).collect();
+    st.backend
+        .set_active_slots(&active_slots_u32)
+        .map_err(|e| {
+            SchedulerError::Global(format!("batch set_active_slots {active_slots_u32:?}: {e}"))
+        })?;
+    st.backend.set_spec_anchor_mode(true);
+    let ctrl = StepControlSlot::default();
+    let out = st
+        .backend
+        .execute_exact_trunk_step_positions(
+            ctrl,
+            &batch_refs,
+            &scratch.batch_ids,
+            &scratch.batch_positions,
+            Some(PleSeam::GpuHostPinned),
+        )
+        .map_err(|e| SchedulerError::Global(format!("batch verify C={c}: {e}")))?;
+
+    // Independent per-slot verification, PLE rewind, and paged KV commit.
+    let mut n_commits: Vec<usize> = Vec::with_capacity(c);
+    let mut pos_ends: Vec<usize> = Vec::with_capacity(c);
+    for (bi, &s) in active_slots.iter().enumerate() {
+        let seq = slots[s].as_mut().expect("active slot");
+        if seq.steps == 1 {
+            seq.committed.push(seq.last_tok);
+        }
+        let budget = seq.serve_max.saturating_sub(seq.generated);
+        let row_base = bi * block_len;
+        let backend_ref = &st.backend;
+        let tok_ref = &st.tok;
+        let (k_acc, n_commit) = verify_sequence_block(
+            &scratch.blocks[bi],
+            &out,
+            row_base,
+            seq.use_sampling,
+            &seq.params,
+            seq.track_seen,
+            &mut seq.seen_tokens,
+            &mut seq.rng_state,
+            st.think_open_id,
+            st.think_close_id,
+            seq.in_think,
+            seq.think_tokens,
+            budget,
+            |row, buf| backend_ref.lm_head_topk_from_last_step_into(row, 64, buf),
+            |tid| tok_ref.token_text(tid),
+            &mut scratch.cands_buf,
+            &mut scratch.dist_buf,
+            &mut scratch.step_emitted[bi],
+        );
+        seq.accepted += k_acc as u64;
+        if let Some(ad) = seq.adapt.as_mut() {
+            ad.observe(k_draft, k_acc);
+        }
+        let last_idx = n_commit.saturating_sub(1);
+        seq.ple_state.ids = if last_idx >= 1 {
+            [
+                scratch.blocks[bi][last_idx] as i64,
+                scratch.blocks[bi][last_idx - 1] as i64,
+            ]
+        } else {
+            [scratch.blocks[bi][0] as i64, pre_ids[bi][0]]
+        };
+        st.kv_pool
+            .set_committed_len(s as u32, seq.pos + n_commit, false)
+            .map_err(|e| SchedulerError::Slot {
+                slot: s,
+                msg: format!("batch set_committed_len: {e}"),
+            })?;
+        n_commits.push(n_commit);
+        pos_ends.push(seq.pos + n_commit);
+    }
+
+    // Batched speculative state rollback + batched DFlash2 context tap ingest.
+    st.backend
+        .restore_spec_state_slots(&active_slots_u32, &n_commits, block_len)
+        .map_err(|e| SchedulerError::Global(format!("batch restore_spec_state_slots C={c}: {e}")))?;
+    Dflash2Runner::ingest_context_taps_batch_slots(
+        &mut st.runners,
+        active_slots,
+        st.taps_dev,
+        block_len,
+        &pos_ends,
+        &n_commits,
+    )
+    .map_err(|e| {
+        SchedulerError::Global(format!("batch ingest_context_taps_batch_slots C={c}: {e}"))
+    })?;
+
+    // Stream tokens per slot and retire any completed/cancelled slots cleanly.
+    let mut to_retire: Vec<usize> = Vec::new();
+    for (bi, &s) in active_slots.iter().enumerate() {
+        let seq = slots[s].as_mut().expect("active slot");
+        scratch.to_send.clear();
+        for &tok in &scratch.step_emitted[bi] {
+            seq.generated += 1;
+            seq.last_tok = tok;
+            seq.committed.push(tok);
+            let _ = Dflash2Runner::note_context_token_slot(&mut st.runners, s, tok);
+            if let Some(sd) = st.suffix_drafters[s].as_mut() {
                 sd.append(&[tok]);
             }
-            to_send.push(tok);
+            scratch.to_send.push(tok);
             if is_stop_token_id(st.tok.eos(), st.tok.eot(), st.tok.token_text(tok), tok) {
-                eos = true;
+                seq.eos = true;
                 break;
             }
             advance_think_state(
                 tok,
-                think_open_id,
-                think_close_id,
-                &mut in_think,
-                &mut think_tokens,
+                st.think_open_id,
+                st.think_close_id,
+                &mut seq.in_think,
+                &mut seq.think_tokens,
             );
         }
-        pos += n_commit;
-        if let (Some(pol), Some(t0)) = (policy.as_mut(), step_t0) {
-            let step_ms = t0.elapsed().as_secs_f64() * 1e3;
-            let used_lookup = used_suffix || used_series;
-            pol.observe(used_lookup, block_len, k, lookup_match, step_ms);
-            pol.observe_round(!used_plain, !used_plain && !used_lookup, block_len, n_commit, step_ms);
+        seq.pos += n_commits[bi];
+        let reply = ReplySender(&seq.reply_tx);
+        if reply.send_batch(&scratch.to_send).is_err() {
+            seq.cancelled = true;
         }
-        block.clear();
-        if !eos && generated < serve_max {
-            next_draft = Some(prepare_next_draft(
-                st,
-                &mut policy,
-                &adapt,
-                generated,
-                pos,
-                last_tok,
-                steps + 1,
-                &mut mask_uploaded,
-                &mut suffix_buf,
-                &mut series_buf,
-                &mut block,
-                &mut inflight_draft,
-            )?);
-        }
-        if reply.send_batch(&to_send).is_err() {
-            cancelled = true;
-            if inflight_draft.take().is_some() {
-                let _ = st.runner.finish_draft_7_tokens();
-            }
-            next_draft = None;
+        if seq.eos || seq.cancelled || seq.generated >= seq.serve_max {
+            to_retire.push(s);
         }
     }
-    let decode_secs = decode_start.elapsed().as_secs_f64();
-    let decode_toks = generated.saturating_sub(1);
-    let accept_rate = if drafted > 0 {
-        100.0 * accepted as f64 / drafted as f64
+    for s in to_retire {
+        retire_slot(st, slots, s, None)?;
+    }
+    Ok(())
+}
+
+/// Retire a completed/cancelled slot, emit its telemetry line, release its
+/// paged KV pages (retaining prompts `> 2048` tokens in the VRAM cache LRU),
+/// and reset its DFlash2 runner context state without disturbing sibling slots.
+fn retire_slot(
+    st: &mut ServeState,
+    slots: &mut [Option<ActiveSeq>],
+    slot: usize,
+    stop_override: Option<&str>,
+) -> Result<(), SchedulerError> {
+    use ferrite_runtime::dflash2_runner::Dflash2Runner;
+
+    let Some(seq) = slots[slot].take() else {
+        return Ok(());
+    };
+    let decode_secs = seq
+        .decode_start
+        .map_or(0.0, |t| t.elapsed().as_secs_f64());
+    let decode_toks = seq.generated.saturating_sub(1);
+    let accept_rate = if seq.drafted > 0 {
+        100.0 * seq.accepted as f64 / seq.drafted as f64
     } else {
         0.0
     };
-    if let (Some(backup), Some(prev_kv)) = (shield_backup, shield_prev_kv) {
-        st.backend
-            .restore_qsa_kv_prefix_pages(&backup)
-            .map_err(|e| format!("restore_qsa_kv_prefix_pages: {e}"))?;
-        st.prefix.set_active_kv(prev_kv);
+    let stop_reason = stop_override.unwrap_or(if seq.cancelled {
+        "cancel"
+    } else if seq.eos {
+        "eos"
     } else {
-        let mut kv = prompt_ids.to_vec();
-        kv.extend_from_slice(&committed);
-        st.prefix.set_active_kv(kv);
-    }
-    let ram_swap_note = if ram_save_ms > 0.0 || ram_load_ms > 0.0 {
-        format!(" ram_swap={ram_save_ms:.0}/{ram_load_ms:.0}ms")
+        "budget"
+    });
+    let ram_swap_note = if seq.ram_load_ms > 0.0 {
+        format!(" ram_load={:.0}ms", seq.ram_load_ms)
     } else {
         String::new()
     };
     eprintln!(
         "ferrited serve: prompt={} gen={} ttft={:.0}ms decode={:.1}tok/s accept={:.0}% \
-         steps={} stop={} suffix={} series={} prefix_hit={}/{} temp={:.2} shield={}{}",
-        prompt_ids.len(),
-        generated,
-        ttft.as_secs_f64() * 1000.0,
+         steps={} stop={} suffix={} series={} prefix_hit={}/{} ({}) temp={:.2} slot={} max_c={}{}",
+        seq.prompt_ids.len(),
+        seq.generated,
+        seq.ttft.as_secs_f64() * 1000.0,
         decode_toks as f64 / decode_secs.max(1e-9),
         accept_rate,
-        steps,
-        if cancelled {
-            "cancel"
-        } else if eos {
-            "eos"
-        } else {
-            "budget"
-        },
-        suffix_hits,
-        series_hits,
-        hit_len,
-        prompt_ids.len(),
-        params.temperature,
-        u8::from(shield_active),
+        seq.steps,
+        stop_reason,
+        seq.suffix_hits,
+        seq.series_hits,
+        seq.hit_len,
+        seq.prompt_ids.len(),
+        seq.hit_kind,
+        seq.params.temperature,
+        slot,
+        seq.max_c_seen,
         ram_swap_note,
     );
+
+    let retain_in_cache = stop_override.is_none();
+    drop(seq.reply_tx);
+    let _ = st.kv_pool.free_seq(slot as u32, retain_in_cache);
+    let other_slots_active = slots.iter().any(|o| o.is_some());
+    Dflash2Runner::reset_slot_context_state(&mut st.runners, slot, other_slots_active)
+        .map_err(|e| SchedulerError::Global(format!("reset_slot_context_state retire {slot}: {e}")))?;
+    if !other_slots_active && slot != 0 {
+        Dflash2Runner::reset_slot_context_state(&mut st.runners, 0, false).map_err(|e| {
+            SchedulerError::Global(format!("reset_slot_context_state idle slot 0: {e}"))
+        })?;
+    }
     Ok(())
 }
 
-/// Wave 77A: the production live serve path — exact gfx1201 trunk + DFlash2
-/// speculative decode behind the IPC server. The `!Send` GPU engine runs on
-/// THIS (main) thread, fed through an mpsc channel by the generator closure
-/// (the same split pattern as `engine_generator_split`); a watchdog performs
-/// the `STOPPING` shutdown and dropping the server releases the worker.
+/// Cleanly retire a single failed slot (non-fatal error) while keeping all
+/// sibling active slots undisturbed.
+fn retire_failed_slot(st: &mut ServeState, slots: &mut [Option<ActiveSeq>], slot: usize) {
+    use ferrite_runtime::dflash2_runner::Dflash2Runner;
+
+    if let Some(mut seq) = slots[slot].take() {
+        if seq.inflight_draft.take().is_some() {
+            let _ = st.runners[slot].finish_draft_7_tokens();
+        }
+        drop(seq.reply_tx);
+    }
+    let _ = st.kv_pool.free_seq(slot as u32, false);
+    let other_slots_active = slots.iter().any(|o| o.is_some());
+    let _ = Dflash2Runner::reset_slot_context_state(&mut st.runners, slot, other_slots_active);
+    if !other_slots_active && slot != 0 {
+        let _ = Dflash2Runner::reset_slot_context_state(&mut st.runners, 0, false);
+    }
+}
+
+/// Wave 94 fail-stop: drop all active and queued client channels cleanly and
+/// exit with status 70 without running GPU teardown destructors on a poisoned
+/// device context.
+fn fail_stop_gpu_fault(
+    slots: &mut [Option<ActiveSeq>],
+    pending_queue: &mut std::collections::VecDeque<PendingRequest>,
+) -> ! {
+    for slot in slots.iter_mut() {
+        drop(slot.take());
+    }
+    pending_queue.clear();
+    eprintln!(
+        "ferrited serve: FATAL unrecoverable GPU/AQL fault — exiting with status 70 for clean supervisor restart"
+    );
+    std::process::exit(70);
+}
+
+/// Ferrite v0.2: the production live serve path — exact gfx1201 trunk +
+/// DFlash2 speculative decode with true `C=1..=4` interleaved prefill and
+/// continuous-batching decode over a shared dynamic paged QSA KV pool.
 fn run_live_serve(args: &Args) -> Result<(), String> {
     let mut st = setup_live_serve(args)?;
     let (req_tx, req_rx) = mpsc::channel::<(Vec<u32>, SamplingParams, mpsc::Sender<TokenChunk>)>();
@@ -3070,8 +4471,10 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
         .map_err(|e| format!("bind {}: {e}", args.socket.display()))?;
     install_signal_handlers();
     eprintln!(
-        "ferrited: serving live on {} (exact trunk + dflash2 spec C=1, max_tokens={}, prefill_chunk={}, mid_ckpt_step={}, suffix_draft={}, adaptive_draft={}, adaptive_hold={}, qsa_indexer={}, splitkv4={}, qsa_gqa8={}, model={})",
+        "ferrited: serving live on {} (exact trunk + dflash2 spec C=1..={} (shared paged QSA KV, pool_pages={}), max_tokens={}, prefill_chunk={}, mid_ckpt_step={}, suffix_draft={}, adaptive_draft={}, adaptive_hold={}, qsa_indexer={}, splitkv4={}, qsa_gqa8={}, model={})",
         args.socket.display(),
+        st.max_seqs,
+        st.kv_pool.n_pages(),
         st.serve_max,
         st.prefill_chunk,
         st.mid_ckpt_step,
@@ -3090,33 +4493,134 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
         eprintln!("ferrited: shutting down");
         server.shutdown().map_err(|e| format!("shutdown: {e}"))
     });
-    // Worker loop: returns when the watchdog drops the server (last
-    // generator sender) and the request channel disconnects.
-    while let Ok((prompt_ids, params, reply_tx)) = req_rx.recv() {
+
+    let mut slots: Vec<Option<ActiveSeq>> = (0..st.max_seqs).map(|_| None).collect();
+    let mut pending_queue: std::collections::VecDeque<PendingRequest> =
+        std::collections::VecDeque::new();
+    let mut scratch =
+        ServeScratch::new(st.max_seqs, st.prefill_chunk, st.cfg.hidden_size, st.plane_ok);
+    let mut channel_closed = false;
+    let mut decode_burst_remaining: usize = 0;
+
+    loop {
         if STOPPING.load(Ordering::Relaxed) {
-            drop(reply_tx);
             break;
         }
-        let res = {
-            let reply = ReplySender(&reply_tx);
-            serve_one_request(&mut st, &prompt_ids, params, &reply)
-        };
-        if let Err(e) = res {
-            eprintln!("ferrited serve: request failed: {e}");
-            if is_fatal_gpu_error(&e) {
-                // Fail-stop: close the active client reply cleanly, then exit
-                // immediately without running GPU teardown destructors (which
-                // can hang or fault on a poisoned GPU context) so the supervisor
-                // restarts the service cleanly instead of serving repeated GPU
-                // faults or letting later HIP requests race an abandoned AQL queue.
-                drop(reply_tx);
-                eprintln!(
-                    "ferrited serve: FATAL unrecoverable GPU/AQL fault — exiting with status 70 for clean supervisor restart"
-                );
-                std::process::exit(70);
+
+        let any_active = slots.iter().any(|s| s.is_some());
+        if !any_active && pending_queue.is_empty() {
+            if channel_closed {
+                break;
+            }
+            match req_rx.recv() {
+                Ok((prompt_ids, params, reply_tx)) => {
+                    if STOPPING.load(Ordering::Relaxed) {
+                        drop(reply_tx);
+                        break;
+                    }
+                    pending_queue.push_back(PendingRequest {
+                        prompt_ids,
+                        params,
+                        reply_tx,
+                    });
+                }
+                Err(_) => {
+                    break;
+                }
+            }
+        }
+        drain_incoming_requests(&req_rx, &mut pending_queue, &mut channel_closed);
+
+        let step_res: Result<(), SchedulerError> = (|| {
+            admit_pending_requests(&mut st, &mut slots, &mut pending_queue, &mut scratch)?;
+
+            let prefill_slot = slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| match s {
+                    Some(seq) if seq.phase == SeqPhase::Prefill => Some((i, seq.t0)),
+                    _ => None,
+                })
+                .min_by_key(|&(_, t0)| t0)
+                .map(|(i, _)| i);
+
+            let decode_slots: Vec<usize> = slots
+                .iter()
+                .enumerate()
+                .filter_map(|(i, s)| match s {
+                    Some(seq) if seq.phase == SeqPhase::Decode => Some(i),
+                    _ => None,
+                })
+                .collect();
+
+            if prefill_slot.is_none() && decode_slots.is_empty() {
+                return Ok(());
+            }
+
+            if let Some(p_slot) = prefill_slot
+                && (decode_slots.is_empty() || decode_burst_remaining == 0)
+            {
+                for &d_slot in &decode_slots {
+                    if let Some(seq) = slots[d_slot].as_mut() {
+                        drain_inflight_draft(&mut st, seq)?;
+                    }
+                }
+                let has_other_decode = !decode_slots.is_empty();
+                step_prefill_chunk(&mut st, &mut slots, p_slot, has_other_decode, &mut scratch)?;
+                if has_other_decode {
+                    decode_burst_remaining = 2;
+                }
+            } else if !decode_slots.is_empty() {
+                decode_burst_remaining = decode_burst_remaining.saturating_sub(1);
+                let has_prefill = prefill_slot.is_some();
+                if decode_slots.len() == 1 {
+                    let d_slot = decode_slots[0];
+                    step_decode_c1(
+                        &mut st,
+                        &mut slots,
+                        d_slot,
+                        has_prefill,
+                        &req_rx,
+                        &mut pending_queue,
+                        &mut channel_closed,
+                        &mut scratch,
+                    )?;
+                } else {
+                    step_decode_batch(&mut st, &mut slots, &decode_slots, &mut scratch)?;
+                }
+            }
+            Ok(())
+        })();
+
+        match step_res {
+            Ok(()) => {}
+            Err(SchedulerError::Slot { slot, msg }) => {
+                eprintln!("ferrited serve: slot {slot} failed: {msg}");
+                if is_fatal_gpu_error(&msg) {
+                    fail_stop_gpu_fault(&mut slots, &mut pending_queue);
+                }
+                retire_failed_slot(&mut st, &mut slots, slot);
+            }
+            Err(SchedulerError::Global(msg)) => {
+                eprintln!("ferrited serve: step failed: {msg}");
+                if is_fatal_gpu_error(&msg) {
+                    fail_stop_gpu_fault(&mut slots, &mut pending_queue);
+                }
+                for s in 0..slots.len() {
+                    if slots[s].is_some() {
+                        retire_failed_slot(&mut st, &mut slots, s);
+                    }
+                }
             }
         }
     }
+
+    for s in 0..slots.len() {
+        if slots[s].is_some() {
+            retire_failed_slot(&mut st, &mut slots, s);
+        }
+    }
+    pending_queue.clear();
     watchdog.join().map_err(|_| "watchdog panicked".to_string())?
 }
 
@@ -5132,6 +6636,7 @@ mod tests {
             first_token: Some(42),
             df_kv: None,
             qsa_kv: None,
+            vram_pages: Vec::new(),
         }
     }
 
@@ -5247,6 +6752,7 @@ mod tests {
             first_token: None,
             df_kv: None,
             qsa_kv: None,
+            vram_pages: Vec::new(),
         };
         c2.store(mid);
         c2.set_active_kv(p.clone());
@@ -5840,5 +7346,326 @@ mod tests {
         ] {
             assert!(!is_fatal_gpu_error(benign), "expected non-fatal: {benign}");
         }
+    }
+
+    // ---- Ferrite v0.2 Wave C1: C=1..=4 continuous batching + paged KV ----
+
+    #[test]
+    fn serve_max_seqs_parses_env_and_clamps_1_to_4() {
+        // Pure parser checks (no global env races).
+        assert_eq!(serve_max_seqs_from_val(None), 4);
+        assert_eq!(serve_max_seqs_from_val(Some("")), 4);
+        assert_eq!(serve_max_seqs_from_val(Some("junk")), 4);
+        assert_eq!(serve_max_seqs_from_val(Some("0")), 1);
+        assert_eq!(serve_max_seqs_from_val(Some("1")), 1);
+        assert_eq!(serve_max_seqs_from_val(Some("2")), 2);
+        assert_eq!(serve_max_seqs_from_val(Some("3")), 3);
+        assert_eq!(serve_max_seqs_from_val(Some("4")), 4);
+        assert_eq!(serve_max_seqs_from_val(Some("8")), 4);
+        assert_eq!(serve_max_seqs_from_val(Some(" 2 ")), 2);
+
+        // Live env wrapper checks.
+        // SAFETY: only this test touches FERRITE_MAX_SEQS.
+        unsafe { std::env::remove_var("FERRITE_MAX_SEQS") };
+        assert_eq!(serve_max_seqs(), DEFAULT_SERVE_MAX_SEQS);
+        unsafe { std::env::set_var("FERRITE_MAX_SEQS", "3") };
+        assert_eq!(serve_max_seqs(), 3);
+        unsafe { std::env::set_var("FERRITE_MAX_SEQS", "12") };
+        assert_eq!(serve_max_seqs(), MAX_SERVE_SEQS);
+        unsafe { std::env::set_var("FERRITE_MAX_SEQS", "0") };
+        assert_eq!(serve_max_seqs(), 1);
+        unsafe { std::env::remove_var("FERRITE_MAX_SEQS") };
+    }
+
+    #[test]
+    fn batch_seqs_allowed_with_live_serve_up_to_4() {
+        for c in 1..=4usize {
+            let args = parse_args(&[
+                "--live-gpu".to_string(),
+                "--model".to_string(),
+                "/tmp/model.rad".to_string(),
+                "--batch-seqs".to_string(),
+                c.to_string(),
+            ])
+            .unwrap_or_else(|e| panic!("live serve --batch-seqs {c} must parse: {e}"));
+            assert!(args.live_gpu);
+            assert!(args.prompt.is_none());
+            assert!(args.batch_seqs_set);
+            assert_eq!(args.batch_seqs, c);
+        }
+        // Live serve caps --batch-seqs at 4.
+        assert!(parse_args(&[
+            "--live-gpu".to_string(),
+            "--model".to_string(),
+            "/tmp/model.rad".to_string(),
+            "--batch-seqs".to_string(),
+            "5".to_string(),
+        ])
+        .is_err());
+        // Dry-run serve still refuses --batch-seqs > 1.
+        assert!(parse_args(&[
+            "--dry-run".to_string(),
+            "--batch-seqs".to_string(),
+            "2".to_string(),
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn prefix_cache_lookup_best_paged_prefers_vram_and_falls_back_to_ram() {
+        use ferrite_kv::{KvDtype, PagedKvPool, QsaKvGeometry};
+
+        // Small 8-page pool (32 tokens total) so LRU eviction is easy to force.
+        let mut pool = PagedKvPool::new(QsaKvGeometry::qwen4_35b_a3b(KvDtype::I8), KvDtype::I8, 8, 64);
+        pool.ensure_seq_slot(0);
+        pool.ensure_seq_slot(1);
+
+        let p_short: Vec<u32> = (0..16).collect(); // 4 pages
+        let p_long: Vec<u32> = (0..24).collect(); // 6 pages
+        let mut query = p_long.clone();
+        query.extend_from_slice(&[999, 1000]);
+
+        // Slot 0 prefills `p_short` (4 pages), snapshots `vram_pages`, and frees into cached LRU.
+        pool.ensure_writable_range(0, 0, p_short.len()).unwrap();
+        pool.set_committed_len(0, p_short.len(), false).unwrap();
+        let short_vram_pages = pool.snapshot_page_gens(0, p_short.len().div_ceil(4)).unwrap();
+        pool.free_seq(0, true).unwrap();
+
+        let mut cache = PrefixCheckpointCache::with_kv_ram_budget(16, 10_000_000);
+        // Store a deeper Host-RAM-only checkpoint (`p_long`, 24 tokens) AND a
+        // valid VRAM-resident checkpoint (`p_short`, 16 tokens) with RAM backup too.
+        let mut pc_long_ram = ckpt_at(p_long.clone());
+        pc_long_ram.qsa_kv = Some(dummy_qsa_kv(p_long.len().div_ceil(4), 1024));
+        cache.store(pc_long_ram);
+
+        let mut pc_short_vram = ckpt_at(p_short.clone());
+        pc_short_vram.vram_pages = short_vram_pages.clone();
+        pc_short_vram.qsa_kv = Some(dummy_qsa_kv(p_short.len().div_ceil(4), 512));
+        cache.store(pc_short_vram);
+
+        // Must prefer valid VRAM-resident hit over RAM-only hit and move it to MRU (slots.len() - 1).
+        let hit1 = cache.lookup_best_paged(&query, &pool).expect("vram hit");
+        assert_eq!(
+            hit1,
+            PagedPrefixHit::Vram {
+                slot_idx: cache.slots.len() - 1,
+                hit_len: p_short.len(),
+            }
+        );
+
+        // Mid-prefill checkpoint (`first_token: None`) cannot satisfy exact full-prompt hit,
+        // but CAN satisfy strict prefix hit.
+        let mut mid_vram = ckpt_at(p_short.clone());
+        mid_vram.first_token = None;
+        mid_vram.vram_pages = short_vram_pages;
+        let mut cache_mid = PrefixCheckpointCache::new(8);
+        cache_mid.store(mid_vram);
+        assert_eq!(cache_mid.lookup_best_paged(&p_short, &pool), None);
+        assert_eq!(
+            cache_mid.lookup_best_paged(&query, &pool),
+            Some(PagedPrefixHit::Vram {
+                slot_idx: 0,
+                hit_len: p_short.len(),
+            })
+        );
+
+        // Now force eviction of all 8 pages via slot 1 so `short_vram_pages` generations invalidate.
+        pool.reset_seq(1, false).unwrap();
+        pool.ensure_writable_range(1, 0, 32).unwrap();
+        assert!(!pool.are_cached_pages_valid(&cache.slots.back().unwrap().vram_pages));
+
+        // After VRAM eviction, `lookup_best_paged` falls back to the longest Host-RAM hit (`p_long`).
+        let hit2 = cache.lookup_best_paged(&query, &pool).expect("ram fallback");
+        assert_eq!(
+            hit2,
+            PagedPrefixHit::Ram {
+                slot_idx: cache.slots.len() - 1,
+                hit_len: p_long.len(),
+            }
+        );
+    }
+
+    #[test]
+    fn verify_sequence_block_greedy_and_thinking_budget_at_nonzero_row_base() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+        let greedy_params = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            thinking_token_budget: 2,
+            max_tokens: 0,
+            seed: 1,
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut rng = 7u64;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+
+        // Simulate C=4 packed output (`block_len = 4`, 16 rows total) and verify each `bi = 0..4`.
+        let block_len = 4usize;
+        let mut out = vec![(0u32, 0.0f32); 4 * block_len];
+        for bi in 0..4 {
+            let base = bi * block_len;
+            let t0 = (bi as u32 + 1) * 100;
+            // Exact greedy: drafts match rows 0, 1, mismatch at row 2 -> k=2, n_commit=3.
+            out[base] = (t0 + 1, 5.0);
+            out[base + 1] = (t0 + 2, 5.0);
+            out[base + 2] = (t0 + 99, 5.0);
+            out[base + 3] = (t0 + 4, 5.0);
+            let block = [t0, t0 + 1, t0 + 2, t0 + 3];
+            let (k_acc, n_commit) = verify_sequence_block(
+                &block,
+                &out,
+                base,
+                false,
+                &greedy_params,
+                false,
+                &mut seen,
+                &mut rng,
+                open,
+                close,
+                false,
+                0,
+                16,
+                |_, _| {},
+                |_| None,
+                &mut cands_buf,
+                &mut dist_buf,
+                &mut emitted,
+            );
+            assert_eq!(k_acc, 2, "bi={bi}");
+            assert_eq!(n_commit, 3, "bi={bi}");
+            assert_eq!(emitted, vec![t0 + 1, t0 + 2, t0 + 99], "bi={bi}");
+        }
+
+        // Hard thinking_token_budget cap at non-zero `row_base = 2 * 4 = 8`:
+        // `in_think = true`, `think_tokens = 1`, `budget = 2`.
+        // Row 0 emits token 301 (`sim_think_tokens` becomes 2 == budget, matches draft[0] = 301),
+        // Row 1 MUST force `close` (151668); draft[1] = 302 != close -> stops at k=1, n_commit=2!
+        let row_base = 2 * block_len;
+        let block = [300u32, 301, 302, 303];
+        let (k_acc, n_commit) = verify_sequence_block(
+            &block,
+            &out,
+            row_base,
+            false,
+            &greedy_params,
+            false,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            1,
+            16,
+            |_, _| {},
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert_eq!(k_acc, 1);
+        assert_eq!(n_commit, 2);
+        assert_eq!(emitted, vec![301, 151668]);
+    }
+
+    #[test]
+    fn verify_sequence_block_sampling_smooth_ramp_at_nonzero_row_base() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+        let params = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 64,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            thinking_token_budget: 100,
+            max_tokens: 0,
+            seed: 123,
+        };
+        let block_len = 4usize;
+        let row_base = 3 * block_len; // bi = 3
+        let mut out = vec![(10u32, 10.0f32); 4 * block_len];
+        out[row_base] = (10, 12.0);
+        // At 99/100 of thinking budget on a sentence boundary (block[0] = 50 -> "done.\n"),
+        // smooth exit ramp boosts `close` (151668) massively above logit 12.0 so drafting `close`
+        // is accepted with near-1.0 probability and row_base offset is passed to `fill_topk`.
+        let block = [50u32, 151668, 20, 21];
+        let mut seen = std::collections::HashSet::new();
+        let mut rng = 999u64;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+        let mut queried_rows = Vec::new();
+        let (k_acc, n_commit) = verify_sequence_block(
+            &block,
+            &out,
+            row_base,
+            true,
+            &params,
+            false,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            99,
+            16,
+            |row, buf| {
+                queried_rows.push(row);
+                buf.clear();
+                if row == row_base {
+                    buf.push((10, 12.0));
+                    buf.push((151668, 10.0));
+                } else {
+                    // Reject draft[1] = 20 deterministically by giving only token 77.
+                    buf.push((77, 15.0));
+                }
+            },
+            |tid| if tid == 50 { Some("done.\n") } else { Some("word") },
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert_eq!(queried_rows, vec![row_base, row_base + 1]);
+        assert_eq!(k_acc, 1, "ramped </think> draft accepted at bi=3");
+        assert_eq!(n_commit, 2);
+        assert_eq!(emitted, vec![151668, 77]);
+    }
+
+    #[test]
+    fn kv_backpressure_admission_guards_tight_pool_without_idle_deadlock() {
+        use ferrite_kv::{KvDtype, PagedKvPool, QsaKvGeometry};
+
+        // 200-page pool (800 tokens).
+        let mut pool = PagedKvPool::new(QsaKvGeometry::qwen4_35b_a3b(KvDtype::I8), KvDtype::I8, 200, 64);
+        pool.ensure_seq_slot(0);
+        // Idle server admits even if needed_new_pages > available (no deadlock).
+        let needed_huge = estimate_needed_new_pages(800, 0); // 200 + 64 = 264 > 200
+        assert_eq!(needed_huge, 264);
+        assert!(can_admit_request(pool.n_pages_available(), needed_huge, false));
+
+        // Slot 0 consumes 120 pages (480 tokens) -> 80 pages available.
+        pool.ensure_writable_range(0, 0, 480).unwrap();
+        assert_eq!(pool.n_pages_available(), 80);
+
+        // Cold 200-token request needs 50 + 64 = 114 pages -> blocked by backpressure!
+        let needed_cold = estimate_needed_new_pages(200, 0);
+        assert_eq!(needed_cold, 114);
+        assert!(!can_admit_request(pool.n_pages_available(), needed_cold, true));
+
+        // Same 200-token request sharing 40 VRAM pages needs 10 + 64 = 74 <= 80 -> ADMITTED!
+        let needed_shared = estimate_needed_new_pages(200, 40);
+        assert_eq!(needed_shared, 74);
+        assert!(can_admit_request(pool.n_pages_available(), needed_shared, true));
+
+        // Once slot 0 finishes and releases pages, cold request is admitted immediately.
+        pool.free_seq(0, true).unwrap();
+        assert_eq!(pool.n_pages_available(), 200);
+        assert!(can_admit_request(pool.n_pages_available(), needed_cold, true));
     }
 }

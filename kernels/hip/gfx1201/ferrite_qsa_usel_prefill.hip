@@ -1403,3 +1403,589 @@ void ferrite_w92_attn_usel_fallback_pair_i8(
 
     w92_pair_epilogue_interleaved(qg_bf16, out_i8, out_scales, acc, l_i, tok, q_head, valid_row, h);
 }
+
+// ============================================================================
+// Wave 97 — Dynamic Paged Shared-Pool Union-Tiled Sparse QSA Prefill Kernels
+//
+// Translates logical page IDs in `utab` / `selected_pages` through
+// `page_table[slot, logical_pg]` into physical KV pool pages while preserving
+// exact logical causal masking (`usig`, `prow`, `w92_page_mask4`).
+// ============================================================================
+namespace {
+
+__device__ __forceinline__ void w92_pair_step_16keys_paged(
+    const int8_t* __restrict__ k_pages,
+    const float* __restrict__ k_scales,
+    const int8_t* __restrict__ v_pages,
+    const float* __restrict__ v_scales,
+    const uint32_t* __restrict__ pt,
+    uint32_t pt_stride,
+    uint32_t kv_head,
+    const int32_t (&blk_id)[4],
+    uint32_t my_mask,
+    float mul,
+    const w92_v8hf (&qf)[16],
+    w92_v8f (&acc)[16],
+    float& m_ref, float& l_i,
+    uint32_t c, uint32_t h
+) {
+    uint32_t safe_blk[4];
+    uint32_t valid_blks = 0u;
+    #pragma unroll
+    for (int b = 0; b < 4; ++b) {
+        const int32_t bid = __builtin_amdgcn_readfirstlane(blk_id[b]);
+        const bool ok_log = (bid >= 0) && (static_cast<uint32_t>(bid) < pt_stride);
+        const uint32_t phys = ok_log
+            ? __builtin_amdgcn_readfirstlane(pt[static_cast<uint32_t>(bid)])
+            : 0xFFFFFFFFu;
+        const bool ok = (phys != 0xFFFFFFFFu);
+        safe_blk[b] = ok ? phys : 0u;
+        if (ok) valid_blks |= (0xFu << (4 * b));
+    }
+    my_mask &= valid_blks;
+
+    const uint32_t k_pg = safe_blk[c >> 2u];
+    const uint64_t k_slot = (static_cast<uint64_t>(k_pg) * 2u + kv_head) * 4u + (c & 3u);
+    const int8_t* kptr = k_pages + k_slot * 256u;
+
+    const int ks_bits = static_cast<int>(__float_as_uint(k_scales[k_slot]));
+    const int vs_bits = static_cast<int>(__float_as_uint(v_scales[k_slot]));
+    float ks_s[16], vs_s[16];
+    #pragma unroll
+    for (int i = 0; i < 16; ++i) {
+        ks_s[i] = __uint_as_float(static_cast<uint32_t>(__builtin_amdgcn_readlane(ks_bits, i)));
+        vs_s[i] = __uint_as_float(static_cast<uint32_t>(__builtin_amdgcn_readlane(vs_bits, i)));
+    }
+
+    w92_v8f s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    uint2 k_pre0 = *reinterpret_cast<const uint2*>(kptr + 8u * h);
+    uint2 k_pre1 = *reinterpret_cast<const uint2*>(kptr + 16u + 8u * h);
+    #pragma unroll
+    for (int g = 0; g < 16; g += 2) {
+        uint2 k_nxt0 = make_uint2(0u, 0u);
+        uint2 k_nxt1 = make_uint2(0u, 0u);
+        if (g + 2 < 16) {
+            k_nxt0 = *reinterpret_cast<const uint2*>(kptr + static_cast<uint32_t>(16 * (g + 2)) + 8u * h);
+            k_nxt1 = *reinterpret_cast<const uint2*>(kptr + static_cast<uint32_t>(16 * (g + 3)) + 8u * h);
+        }
+        const w92_v8hf kb0 = w92_i8x8_to_v8hf(k_pre0);
+        const w92_v8hf kb1 = w92_i8x8_to_v8hf(k_pre1);
+        __builtin_amdgcn_sched_barrier(0);
+        s = w92_wmma_f16(kb0, qf[g + 0], s);
+        s = w92_wmma_f16(kb1, qf[g + 1], s);
+        if (g + 2 < 16) {
+            k_pre0 = k_nxt0;
+            k_pre1 = k_nxt1;
+        }
+    }
+
+    const uint32_t half_mask = (h == 0u) ? (my_mask & 0xFFu) : ((my_mask >> 8u) & 0xFFu);
+    float sc[8];
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const bool ok   = ((half_mask >> static_cast<uint32_t>(e)) & 1u) != 0u;
+        const float kse = ((h == 0u) ? ks_s[e] : ks_s[8 + e]) * mul;
+        sc[e] = ok ? (s[e] * kse) : -__builtin_inff();
+    }
+
+    float smax = sc[0];
+    #pragma unroll
+    for (int e = 1; e < 8; ++e) smax = fmaxf(smax, sc[e]);
+
+    if (w92_wave_any(smax > m_ref)) {
+        const float rmax  = fmaxf(smax, w92_dpp_xor16_f(smax));
+        const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
+        const float alpha = w92_ex2(m_ref - mnew);
+        #pragma unroll
+        for (int dt = 0; dt < 16; ++dt) {
+            #pragma unroll
+            for (int e = 0; e < 8; ++e) acc[dt][e] *= alpha;
+        }
+        l_i *= alpha;
+        m_ref = mnew;
+    }
+
+    float pv[8];
+    float lsum = 0.0f;
+    #pragma unroll
+    for (int e = 0; e < 8; ++e) {
+        const bool ok   = ((half_mask >> static_cast<uint32_t>(e)) & 1u) != 0u;
+        const float p   = ok ? w92_ex2(sc[e] - m_ref) : 0.0f;
+        const float vse = ((h == 0u) ? vs_s[e] : vs_s[8 + e]) * kW92VBoost;
+        lsum += p;
+        pv[e] = ok ? (p * vse) : 0.0f;
+    }
+    l_i += lsum;
+
+    const uint32_t pw0 = w92_pk_f16(pv[0], pv[1]);
+    const uint32_t pw1 = w92_pk_f16(pv[2], pv[3]);
+    const uint32_t pw2 = w92_pk_f16(pv[4], pv[5]);
+    const uint32_t pw3 = w92_pk_f16(pv[6], pv[7]);
+    const w92_v8hf pf = w92_mk_v8hf(make_uint2(pw0, pw1), make_uint2(pw2, pw3));
+
+    const uint32_t v_key = 8u * h + (c & 7u);
+    const uint32_t v_pg  = safe_blk[v_key >> 2u];
+    const int8_t* vptr = v_pages
+        + (((static_cast<uint64_t>(v_pg) * 2u + kv_head) * 4u + (v_key & 3u)) * 256u)
+        + ((c & 8u) ? 16u : 0u);
+
+    w92_v8s tr0 = w92_load_tr_b128(vptr);
+    w92_v8s tr1 = w92_load_tr_b128(vptr + 32u);
+    #pragma unroll
+    for (int p = 0; p < 8; ++p) {
+        const w92_v8s tr_cur = (p & 1) ? tr1 : tr0;
+        if (p + 2 < 8) {
+            if (p & 1) tr1 = w92_load_tr_b128(vptr + 32u * static_cast<uint32_t>(p + 2));
+            else       tr0 = w92_load_tr_b128(vptr + 32u * static_cast<uint32_t>(p + 2));
+        }
+        w92_v8hf vf_even, vf_odd;
+        w92_unpack_vtr_i8(tr_cur, vf_even, vf_odd);
+        acc[2 * p + 0] = w92_wmma_f16(vf_even, pf, acc[2 * p + 0]);
+        acc[2 * p + 1] = w92_wmma_f16(vf_odd,  pf, acc[2 * p + 1]);
+    }
+}
+
+} // namespace
+
+// 6a: Paged 8-wave cooperative GQA-8 union-tiled sparse QSA prefill.
+extern "C" __global__ __launch_bounds__(256, 4)
+void ferrite_w97_attn_usel_gqa8_i8_paged(
+    const uint16_t* __restrict__ q_bf16,           // [T, 16, 256] bf16
+    const uint16_t* __restrict__ qg_bf16,          // [T, 16, 512] bf16 (gate at +256)
+    const int8_t* __restrict__ k_pages,            // [pool_pages, 2, 4, 256] i8
+    const float* __restrict__ k_scales,            // [pool_pages, 2, 4] f32
+    const int8_t* __restrict__ v_pages,            // [pool_pages, 2, 4, 256] i8
+    const float* __restrict__ v_scales,            // [pool_pages, 2, 4] f32
+    const int32_t* __restrict__ utab,              // [tiles, upitch] i32
+    const uint16_t* __restrict__ usig,             // [tiles, upitch] u16
+    const int32_t* __restrict__ ucnt,              // [tiles] i32
+    const int32_t* __restrict__ fb,                // [tiles] i32
+    const uint32_t* __restrict__ prow,             // [T] u32
+    int8_t* __restrict__ out_i8,                   // [T, 16, 256] i8
+    float* __restrict__ out_scales,                // [T, 16, 2] f32
+    float attn_scale,                              // 1 / sqrt(256) = 0.0625
+    uint32_t t_total,
+    uint32_t upitch,
+    const uint32_t* __restrict__ page_table,       // [carved_ns, pt_stride]
+    const StepControlSlot* __restrict__ ctrl,      // slot map in ctrl->flags
+    uint32_t pt_stride
+) {
+    const uint32_t kv_head = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t g       = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    if (__builtin_amdgcn_readfirstlane(fb[g]) != 0) return;
+
+    const uint32_t slot_id = __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, 0u));
+    const uint32_t* __restrict__ pt = page_table + static_cast<uint64_t>(slot_id) * pt_stride;
+
+    const uint32_t tid  = threadIdx.x;
+    const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
+    const uint32_t lane = tid & 31u;
+    const uint32_t c    = lane & 15u;
+    const uint32_t h    = lane >> 4u;
+
+    const uint32_t bit0 = wave * 2u;
+    const uint32_t bit1 = bit0 + 1u;
+    const uint32_t r0   = g * 16u + bit0;
+    const uint32_t r1   = r0 + 1u;
+    const bool     has0 = (r0 < t_total);
+    const bool     has1 = (r1 < t_total);
+
+    const uint32_t qi        = c >> 3u;
+    const uint32_t hi        = c & 7u;
+    const uint32_t q_head    = kv_head * 8u + hi;
+    const uint32_t tok       = (qi == 0u) ? r0 : r1;
+    const bool     valid_row = (qi == 0u) ? has0 : has1;
+
+    const uint16_t* qp = q_bf16 + (static_cast<uint64_t>(valid_row ? tok : 0u) * 16u + q_head) * 256u;
+
+    w92_v8f acc[16];
+    const w92_v8f zero_v8f = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        acc[dt] = zero_v8f;
+    }
+    float m_ref = -3.0e38f;
+    float l_i   = 0.0f;
+
+    __shared__ W92UselGqa8Smem smem;
+
+    const uint32_t uc     = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(ucnt[g]));
+    const uint32_t np     = uc & (kW92UselHidden - 1u);
+    const uint32_t ntiles = (np + 3u) >> 2u;
+
+    if (ntiles > 0u) {
+        const uint32_t pr0  = has0 ? __builtin_amdgcn_readfirstlane(static_cast<int>(prow[r0]))
+                                   : (0xffffu | (4u << 16u));
+        const uint32_t pr1  = has1 ? __builtin_amdgcn_readfirstlane(static_cast<int>(prow[r1]))
+                                   : (0xffffu | (4u << 16u));
+        const uint32_t pu0  = pr0 & 0xffffu;
+        const uint32_t pcm0 = (1u << (pr0 >> 16u)) - 1u;
+        const uint32_t pu1  = pr1 & 0xffffu;
+        const uint32_t pcm1 = (1u << (pr1 >> 16u)) - 1u;
+
+        const int32_t*  bt = utab + static_cast<uint64_t>(g) * upitch;
+        const uint16_t* sg = usig + static_cast<uint64_t>(g) * upitch;
+        const float mul = attn_scale * kW92Log2E;
+
+        const uint32_t k_key   = tid >> 4u;
+        const uint32_t k_ch    = tid & 15u;
+        const uint32_t k_pgi   = k_key >> 2u;
+        const uint32_t k_slot  = k_key & 3u;
+
+        const uint32_t tr_grp  = tid >> 3u;
+        const uint32_t vj      = tid & 7u;
+        const uint32_t v_kg    = tr_grp & 1u;
+        const uint32_t v_dc    = tr_grp >> 1u;
+        const uint32_t v_key   = v_kg * 8u + vj;
+        const uint32_t v_pgi   = v_key >> 2u;
+        const uint32_t v_slot  = v_key & 3u;
+
+        #pragma unroll 1
+        for (uint32_t ti = 0u; ti < ntiles; ++ti) {
+            const uint32_t p_base = ti * 4u;
+            const uint4 ent4 = *reinterpret_cast<const uint4*>(bt + p_base);
+
+            const uint32_t lpg0 = __builtin_amdgcn_readfirstlane(ent4.x & kW92UselPageMask);
+            const uint32_t lpg1 = __builtin_amdgcn_readfirstlane(ent4.y & kW92UselPageMask);
+            const uint32_t lpg2 = __builtin_amdgcn_readfirstlane(ent4.z & kW92UselPageMask);
+            const uint32_t lpg3 = __builtin_amdgcn_readfirstlane(ent4.w & kW92UselPageMask);
+
+            const uint32_t raw0 = (lpg0 < pt_stride) ? __builtin_amdgcn_readfirstlane(pt[lpg0]) : 0xFFFFFFFFu;
+            const uint32_t raw1 = (lpg1 < pt_stride) ? __builtin_amdgcn_readfirstlane(pt[lpg1]) : 0xFFFFFFFFu;
+            const uint32_t raw2 = (lpg2 < pt_stride) ? __builtin_amdgcn_readfirstlane(pt[lpg2]) : 0xFFFFFFFFu;
+            const uint32_t raw3 = (lpg3 < pt_stride) ? __builtin_amdgcn_readfirstlane(pt[lpg3]) : 0xFFFFFFFFu;
+
+            const uint32_t phys0 = (raw0 != 0xFFFFFFFFu) ? raw0 : 0u;
+            const uint32_t phys1 = (raw1 != 0xFFFFFFFFu) ? raw1 : 0u;
+            const uint32_t phys2 = (raw2 != 0xFFFFFFFFu) ? raw2 : 0u;
+            const uint32_t phys3 = (raw3 != 0xFFFFFFFFu) ? raw3 : 0u;
+
+            const uint32_t valid_blks =
+                ((raw0 != 0xFFFFFFFFu) ? 0x000Fu : 0u) |
+                ((raw1 != 0xFFFFFFFFu) ? 0x00F0u : 0u) |
+                ((raw2 != 0xFFFFFFFFu) ? 0x0F00u : 0u) |
+                ((raw3 != 0xFFFFFFFFu) ? 0xF000u : 0u);
+
+            auto pick_ent = [&](uint32_t pgi) -> uint32_t {
+                return (pgi == 0u) ? ent4.x : (pgi == 1u) ? ent4.y : (pgi == 2u) ? ent4.z : ent4.w;
+            };
+            auto pick_phys = [&](uint32_t pgi) -> uint32_t {
+                return (pgi == 0u) ? phys0 : (pgi == 1u) ? phys1 : (pgi == 2u) ? phys2 : phys3;
+            };
+
+            const uint32_t k_ent    = pick_ent(k_pgi);
+            const uint32_t k_unseen = k_ent >> kW92UselPageBits;
+            const uint32_t k_pg     = pick_phys(k_pgi);
+            const bool     k_seen   = ((k_slot + k_unseen) < 4u) && (((valid_blks >> k_key) & 1u) != 0u);
+            w92_v8hf kf0 = {0, 0, 0, 0, 0, 0, 0, 0};
+            w92_v8hf kf1 = {0, 0, 0, 0, 0, 0, 0, 0};
+            if (k_seen) {
+                const uint64_t k_off =
+                    ((static_cast<uint64_t>(k_pg) * 2u + kv_head) * 4u + k_slot) * 256u + k_ch * 16u;
+                const uint4 kraw = *reinterpret_cast<const uint4*>(k_pages + k_off);
+                kf0 = w92_i8x8_to_v8hf(make_uint2(kraw.x, kraw.y));
+                kf1 = w92_i8x8_to_v8hf(make_uint2(kraw.z, kraw.w));
+            }
+            *reinterpret_cast<w92_v8hf*>(&smem.kv.sK[k_key][k_ch * 16u + 0u]) = kf0;
+            *reinterpret_cast<w92_v8hf*>(&smem.kv.sK[k_key][k_ch * 16u + 8u]) = kf1;
+            __builtin_amdgcn_sched_barrier(0);
+
+            const uint32_t v_pg  = pick_phys(v_pgi);
+            const uint64_t v_off =
+                ((static_cast<uint64_t>(v_pg) * 2u + kv_head) * 4u + v_slot) * 256u + v_dc * 16u;
+            const w92_v8s vtr = w92_load_tr_b128(v_pages + v_off);
+            w92_v8hf vf_even, vf_odd;
+            w92_unpack_vtr_i8(vtr, vf_even, vf_odd);
+            {
+                const uint32_t e0 = v_kg ? ent4.z : ent4.x;
+                const uint32_t e1 = v_kg ? ent4.w : ent4.y;
+                const uint32_t u0 = e0 >> kW92UselPageBits;
+                const uint32_t u1 = e1 >> kW92UselPageBits;
+                const uint32_t m0 = (u0 < 3u) ? 0xFFFFFFFFu : 0x0000FFFFu;
+                const uint32_t m1 = (u0 == 0u) ? 0xFFFFFFFFu : ((u0 == 1u) ? 0x0000FFFFu : 0u);
+                const uint32_t m2 = (u1 < 3u) ? 0xFFFFFFFFu : 0x0000FFFFu;
+                const uint32_t m3 = (u1 == 0u) ? 0xFFFFFFFFu : ((u1 == 1u) ? 0x0000FFFFu : 0u);
+                uint4 ve = __builtin_bit_cast(uint4, vf_even);
+                uint4 vo = __builtin_bit_cast(uint4, vf_odd);
+                ve.x &= m0; ve.y &= m1; ve.z &= m2; ve.w &= m3;
+                vo.x &= m0; vo.y &= m1; vo.z &= m2; vo.w &= m3;
+                *reinterpret_cast<uint4*>(&smem.kv.sV[v_dc * 16u + vj * 2u + 0u][v_kg * 8u]) = ve;
+                *reinterpret_cast<uint4*>(&smem.kv.sV[v_dc * 16u + vj * 2u + 1u][v_kg * 8u]) = vo;
+            }
+
+            if (tid < 16u) {
+                const uint32_t s_pgi    = tid >> 2u;
+                const uint32_t s_ent    = pick_ent(s_pgi);
+                const uint32_t s_unseen = s_ent >> kW92UselPageBits;
+                const uint32_t s_pg     = pick_phys(s_pgi);
+                const uint32_t s_slot   = tid & 3u;
+                const bool     s_seen   = ((s_slot + s_unseen) < 4u) && (((valid_blks >> tid) & 1u) != 0u);
+                float ks = 0.0f, vs = 0.0f;
+                if (s_seen) {
+                    const uint64_t sc_off = (static_cast<uint64_t>(s_pg) * 2u + kv_head) * 4u + s_slot;
+                    ks = k_scales[sc_off] * mul;
+                    vs = v_scales[sc_off] * kW92VBoost;
+                }
+                smem.kv.s_kscale[tid] = ks;
+                smem.kv.s_vscale[tid] = vs;
+            }
+
+            w92_lds_barrier();
+
+            const uint2 s2  = *reinterpret_cast<const uint2*>(sg + p_base);
+            const uint32_t sg0 = s2.x & 0xFFFFu;
+            const uint32_t sg1 = s2.x >> 16u;
+            const uint32_t sg2 = s2.y & 0xFFFFu;
+            const uint32_t sg3 = s2.y >> 16u;
+
+            uint32_t m0 = 0u;
+            if (has0) {
+                if ((sg0 >> bit0) & 1u) m0 |= ((p_base + 0u == pu0) ? pcm0 : 0xFu) << 0u;
+                if ((sg1 >> bit0) & 1u) m0 |= ((p_base + 1u == pu0) ? pcm0 : 0xFu) << 4u;
+                if ((sg2 >> bit0) & 1u) m0 |= ((p_base + 2u == pu0) ? pcm0 : 0xFu) << 8u;
+                if ((sg3 >> bit0) & 1u) m0 |= ((p_base + 3u == pu0) ? pcm0 : 0xFu) << 12u;
+            }
+            uint32_t m1 = 0u;
+            if (has1) {
+                if ((sg0 >> bit1) & 1u) m1 |= ((p_base + 0u == pu1) ? pcm1 : 0xFu) << 0u;
+                if ((sg1 >> bit1) & 1u) m1 |= ((p_base + 1u == pu1) ? pcm1 : 0xFu) << 4u;
+                if ((sg2 >> bit1) & 1u) m1 |= ((p_base + 2u == pu1) ? pcm1 : 0xFu) << 8u;
+                if ((sg3 >> bit1) & 1u) m1 |= ((p_base + 3u == pu1) ? pcm1 : 0xFu) << 12u;
+            }
+            const uint32_t my_mask = ((qi == 0u) ? m0 : m1) & valid_blks;
+
+            if (w92_wave_any(my_mask != 0u)) {
+                w92_v8f s = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+                const uint16_t* krow = &smem.kv.sK[c][8u * h];
+                #pragma unroll
+                for (int gk = 0; gk < 16; ++gk) {
+                    const uint4 w = *reinterpret_cast<const uint4*>(krow + 16u * static_cast<uint32_t>(gk));
+                    const w92_v8hf kb = w92_mk_v8hf(make_uint2(w.x, w.y), make_uint2(w.z, w.w));
+                    uint4 qu = make_uint4(0u, 0u, 0u, 0u);
+                    if (valid_row) {
+                        qu = *reinterpret_cast<const uint4*>(qp + static_cast<uint32_t>(16 * gk) + 8u * h);
+                    }
+                    const w92_v8hf qf_g = w92_mk_v8hf(
+                        make_uint2(w92_from_bf16w(qu.x), w92_from_bf16w(qu.y)),
+                        make_uint2(w92_from_bf16w(qu.z), w92_from_bf16w(qu.w)));
+                    __builtin_amdgcn_sched_barrier(0);
+                    s = w92_wmma_f16(kb, qf_g, s);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+
+                const uint32_t half_mask = (h == 0u) ? (my_mask & 0xFFu) : ((my_mask >> 8u) & 0xFFu);
+                float sc[8];
+                #pragma unroll
+                for (int e = 0; e < 8; ++e) {
+                    const bool ok = ((half_mask >> static_cast<uint32_t>(e)) & 1u) != 0u;
+                    const float kse = smem.kv.s_kscale[8u * h + static_cast<uint32_t>(e)];
+                    sc[e] = ok ? (s[e] * kse) : -__builtin_inff();
+                }
+
+                float smax = sc[0];
+                #pragma unroll
+                for (int e = 1; e < 8; ++e) smax = fmaxf(smax, sc[e]);
+
+                if (w92_wave_any(smax > m_ref)) {
+                    const float rmax  = fmaxf(smax, w92_dpp_xor16_f(smax));
+                    const float mnew  = fmaxf(fmaxf(m_ref, rmax), -3.0e38f);
+                    const float alpha = w92_ex2(m_ref - mnew);
+                    #pragma unroll
+                    for (int dt = 0; dt < 16; ++dt) {
+                        #pragma unroll
+                        for (int e = 0; e < 8; ++e) acc[dt][e] *= alpha;
+                    }
+                    l_i *= alpha;
+                    m_ref = mnew;
+                }
+
+                uint32_t pw[4];
+                float lsum = 0.0f;
+                #pragma unroll
+                for (int ep = 0; ep < 4; ++ep) {
+                    const int e0 = 2 * ep + 0;
+                    const int e1 = 2 * ep + 1;
+                    const bool ok0  = ((half_mask >> static_cast<uint32_t>(e0)) & 1u) != 0u;
+                    const bool ok1  = ((half_mask >> static_cast<uint32_t>(e1)) & 1u) != 0u;
+                    const float p0  = ok0 ? w92_ex2(sc[e0] - m_ref) : 0.0f;
+                    const float p1  = ok1 ? w92_ex2(sc[e1] - m_ref) : 0.0f;
+                    const float vs0 = smem.kv.s_vscale[8u * h + static_cast<uint32_t>(e0)];
+                    const float vs1 = smem.kv.s_vscale[8u * h + static_cast<uint32_t>(e1)];
+                    lsum += p0 + p1;
+                    pw[ep] = w92_pk_f16(ok0 ? (p0 * vs0) : 0.0f, ok1 ? (p1 * vs1) : 0.0f);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+                l_i += lsum;
+
+                const w92_v8hf pf = w92_mk_v8hf(make_uint2(pw[0], pw[1]), make_uint2(pw[2], pw[3]));
+
+                const uint16_t* vbase = &smem.kv.sV[c][8u * h];
+                #pragma unroll
+                for (int dt = 0; dt < 16; ++dt) {
+                    const uint4 w = *reinterpret_cast<const uint4*>(
+                        vbase + static_cast<uint32_t>(dt) * 16u * 24u);
+                    const w92_v8hf vb = w92_mk_v8hf(make_uint2(w.x, w.y), make_uint2(w.z, w.w));
+                    __builtin_amdgcn_sched_barrier(0);
+                    acc[dt] = w92_wmma_f16(vb, pf, acc[dt]);
+                    __builtin_amdgcn_sched_barrier(0);
+                }
+            }
+
+            w92_lds_barrier();
+        }
+    }
+
+    w92_usel_epilogue_seq(qg_bf16, out_i8, out_scales, smem, acc, l_i, tid, tok, q_head, valid_row, h);
+}
+
+// 6b: Paged guarded BQ=2 pair-WMMA fallback for union-tiled sparse QSA prefill.
+extern "C" __global__ __launch_bounds__(32)
+void ferrite_w97_attn_usel_fallback_pair_i8_paged(
+    const uint16_t* __restrict__ q_bf16,           // [T, 16, 256] bf16
+    const uint16_t* __restrict__ qg_bf16,          // [T, 16, 512] bf16 (gate at +256)
+    const int8_t* __restrict__ k_pages,            // [pool_pages, 2, 4, 256] i8
+    const float* __restrict__ k_scales,            // [pool_pages, 2, 4] f32
+    const int8_t* __restrict__ v_pages,            // [pool_pages, 2, 4, 256] i8
+    const float* __restrict__ v_scales,            // [pool_pages, 2, 4] f32
+    const int32_t* __restrict__ selected_pages,    // [T, 512] i32
+    const uint32_t* __restrict__ num_sel_pages,    // [T] u32
+    const uint32_t* __restrict__ positions,        // [T] u32
+    const int32_t* __restrict__ fb,                // [tiles] i32
+    int8_t* __restrict__ out_i8,                   // [T, 16, 256] i8
+    float* __restrict__ out_scales,                // [T, 16, 2] f32
+    float attn_scale,                              // 1 / sqrt(256) = 0.0625
+    uint32_t t_total,                              // total query tokens T
+    const uint32_t* __restrict__ page_table,       // [carved_ns, pt_stride]
+    const StepControlSlot* __restrict__ ctrl,      // slot map in ctrl->flags
+    uint32_t pt_stride
+) {
+    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    if (__builtin_amdgcn_readfirstlane(fb[tok_group >> 3u]) == 0) return;
+
+    const uint32_t lane    = threadIdx.x & 31u;
+    const uint32_t c       = lane & 15u;
+    const uint32_t h       = lane >> 4u;
+    const uint32_t kv_head = __builtin_amdgcn_readfirstlane(blockIdx.x);
+    const uint32_t r0      = tok_group * 2u;
+    const uint32_t r1      = r0 + 1u;
+    if (r0 >= t_total) return;
+
+    const uint32_t slot = __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, 0u));
+    const uint32_t* __restrict__ pt = page_table + static_cast<uint64_t>(slot) * pt_stride;
+
+    const bool has1 = (r1 < t_total);
+    const uint32_t raw_n0 = __builtin_amdgcn_readfirstlane(num_sel_pages[r0]);
+    const uint32_t raw_n1 = has1 ? __builtin_amdgcn_readfirstlane(num_sel_pages[r1]) : 0u;
+    const int n0 = static_cast<int>((raw_n0 < 512u) ? raw_n0 : 512u);
+    const int n1 = static_cast<int>((raw_n1 < 512u) ? raw_n1 : 512u);
+
+    const uint32_t pos0       = __builtin_amdgcn_readfirstlane(positions[r0]);
+    const uint32_t pos1       = has1 ? __builtin_amdgcn_readfirstlane(positions[r1]) : 0u;
+    const uint32_t max_pg0    = pos0 >> 2u;
+    const uint32_t tail_mask0 = (2u << (pos0 & 3u)) - 1u;
+    const uint32_t max_pg1    = has1 ? (pos1 >> 2u) : 0u;
+    const uint32_t tail_mask1 = has1 ? ((2u << (pos1 & 3u)) - 1u) : 0u;
+
+    const uint32_t qi        = c >> 3u;
+    const uint32_t hi        = c & 7u;
+    const uint32_t q_head    = kv_head * 8u + hi;
+    const uint32_t tok       = (qi == 0u) ? r0 : (has1 ? r1 : r0);
+    const bool     valid_row = (qi == 0u) ? true : has1;
+
+    w92_v8hf qf[16];
+    {
+        const uint16_t* qp = q_bf16 + (static_cast<uint64_t>(tok) * 16u + q_head) * 256u;
+        #pragma unroll
+        for (int t = 0; t < 16; ++t) {
+            const uint4 u = *reinterpret_cast<const uint4*>(
+                qp + static_cast<uint32_t>(16 * t) + 8u * h);
+            qf[t] = w92_mk_v8hf(
+                make_uint2(w92_from_bf16w(u.x), w92_from_bf16w(u.y)),
+                make_uint2(w92_from_bf16w(u.z), w92_from_bf16w(u.w)));
+        }
+    }
+
+    w92_v8f acc[16];
+    const w92_v8f zero_v8f = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+    #pragma unroll
+    for (int dt = 0; dt < 16; ++dt) {
+        acc[dt] = zero_v8f;
+    }
+    float m_ref = -3.0e38f;
+    float l_i   = 0.0f;
+
+    if (n0 > 0 || n1 > 0) {
+        const int32_t* bt0 = selected_pages + static_cast<uint64_t>(r0) * 512u;
+        const int32_t* bt1 = has1 ? (selected_pages + static_cast<uint64_t>(r1) * 512u) : bt0;
+        const float mul = attn_scale * kW92Log2E;
+
+        int i0 = 0, i1 = 0;
+        int base0 = 0, base1 = 0;
+        int w0 = (static_cast<int>(lane) < n0) ? bt0[lane] : -1;
+        int w1 = (static_cast<int>(lane) < n1) ? bt1[lane] : -2;
+        while (i0 < n0 || i1 < n1) {
+            if (i0 - base0 >= 16 && i0 < n0) {
+                base0 = i0;
+                w0 = (base0 + static_cast<int>(lane) < n0) ? bt0[base0 + static_cast<int>(lane)] : -1;
+            }
+            if (i1 - base1 >= 16 && i1 < n1) {
+                base1 = i1;
+                w1 = (base1 + static_cast<int>(lane) < n1) ? bt1[base1 + static_cast<int>(lane)] : -2;
+            }
+            int32_t blk_id[4];
+            uint32_t m0 = 0u, m1 = 0u;
+            #pragma unroll
+            for (int b = 0; b < 4; ++b) {
+                if (i0 < n0 && i1 < n1) {
+                    const int off0 = i0 - base0;
+                    const int off1 = i1 - base1;
+                    const int32_t p0 = __builtin_amdgcn_readlane(w0, off0);
+                    const int32_t p1 = __builtin_amdgcn_readlane(w1, off1);
+                    if (p0 == p1) {
+                        blk_id[b] = p0;
+                        m0 |= w92_page_mask4(p0, max_pg0, tail_mask0) << (4 * b);
+                        m1 |= w92_page_mask4(p1, max_pg1, tail_mask1) << (4 * b);
+                        ++i0;
+                        ++i1;
+                    } else {
+                        const uint32_t hit1 = __builtin_amdgcn_ballot_w32(
+                            static_cast<int>(lane) > off1 && (base1 + static_cast<int>(lane)) < n1 && w1 == p0);
+                        const uint32_t hit0 = __builtin_amdgcn_ballot_w32(
+                            static_cast<int>(lane) > off0 && (base0 + static_cast<int>(lane)) < n0 && w0 == p1);
+                        const int d1 = hit1 ? (__builtin_ctz(hit1) - off1) : 64;
+                        const int d0 = hit0 ? (__builtin_ctz(hit0) - off0) : 64;
+                        if ((d1 < 64 && d1 <= d0) || (d1 == 64 && d0 == 64 && i0 > i1)) {
+                            blk_id[b] = p1;
+                            m1 |= w92_page_mask4(p1, max_pg1, tail_mask1) << (4 * b);
+                            ++i1;
+                        } else {
+                            blk_id[b] = p0;
+                            m0 |= w92_page_mask4(p0, max_pg0, tail_mask0) << (4 * b);
+                            ++i0;
+                        }
+                    }
+                } else if (i0 < n0) {
+                    const int32_t p0 = __builtin_amdgcn_readlane(w0, i0 - base0);
+                    blk_id[b] = p0;
+                    m0 |= w92_page_mask4(p0, max_pg0, tail_mask0) << (4 * b);
+                    ++i0;
+                } else if (i1 < n1) {
+                    const int32_t p1 = __builtin_amdgcn_readlane(w1, i1 - base1);
+                    blk_id[b] = p1;
+                    m1 |= w92_page_mask4(p1, max_pg1, tail_mask1) << (4 * b);
+                    ++i1;
+                } else {
+                    blk_id[b] = blk_id[0];
+                }
+            }
+            const uint32_t my_mask = (qi == 0u) ? m0 : m1;
+            w92_pair_step_16keys_paged(
+                k_pages, k_scales, v_pages, v_scales, pt, pt_stride, kv_head,
+                blk_id, my_mask, mul,
+                qf, acc, m_ref, l_i, c, h
+            );
+        }
+    }
+
+    w92_pair_epilogue_interleaved(qg_bf16, out_i8, out_scales, acc, l_i, tok, q_head, valid_row, h);
+}

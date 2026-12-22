@@ -658,6 +658,87 @@ pub enum RuntimeError {
 /// DFlash2 bonus keeps one token per row per step, so 64 rows is generous.
 const SAMPLED_TOKEN_CAPACITY: usize = 64;
 
+/// Wave 97 / v0.2: maximum token rows handled by the on-GPU LM-head top-64
+/// reducer (`C = 4` sequences x `block_len = 8` = 32 rows).
+const LM_TOPK_MAX_ROWS: usize = 32;
+
+/// Wave 97 / v0.2: normalize the `seq_slot` component of [`ExactGraphKey`].
+/// In `paged_qsa_mode` with `spec_anchor_mode == true`, every stateful kernel
+/// reads its physical slot dynamically from `StepControlSlot::flags`, so ONE
+/// AQL `PassTape` / HIP graph serves all active slot subsets (`0u32`).
+/// For non-spec `C = 1` prefill in `paged_qsa_mode`, keep `active_slot0` so
+/// direct GDN/PLE prefill pointers address that physical slot.
+#[inline]
+const fn exact_graph_key_seq_slot(
+    paged_qsa_mode: bool,
+    spec_anchor_mode: bool,
+    active_slot0: u32,
+    seq_slot: u32,
+) -> u32 {
+    if paged_qsa_mode {
+        if spec_anchor_mode {
+            0
+        } else {
+            active_slot0
+        }
+    } else {
+        seq_slot
+    }
+}
+
+/// Wave 97 / v0.2: sort, deduplicate, and coalesce logical indices into
+/// contiguous `(start, len)` runs for minimal H2D page-table updates.
+fn coalesce_contiguous_indices(indices: &mut [usize]) -> Vec<(usize, usize)> {
+    if indices.is_empty() {
+        return Vec::new();
+    }
+    indices.sort_unstable();
+    let mut runs = Vec::new();
+    let mut start = indices[0];
+    let mut len = 1usize;
+    let mut prev = indices[0];
+    for &idx in &indices[1..] {
+        if idx == prev {
+            continue;
+        }
+        if idx == prev + 1 {
+            len += 1;
+        } else {
+            runs.push((start, len));
+            start = idx;
+            len = 1;
+        }
+        prev = idx;
+    }
+    runs.push((start, len));
+    runs
+}
+
+/// Wave 97 / v0.2: coalesce consecutive ascending physical page IDs while
+/// preserving their logical backup order: each entry is
+/// `(start_phys_page, run_len, backup_page_offset)`.
+fn coalesce_physical_page_runs(phys_pages: &[u32]) -> Vec<(u32, usize, usize)> {
+    if phys_pages.is_empty() {
+        return Vec::new();
+    }
+    let mut runs = Vec::new();
+    let mut run_start_phys = phys_pages[0];
+    let mut run_len = 1usize;
+    let mut backup_off = 0usize;
+    for (i, &pg) in phys_pages.iter().enumerate().skip(1) {
+        if pg == run_start_phys.wrapping_add(run_len as u32) {
+            run_len += 1;
+        } else {
+            runs.push((run_start_phys, run_len, backup_off));
+            run_start_phys = pg;
+            run_len = 1;
+            backup_off = i;
+        }
+    }
+    runs.push((run_start_phys, run_len, backup_off));
+    runs
+}
+
 /// Wave 78B: a host-RAM snapshot of the three persistent recurrent planes
 /// (`gdn_state_all` + `gdn_conv_state_all` + `ple_conv_hist_bf16`) captured
 /// by [`Gfx1201LiveBackend::save_recurrent_checkpoint`] at a prompt-prefix
@@ -805,7 +886,7 @@ fn prealloc_host_buffers(
     let n_chunks = cfg.vocab_size.div_ceil(LM_HEAD_CHUNK_WORDS as usize);
     let partial_bytes = (max_batch * n_chunks * std::mem::size_of::<f32>()).max(64);
     let argmax_bytes = (max_batch * std::mem::size_of::<f32>()).max(64);
-    let topk_bytes = 8 * 64 * std::mem::size_of::<f32>();
+    let topk_bytes = LM_TOPK_MAX_ROWS * 64 * std::mem::size_of::<f32>();
     let ple_bytes = (max_batch * ple_exact::PLE_EMBED_DIM * std::mem::size_of::<u16>()).max(64);
     let (_, _, _, _, qsa_bytes) = qsa_staging_layout(max_batch);
     PreallocHostBuffers {
@@ -1096,7 +1177,11 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w91_router_topk8_wmma_fused_buildgrp"
         | "ferrite_w92_qsa_select_merge_top512"
         | "ferrite_w92_usel_build_g16"
-        | "ferrite_w92_attn_usel_gqa8_i8" => 256,
+        | "ferrite_w92_attn_usel_gqa8_i8"
+        // Wave 97 / v0.2: shared dynamic paged QSA + batched spec PLE (256 threads).
+        | "ferrite_w97_spec_restore_ple_slots"
+        | "ferrite_w97_ple_conv_inject_bf16_spec_batched"
+        | "ferrite_w97_attn_usel_gqa8_i8_paged" => 256,
         "ferrite_wmma_moe_i8_16x16x16"
         | "ferrite_wmma_fp8_gemm_64cu"
         | "ferrite_wmma_moe_trellis_u4_i8"
@@ -1135,9 +1220,20 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w92_qsa_score_pages_bf16_wmma_m64"
         | "ferrite_w92_pk_moe_u4_lowt"
         | "ferrite_w92_moe_dotrun_gate_up"
-        | "ferrite_w92_moe_dotrun_down" => 128,
+        | "ferrite_w92_moe_dotrun_down"
+        // Wave 97 / v0.2: shared dynamic paged QSA indexer & 4-wave attention (128 threads).
+        | "ferrite_w97_qsa_index_bkey_update_paged_bf16"
+        | "ferrite_w97_qsa_score_pages_paged_bf16_wmma"
+        | "ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q"
+        | "ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64"
+        | "ferrite_w97_attn_qsa_splitkv4_i8_paged"
+        | "ferrite_w97_attn_qsa_pair_splitkv_i8_paged"
+        | "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged" => 128,
         "ferrite_w83_attn_qsa_pair_splitkv_combine" => 64,
-        "ferrite_w86_hc_enter_broadcast_bf16" => 32,
+        "ferrite_w86_hc_enter_broadcast_bf16"
+        | "ferrite_w97_attn_qsa_exact_i8_paged"
+        | "ferrite_w97_attn_qsa_pair_i8_lds_paged"
+        | "ferrite_w97_attn_usel_fallback_pair_i8_paged" => 32,
         _ => 32,
     }
 }
@@ -2034,7 +2130,11 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w91_router_topk8_wmma_fused_buildgrp"
         | "ferrite_w92_qsa_select_merge_top512"
         | "ferrite_w92_usel_build_g16"
-        | "ferrite_w92_attn_usel_gqa8_i8" => 256,
+        | "ferrite_w92_attn_usel_gqa8_i8"
+        // Wave 97 / v0.2: shared dynamic paged QSA + batched spec PLE (256 threads).
+        | "ferrite_w97_spec_restore_ple_slots"
+        | "ferrite_w97_ple_conv_inject_bf16_spec_batched"
+        | "ferrite_w97_attn_usel_gqa8_i8_paged" => 256,
         // Block 128: the exact TrellisU4 down + the Wave 26B grouped-M16
         // TrellisU4 pair.
         "ferrite_moe_trellis_u4_down_exact_i8"
@@ -2099,7 +2199,15 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w81_gdn_wy_kkt_c64"
         | "ferrite_qsa_index_bkey_update_bf16"
         | "ferrite_w92_qsa_score_pages_bf16_wmma_lds_q"
-        | "ferrite_w92_qsa_score_pages_bf16_wmma_m64" => 128,
+        | "ferrite_w92_qsa_score_pages_bf16_wmma_m64"
+        // Wave 97 / v0.2: shared dynamic paged QSA indexer & 4-wave attention (128 threads).
+        | "ferrite_w97_qsa_index_bkey_update_paged_bf16"
+        | "ferrite_w97_qsa_score_pages_paged_bf16_wmma"
+        | "ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q"
+        | "ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64"
+        | "ferrite_w97_attn_qsa_splitkv4_i8_paged"
+        | "ferrite_w97_attn_qsa_pair_splitkv_i8_paged"
+        | "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged" => 128,
         // Block 512: the Wave 40A fused HC down+up read (grid (T, 49),
         // sixteen Wave32 warps like ferrite_hc_up_mix_quant_i8).
         "ferrite_hc_down_up_fused_fp8_i8" => 512,
@@ -2111,7 +2219,10 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         "ferrite_qknorm_rope_kv_store_exact_i8_multiseq"
         | "ferrite_ple_conv_inject_bf16_multiseq" => 256,
         "ferrite_w83_attn_qsa_pair_splitkv_combine" => 64,
-        "ferrite_w86_hc_enter_broadcast_bf16" => 32,
+        "ferrite_w86_hc_enter_broadcast_bf16"
+        | "ferrite_w97_attn_qsa_exact_i8_paged"
+        | "ferrite_w97_attn_qsa_pair_i8_lds_paged"
+        | "ferrite_w97_attn_usel_fallback_pair_i8_paged" => 32,
         // Block 32: the Wave32 pair set (conv, recurrent, gated norm,
         // attention, per-token residual writes) + the Wave 30B multiseq
         // companions (conv, attention, batched gated norm).
@@ -2628,7 +2739,7 @@ pub(crate) fn exact_dispatch_geometry(
             }
         }
         PlanPhase::ExactQsaQkNormRopeKv => {
-            if per_seq {
+            if per_seq && step.kernel == "ferrite_qknorm_rope_kv_store_exact_i8_multiseq" {
                 [1, QSA_NORM_TASKS as c_uint, n_seqs as c_uint]
             } else {
                 [slots, QSA_NORM_TASKS as c_uint, 1]
@@ -2636,23 +2747,40 @@ pub(crate) fn exact_dispatch_geometry(
         }
         PlanPhase::ExactQsaKvOnlyNormStore => [slots, QSA_NORM_KV_HEADS as c_uint, 1],
         PlanPhase::ExactQsaIdxKeyOnly => {
-            let gx = if t_tokens >= 16 {
-                cliff_pad(slots.div_ceil(4) + 1, 4)
+            if step.kernel == "ferrite_w97_qsa_index_bkey_update_paged_bf16" {
+                let c = n_seqs.max(1);
+                let tok_per_seq = (t_tokens / c).max(1);
+                let gx = if c == 1 && tok_per_seq >= 16 {
+                    cliff_pad((tok_per_seq as c_uint).div_ceil(4) + 1, 4)
+                } else {
+                    1
+                };
+                [gx, c as c_uint, 1]
             } else {
-                1
-            };
-            [gx, 1, 1]
+                let gx = if t_tokens >= 16 {
+                    cliff_pad(slots.div_ceil(4) + 1, 4)
+                } else {
+                    1
+                };
+                [gx, 1, 1]
+            }
         }
         PlanPhase::ExactQsaAttn => {
-            if per_seq {
+            if per_seq && step.kernel == "ferrite_attn_qsa_exact_i8_multiseq" {
                 [16, 1, n_seqs as c_uint]
-            } else if step.kernel == "ferrite_w81_attn_qsa_pair_i8"
-                || step.kernel == "ferrite_w88_attn_qsa_pair_i8_lds"
-            {
+            } else if matches!(
+                step.kernel,
+                "ferrite_w81_attn_qsa_pair_i8"
+                    | "ferrite_w88_attn_qsa_pair_i8_lds"
+                    | "ferrite_w97_attn_qsa_pair_i8_lds_paged"
+            ) {
                 [2, cliff_pad(slots.div_ceil(2), 2), 1]
-            } else if step.kernel == "ferrite_w81_attn_qsa_exact_gqa8_i8"
-                || step.kernel == "ferrite_w81_attn_qsa_exact_gqa8_wmma_i8"
-            {
+            } else if matches!(
+                step.kernel,
+                "ferrite_w81_attn_qsa_exact_gqa8_i8"
+                    | "ferrite_w81_attn_qsa_exact_gqa8_wmma_i8"
+                    | "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged"
+            ) {
                 [2, slots, 1]
             } else {
                 [16, slots, 1]
@@ -2811,8 +2939,8 @@ pub(crate) fn exact_dispatch_geometry(
         // (chain mode), ONE sequence per launch z = 1 (Wave 29A
         // replication) or grid.z = n_seqs (Wave 30B multiseq).
         PlanPhase::ExactPleConvInject => {
-            if per_seq {
-                [1, (PLE_HN as u64 / 256) as c_uint, n_seqs as c_uint]
+            if per_seq || step.kernel == "ferrite_w97_ple_conv_inject_bf16_spec_batched" {
+                [1, (PLE_HN as u64 / 256) as c_uint, n_seqs.max(1) as c_uint]
             } else {
                 [1, (PLE_HN as u64 / 256) as c_uint, 1]
             }
@@ -3490,14 +3618,25 @@ pub(crate) fn pack_exact_args(
                     .count() as u64;
                 let hist_el = 3 * off.conv_ch;
                 let state_stride_el = n_v as u64 * 128 * 128;
-                let parallel = ctx.spec_block > 0;
+                let paged = scratch.shared_qsa_pool;
+                let parallel = paged || ctx.spec_block > 0;
                 let row0 = if parallel { 0u64 } else { tok };
-                let hist_seq = if ctx.n_seqs > 1 { tok } else { ctx.state_seq as u64 };
-                let hist = p(&scratch.gdn_conv_state_all)
-                    + (gdn_idx * carved_ns + hist_seq) * hist_stride;
+                let hist = if paged {
+                    // Wave 97: w90/w71 decode `slot = ferrite_ctrl_slot_id(ctrl, blockIdx.z)`
+                    // and offset persistent conv_hist / conv_snap / state / state_snaps by `slot`.
+                    p(&scratch.gdn_conv_state_all) + gdn_idx * carved_ns * hist_stride
+                } else {
+                    let hist_seq = if ctx.n_seqs > 1 { tok } else { ctx.state_seq as u64 };
+                    p(&scratch.gdn_conv_state_all)
+                        + (gdn_idx * carved_ns + hist_seq) * hist_stride
+                };
                 let conv_snaps = ctx.spec.map_or(0u64, |s| {
-                    let seq_region = if parallel { seq / DF_BLOCK as u64 } else { state_seq };
-                    s.gdn_conv_snaps + seq_region * s.conv_region + gdn_idx * hist_el * 2
+                    if paged {
+                        s.gdn_conv_snaps + gdn_idx * hist_el * 2
+                    } else {
+                        let seq_region = if ctx.spec_block > 0 { seq / DF_BLOCK as u64 } else { state_seq };
+                        s.gdn_conv_snaps + seq_region * s.conv_region + gdn_idx * hist_el * 2
+                    }
                 });
                 let state = if parallel {
                     p(&scratch.gdn_state_all) + gdn_idx * carved_ns * state_stride
@@ -3505,7 +3644,13 @@ pub(crate) fn pack_exact_args(
                     p(&scratch.gdn_state_all) + (gdn_idx * carved_ns + state_seq) * state_stride
                 };
                 let ab = p(&scratch.gdn_ab_f32) + row0 * 2 * n_v as u64 * 4;
-                let t_block = if parallel { ctx.spec_block as u64 } else { t as u64 };
+                let t_block = if ctx.spec_block > 0 {
+                    ctx.spec_block as u64
+                } else if paged {
+                    (t / ctx.n_seqs.max(1)).max(1) as u64
+                } else {
+                    t as u64
+                };
                 let conv_snap_seq_stride = ctx.spec.map_or(0u64, |s| s.conv_region / 2);
                 let a_log = p(&scratch.gdn_a_log_f32) + gdn_idx * n_v as u64 * 4;
                 let dt_bias = p(&scratch.gdn_dt_bias_f32) + gdn_idx * n_v as u64 * 4;
@@ -3519,7 +3664,19 @@ pub(crate) fn pack_exact_args(
                     s.gdn_state_snaps + gdn_idx * state_stride_el * state_snap_el_bytes
                 });
                 let snap_t_stride_el = n_gdn * state_stride_el;
-                let seq_snap_stride = t_block.saturating_sub(1) * n_gdn * state_stride_el;
+                let seq_snap_stride = if paged {
+                    // Fixed carved per-slot stride matches `enable_dflash2_spec`,
+                    // `restore_spec_state_slots`, and `flush_gdn_snap_slot` across
+                    // dynamic `block_len` changes (1..=DF_BLOCK).
+                    (DF_BLOCK as u64 - 1) * n_gdn * state_stride_el
+                } else {
+                    t_block.saturating_sub(1) * n_gdn * state_stride_el
+                };
+                let x_seq_stride = if paged {
+                    t_block * off.qkv_width
+                } else {
+                    DF_BLOCK as u64 * off.qkv_width
+                };
                 args.push(ctx.control_dev);
                 args.push(p(&scratch.qkv_bf16) + row0 * qkv_row);
                 args.push(g.ssm_conv1d);
@@ -3528,7 +3685,7 @@ pub(crate) fn pack_exact_args(
                 args.push(conv_snaps);
                 args.push((n_gdn * hist_el) as u64); // conv_snap_stride_el
                 args.push(off.qkv_width as u64); // x_row_stride
-                args.push(DF_BLOCK as u64 * off.qkv_width); // x_seq_stride
+                args.push(x_seq_stride); // x_seq_stride
                 if matches!(
                     step.kernel,
                     "ferrite_w71_gdn_conv_recurrent_norm_gate_had_spec"
@@ -3874,7 +4031,7 @@ pub(crate) fn pack_exact_args(
             let pages = scratch.qsa_pages.max(1) as u64;
             let page_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
             let scale_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
-            if ctx.n_seqs > 1 {
+            if ctx.n_seqs > 1 && !scratch.shared_qsa_pool {
                 // Wave 30B: ONE multiseq launch (grid.z = n_seqs). UNOFFSET
                 // row planes + the LAYER pool base (the kernel adds
                 // seq * pool_row BYTES / seq * scale_row f32 ELEMENTS).
@@ -3911,10 +4068,13 @@ pub(crate) fn pack_exact_args(
                 args.push(if ctx.spec_block > 0 { DF_BLOCK as u64 } else { 1 });
                 args.push(ctx.cfg.rope_theta); // Wave 78A: on-the-fly RoPE theta
             } else {
-                // Wave 29A: chain mode — the pool slot follows `state_seq`
-                // (one chain prefill per sequence stores into its OWN KV
-                // pool slot); the row planes stay at the chain base.
-                let pool = (qsa_idx as u64) * carved_ns + state_seq;
+                // Wave 29A / Wave 97: chain mode (or shared paged QSA pool with
+                // `ns_qsa = 1` where `qsa_slot_to_page` carries physical pages).
+                let pool = if scratch.shared_qsa_pool {
+                    qsa_idx as u64
+                } else {
+                    (qsa_idx as u64) * carved_ns + state_seq
+                };
                 args.push(p(&scratch.qkv_bf16) + seq * qg_row); // qg_bf16 [T, 16, 512] interleaved
                 args.push(p(&scratch.qsa_k_bf16) + seq * kv_row);
                 args.push(p(&scratch.qsa_v_bf16) + seq * kv_row);
@@ -3943,7 +4103,11 @@ pub(crate) fn pack_exact_args(
             let pages = scratch.qsa_pages.max(1) as u64;
             let page_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
             let scale_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
-            let pool = (qsa_idx as u64) * carved_ns + state_seq;
+            let pool = if scratch.shared_qsa_pool {
+                qsa_idx as u64
+            } else {
+                (qsa_idx as u64) * carved_ns + state_seq
+            };
             args.push(p(&scratch.qkv_bf16) + seq * qg_row);
             args.push(p(&scratch.qsa_k_bf16) + seq * kv_row);
             args.push(p(&scratch.qsa_v_bf16) + seq * kv_row);
@@ -3968,22 +4132,55 @@ pub(crate) fn pack_exact_args(
             let l = layer.expect("QSA layer");
             let qsa_w = l.qsa.expect("QSA block");
             let qsa_idx = (step.layer.unwrap() / 4) as u64;
-            let slot_idx = qsa_idx * carved_ns + state_seq;
             let max_pages = scratch.qsa_pages.max(1) as u32;
-            let tail_k_dev = p(&scratch.qsa_idx_tail_k_all) + slot_idx * (16 * 128 * 2);
-            let blk_k_dev =
-                p(&scratch.qsa_idx_blk_k_all) + slot_idx * (max_pages as u64) * (128 * 2);
-            args.push(p(&scratch.qsa_idx_qk_bf16));
-            args.push(qsa_w.qsa_k_norm);
-            args.push(p(&scratch.qsa_rope_cos));
-            args.push(p(&scratch.qsa_rope_sin));
-            args.push(p(&scratch.qsa_positions) + seq * 4);
-            args.push(tail_k_dev);
-            args.push(blk_k_dev);
-            args.push(t as u32);
-            args.push(max_pages);
-            args.push(ctx.cfg.rope_theta);
-            args.push(EXACT_EPS);
+            if step.kernel == "ferrite_w97_qsa_index_bkey_update_paged_bf16" {
+                let c = ctx.n_seqs.max(1);
+                let tok_per_seq = (t / c).max(1) as u32;
+                let tail_k_all_dev =
+                    p(&scratch.qsa_idx_tail_k_all) + qsa_idx * carved_ns * (16 * 128 * 2);
+                let blk_k_dev = p(&scratch.qsa_idx_blk_k_all)
+                    + (if scratch.shared_qsa_pool {
+                        qsa_idx
+                    } else {
+                        qsa_idx * carved_ns + state_seq
+                    }) * (max_pages as u64)
+                        * (128 * 2);
+                args.push(p(&scratch.qsa_idx_qk_bf16));
+                args.push(qsa_w.qsa_k_norm);
+                args.push(p(&scratch.qsa_rope_cos));
+                args.push(p(&scratch.qsa_rope_sin));
+                args.push(p(&scratch.qsa_positions));
+                args.push(tail_k_all_dev);
+                args.push(blk_k_dev);
+                args.push(p(&scratch.qsa_page_table_dev));
+                args.push(ctx.control_dev);
+                args.push(max_pages);
+                args.push(tok_per_seq);
+                args.push(max_pages);
+                args.push(ctx.cfg.rope_theta);
+                args.push(EXACT_EPS);
+            } else {
+                let slot_idx = qsa_idx * carved_ns + state_seq;
+                let tail_k_dev = p(&scratch.qsa_idx_tail_k_all) + slot_idx * (16 * 128 * 2);
+                let blk_k_dev = p(&scratch.qsa_idx_blk_k_all)
+                    + (if scratch.shared_qsa_pool {
+                        qsa_idx
+                    } else {
+                        slot_idx
+                    }) * (max_pages as u64)
+                        * (128 * 2);
+                args.push(p(&scratch.qsa_idx_qk_bf16));
+                args.push(qsa_w.qsa_k_norm);
+                args.push(p(&scratch.qsa_rope_cos));
+                args.push(p(&scratch.qsa_rope_sin));
+                args.push(p(&scratch.qsa_positions) + seq * 4);
+                args.push(tail_k_dev);
+                args.push(blk_k_dev);
+                args.push(t as u32);
+                args.push(max_pages);
+                args.push(ctx.cfg.rope_theta);
+                args.push(EXACT_EPS);
+            }
         }
         PlanPhase::ExactQsaAttn => {
             let qsa_idx = step.layer.unwrap() / 4;
@@ -3993,7 +4190,51 @@ pub(crate) fn pack_exact_args(
             let pages = scratch.qsa_pages.max(1) as u64;
             let page_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
             let scale_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
-            if ctx.n_seqs > 1 {
+            if matches!(
+                step.kernel,
+                "ferrite_w97_attn_qsa_exact_i8_paged"
+                    | "ferrite_w97_attn_qsa_splitkv4_i8_paged"
+                    | "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged"
+                    | "ferrite_w97_attn_qsa_pair_i8_lds_paged"
+            ) {
+                let pool = if scratch.shared_qsa_pool {
+                    qsa_idx as u64
+                } else {
+                    (qsa_idx as u64) * carved_ns + state_seq
+                };
+                let pt_dev = p(&scratch.qsa_page_table_dev);
+                let pt_stride = pages as u32;
+                let tok_per_seq = if ctx.spec_block > 0 {
+                    ctx.spec_block
+                } else {
+                    (t / ctx.n_seqs.max(1)).max(1) as u32
+                };
+                args.push(p(&scratch.qsa_q_normed_bf16) + seq * qn_row);
+                args.push(p(&scratch.qkv_bf16) + seq * qg_row);
+                args.push(p(&scratch.qsa_k_pages_all) + pool * page_layer);
+                args.push(p(&scratch.qsa_k_scales_all) + pool * scale_layer);
+                args.push(p(&scratch.qsa_v_pages_all) + pool * page_layer);
+                args.push(p(&scratch.qsa_v_scales_all) + pool * scale_layer);
+                args.push(p(&scratch.qsa_selected_pages) + seq * sel_stride);
+                args.push(p(&scratch.qsa_num_sel_pages) + seq * 4);
+                args.push(p(&scratch.qsa_positions) + seq * 4);
+                args.push(p(&scratch.norm_i8) + seq * norm_row);
+                args.push(p(&scratch.norm_scales) + seq * scale_row);
+                args.push(EXACT_ATTN_SCALE);
+                if step.kernel == "ferrite_w97_attn_qsa_pair_i8_lds_paged" {
+                    args.push(t as u32);
+                }
+                args.push(pt_dev);
+                args.push(ctx.control_dev);
+                args.push(pt_stride);
+                if matches!(
+                    step.kernel,
+                    "ferrite_w97_attn_qsa_exact_i8_paged"
+                        | "ferrite_w97_attn_qsa_splitkv4_i8_paged"
+                ) {
+                    args.push(tok_per_seq);
+                }
+            } else if ctx.n_seqs > 1 {
                 // Wave 30B: ONE multiseq launch (grid.z = n_seqs); UNOFFSET
                 // bases + the kernel's seq strides (out_i8 = norm_i8,
                 // out_scales = norm_scales rows).
@@ -4713,7 +4954,23 @@ pub(crate) fn pack_exact_args(
             let ple = bindings.ple.expect("PLE weight bindings on the seam");
             let ple_hist_stride = (ple_exact::PLE_HIST as u64) * (PLE_HN as u64) * 2;
             let ple_row = (PLE_HN as u64) * 2;
-            if ctx.n_seqs > 1 {
+            if step.kernel == "ferrite_w97_ple_conv_inject_bf16_spec_batched" {
+                let hist_row_el = (ple_exact::PLE_HIST as u64) * (PLE_HN as u64);
+                let tok_per_seq = if ctx.spec_block > 0 {
+                    ctx.spec_block as u64
+                } else {
+                    (t / ctx.n_seqs.max(1)).max(1) as u64
+                };
+                args.push(p(&scratch.ple_gv_bf16));
+                args.push(p(&scratch.ple_gvn_bf16));
+                args.push(ple.conv_w);
+                args.push(p(&scratch.ple_conv_hist_bf16));
+                args.push(ctx.spec.map_or(0u64, |s| s.ple_conv_pre));
+                args.push(p(&scratch.hc_stream));
+                args.push(ctx.control_dev);
+                args.push(hist_row_el);
+                args.push(tok_per_seq);
+            } else if ctx.n_seqs > 1 {
                 let hist_row_el = (ple_exact::PLE_HIST as u64) * (PLE_HN as u64);
                 args.push(p(&scratch.ple_gv_bf16));
                 args.push(p(&scratch.ple_gvn_bf16));
@@ -4891,10 +5148,14 @@ fn is_qsa_indexer_kernel(kernel: &str) -> bool {
         "ferrite_qsa_qk_proj_bf16_wmma"
             | "ferrite_w83_qsa_qk_proj_bf16_wmma_t64"
             | "ferrite_qsa_index_bkey_update_bf16"
+            | "ferrite_w97_qsa_index_bkey_update_paged_bf16"
             | "ferrite_qsa_index_qnorm_rope_bf16"
             | "ferrite_qsa_score_pages_bf16_wmma"
             | "ferrite_w92_qsa_score_pages_bf16_wmma_lds_q"
             | "ferrite_w92_qsa_score_pages_bf16_wmma_m64"
+            | "ferrite_w97_qsa_score_pages_paged_bf16_wmma"
+            | "ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q"
+            | "ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64"
             | "ferrite_qsa_select_top512"
             | "ferrite_w83_qsa_select_top512_local"
             | "ferrite_w83_qsa_select_top512_merge"
@@ -5031,7 +5292,11 @@ fn apply_aql_concurrency(steps: &mut Vec<RecordedExactStep>) {
                         ) {
                             s.barrier = false;
                             qk_proj.push(s);
-                        } else if s.kernel == "ferrite_qsa_index_bkey_update_bf16" {
+                        } else if matches!(
+                            s.kernel,
+                            "ferrite_qsa_index_bkey_update_bf16"
+                                | "ferrite_w97_qsa_index_bkey_update_paged_bf16"
+                        ) {
                             bkey.push(s);
                         } else if is_qsa_indexer_kernel(s.kernel) {
                             idx_sel.push(s);
@@ -5391,18 +5656,18 @@ pub struct Gfx1201LiveBackend {
     /// Wave 87: pre-allocated pinned host readback buffer for on-GPU greedy
     /// LM-head argmax token ids (`max_batch` i32).
     host_argmax_ids: PinnedHost,
-    /// Wave 88: pre-allocated pinned host readback buffer for on-GPU top-64
-    /// LM-head logits (`8 * 64` f32 = 2048 B).
+    /// Wave 88 / Wave 97: pre-allocated pinned host readback buffer for on-GPU
+    /// top-64 LM-head logits (`32 * 64` f32 = 8192 B, covering `C=4 x block_len=8`).
     host_topk_logits: PinnedHost,
-    /// Wave 88: pre-allocated pinned host readback buffer for on-GPU top-64
-    /// LM-head token ids (`8 * 64` i32 = 2048 B).
+    /// Wave 88 / Wave 97: pre-allocated pinned host readback buffer for on-GPU
+    /// top-64 LM-head token ids (`32 * 64` i32 = 8192 B).
     host_topk_ids: PinnedHost,
     /// Wave 87: `true` when `host_partial_{logits,ids}` already hold the last
     /// step's stage-1 partials; `false` when `lm_argmax_gpu` skipped the
     /// 496 KiB partial D2H (lazy-populated by `lm_head_topk_from_last_step`).
     host_partials_synced: Cell<bool>,
-    /// Wave 88: `true` when `host_topk_{logits,ids}` already hold the last
-    /// step's top-64 sorted candidates (`k <= 64`, `batch_tokens <= 8`).
+    /// Wave 88 / Wave 97: `true` when `host_topk_{logits,ids}` already hold the
+    /// last step's top-64 sorted candidates (`k <= 64`, `batch_tokens <= 32`).
     host_topk_synced: Cell<bool>,
     /// Wave 87: batch width `T` of the most recent LM head execution.
     last_lm_batch_t: usize,
@@ -5553,8 +5818,9 @@ pub struct Gfx1201LiveBackend {
     /// Wave 92: prestaged `(positions, step_ctrl, queue_h2d)` tuple to skip
     /// redundant `qsa_upload_planes` & `push_exact_control` in steady state.
     prestaged_qsa_ctrl: Option<(Vec<u32>, StepControlSlot, bool)>,
-    /// Wave 92: backend state snapshot matching `prestaged_qsa_ctrl`.
-    prestaged_ctrl_snapshot: Option<(usize, [i32; 4], bool, bool, bool, u64)>,
+    /// Wave 92 / Wave 97: backend state snapshot matching `prestaged_qsa_ctrl`
+    /// (`(batch_seqs, active_slots, gdn_src_slots, spec_on, spec_anchor_mode, zero_copy_gdn_restore, steps)`).
+    prestaged_ctrl_snapshot: Option<(usize, [u32; 4], [i32; 4], bool, bool, bool, u64)>,
     /// Wave 92: direct HSA AQL `OwnedAqlPassTape` dispatch toggle (`FERRITE_AQL_TAPE=1`).
     aql_tape_enabled: bool,
     /// Wave 92: buffer-disjoint concurrent AQL packet scheduling toggle (`FERRITE_AQL_CONCURRENT != "0"`).
@@ -5664,6 +5930,21 @@ pub struct Gfx1201LiveBackend {
     /// / PLE conv history slot ([`set_seq_slot`](Self::set_seq_slot));
     /// 0 = the shared single-sequence behaviour.
     seq_slot: u32,
+    /// Wave 97 / v0.2: true when constructed via
+    /// [`new_with_bindings_exact_paged`](Self::new_with_bindings_exact_paged)
+    /// (shared `ns_qsa = 1` physical QSA KV pool + device `qsa_page_table_dev`).
+    paged_qsa_mode: bool,
+    /// Wave 97 / v0.2: active physical slot map `[0..batch_seqs]` packed into
+    /// `StepControlSlot::flags` (`FERRITE_CTRL_FLAG_SLOT_MAP`) for `C=1..=4`
+    /// compacted continuous batching.
+    active_slots: [u32; 4],
+    /// Wave 97 / v0.2: host mirror of `qsa_page_table_dev` (`[n_seqs][pool_pages]`,
+    /// unmapped entries = `u32::MAX`) for O(1) `qsa_slot_to_page` staging and
+    /// coalesced page-table H2D updates.
+    host_page_tables: Vec<Vec<u32>>,
+    /// Wave 97 / v0.2: pinned host mirror (`[n_seqs * pool_pages] u32`) for
+    /// zero-sync async H2D page-table updates on `self.stream`.
+    host_pt_staging: Option<PinnedHost>,
     steps: u64,
 }
 
@@ -5809,6 +6090,10 @@ impl Gfx1201LiveBackend {
             gdn_fast_mid: gdn_fast_mid_default(),
             batch_seqs: 1,
             seq_slot: 0,
+            paged_qsa_mode: false,
+            active_slots: [0, 1, 2, 3],
+            host_page_tables: Vec::new(),
+            host_pt_staging: None,
             steps: 0,
         })
     }
@@ -6099,6 +6384,10 @@ impl Gfx1201LiveBackend {
             gdn_fast_mid: gdn_fast_mid_default(),
             batch_seqs: 1,
             seq_slot: 0,
+            paged_qsa_mode: false,
+            active_slots: [0, 1, 2, 3],
+            host_page_tables: Vec::new(),
+            host_pt_staging: None,
             steps: 0,
         })
     }
@@ -6654,14 +6943,21 @@ impl Gfx1201LiveBackend {
         }
         self.qsa_upload_planes(positions)?;
         let batched = self.batch_seqs > 1;
-        let ctrl_batch = if self.spec.is_some() && self.spec_anchor_mode {
+        let ctrl_batch = if self.paged_qsa_mode {
+            let c = self.batch_seqs.clamp(1, 4);
+            (batch_tokens / c).max(1)
+        } else if self.spec.is_some() && self.spec_anchor_mode {
             DF_BLOCK.min(batch_tokens)
         } else if batched {
             1
         } else {
             batch_tokens
         };
-        let ctrl_pos_n = if batched && self.spec.is_none() { 1 } else { 4 };
+        let ctrl_pos_n = if batched && self.spec.is_none() && !self.paged_qsa_mode {
+            1
+        } else {
+            4
+        };
         self.push_exact_control(
             step_ctrl,
             ctrl_batch,
@@ -6670,6 +6966,7 @@ impl Gfx1201LiveBackend {
         self.prestaged_qsa_ctrl = Some((positions.to_vec(), step_ctrl, true));
         self.prestaged_ctrl_snapshot = Some((
             self.batch_seqs,
+            self.active_slots,
             self.gdn_src_slots,
             self.spec.is_some(),
             self.spec_anchor_mode,
@@ -6783,7 +7080,11 @@ impl Gfx1201LiveBackend {
         if n == 0 || k == 0 {
             return;
         }
-        if self.host_topk_synced.get() && k <= 64 && slot < self.last_lm_batch_t && slot < 8 {
+        if self.host_topk_synced.get()
+            && k <= 64
+            && slot < self.last_lm_batch_t
+            && slot < LM_TOPK_MAX_ROWS
+        {
             let base = slot * 64;
             let logits = unsafe {
                 std::slice::from_raw_parts(self.host_topk_logits.as_ptr().cast::<f32>().add(base), 64)
@@ -7484,6 +7785,236 @@ impl Gfx1201LiveBackend {
             )));
         }
         self.seq_slot = slot;
+        if self.paged_qsa_mode {
+            self.active_slots[0] = slot;
+        }
+        self.prestaged_qsa_ctrl = None;
+        self.prestaged_ctrl_snapshot = None;
+        Ok(())
+    }
+
+    /// Wave 97 / v0.2 — whether this backend uses the shared dynamic paged
+    /// QSA KV pool (`ns_qsa = 1` + `qsa_page_table_dev`).
+    #[must_use]
+    pub const fn is_paged_qsa(&self) -> bool {
+        self.paged_qsa_mode
+    }
+
+    /// Wave 97 / v0.2 — physical page capacity of the shared QSA KV pool
+    /// (`0` if exact scratch is not carved).
+    #[must_use]
+    pub fn qsa_pool_pages(&self) -> usize {
+        self.exact_scratch
+            .as_ref()
+            .map_or(0, |e| e.qsa_pool_pages)
+    }
+
+    /// Wave 97 / v0.2 — currently active physical slot IDs (`len == batch_seqs.clamp(1, 4)`).
+    #[must_use]
+    pub fn active_slots(&self) -> &[u32] {
+        let c = self.batch_seqs.clamp(1, 4);
+        &self.active_slots[..c]
+    }
+
+    /// Wave 97 / v0.2 — bind the compacted active physical slot list (`1..=min(n_seqs, 4)`)
+    /// for the next continuous-batching step or single-slot prefill chunk.
+    /// Validates bounds and distinctness, updates `batch_seqs`, `seq_slot = slots[0]`,
+    /// and `active_slots[..slots.len()]`, and invalidates any prestaged step inputs.
+    pub fn set_active_slots(&mut self, slots: &[u32]) -> Result<(), RuntimeError> {
+        let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+        let carved = exact.n_seqs.max(1);
+        let max_c = carved.min(4);
+        if slots.is_empty() || slots.len() > max_c {
+            return Err(RuntimeError::Backend(format!(
+                "set_active_slots: len {} outside 1..={max_c} (carved n_seqs={carved})",
+                slots.len()
+            )));
+        }
+        if slots.len() > self.max_batch {
+            return Err(RuntimeError::BatchTooLarge {
+                batch: slots.len(),
+                max_batch: self.max_batch,
+            });
+        }
+        let mut seen_mask = 0u32;
+        for &s in slots {
+            if (s as usize) >= carved {
+                return Err(RuntimeError::Backend(format!(
+                    "set_active_slots: slot {s} outside carved range 0..{}",
+                    carved - 1
+                )));
+            }
+            let bit = 1u32 << s;
+            if (seen_mask & bit) != 0 {
+                return Err(RuntimeError::Backend(format!(
+                    "set_active_slots: duplicate slot {s} in {slots:?}"
+                )));
+            }
+            seen_mask |= bit;
+        }
+        self.batch_seqs = slots.len();
+        self.seq_slot = slots[0];
+        for (i, &s) in slots.iter().enumerate() {
+            self.active_slots[i] = s;
+        }
+        self.prestaged_qsa_ctrl = None;
+        self.prestaged_ctrl_snapshot = None;
+        Ok(())
+    }
+
+    /// Wave 97 / v0.2 — upload a prefix of logical-to-physical QSA page-table
+    /// entries for physical `slot` into `qsa_page_table_dev`. Uses a startup
+    /// pinned host mirror so async H2D on `self.stream` never reads from the
+    /// caller's stack slice and avoids host synchronization stalls.
+    pub fn upload_page_table_slot(
+        &mut self,
+        slot: usize,
+        pages: &[u32],
+    ) -> Result<(), RuntimeError> {
+        if !self.paged_qsa_mode {
+            return Err(RuntimeError::Backend(
+                "upload_page_table_slot requires new_with_bindings_exact_paged".to_owned(),
+            ));
+        }
+        let (pt_dev, carved, pool_pages) = {
+            let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+            (
+                self.arena.slice_device_ptr(&exact.qsa_page_table_dev),
+                exact.n_seqs.max(1),
+                exact.qsa_pool_pages,
+            )
+        };
+        if slot >= carved {
+            return Err(RuntimeError::Backend(format!(
+                "upload_page_table_slot: slot {slot} outside 0..{}",
+                carved - 1
+            )));
+        }
+        if pages.len() > pool_pages {
+            return Err(RuntimeError::Backend(format!(
+                "upload_page_table_slot: {} pages exceeds pool_pages {pool_pages}",
+                pages.len()
+            )));
+        }
+        if pages.is_empty() {
+            return Ok(());
+        }
+        for (logical, &phys) in pages.iter().enumerate() {
+            if phys != u32::MAX && (phys as usize) >= pool_pages {
+                return Err(RuntimeError::Backend(format!(
+                    "upload_page_table_slot: logical {logical} phys page {phys} >= pool_pages {pool_pages}"
+                )));
+            }
+        }
+        self.host_page_tables[slot][..pages.len()].copy_from_slice(pages);
+        let bytes = pages.len() * std::mem::size_of::<u32>();
+        let dev_off = (slot * pool_pages * std::mem::size_of::<u32>()) as u64;
+        let sh = self.stream.handle();
+        if let Some(pin) = self.host_pt_staging.as_mut() {
+            let host_off = slot * pool_pages * std::mem::size_of::<u32>();
+            let dst_slice = &mut pin.as_mut_bytes()[host_off..host_off + bytes];
+            dst_slice.copy_from_slice(bytes_of(pages));
+            let src_ptr = unsafe { pin.as_ptr().cast::<u8>().add(host_off) };
+            self.rt.memcpy_htod_async(
+                (pt_dev + dev_off) as *mut std::ffi::c_void,
+                src_ptr.cast::<std::ffi::c_void>(),
+                bytes,
+                sh,
+            )?;
+        } else {
+            self.rt.memcpy_htod_async(
+                (pt_dev + dev_off) as *mut std::ffi::c_void,
+                self.host_page_tables[slot].as_ptr().cast::<std::ffi::c_void>(),
+                bytes,
+                sh,
+            )?;
+            self.rt.stream_synchronize(sh)?;
+        }
+        self.prestaged_qsa_ctrl = None;
+        self.prestaged_ctrl_snapshot = None;
+        Ok(())
+    }
+
+    /// Wave 97 / v0.2 — apply incremental `(logical_page, phys_page)` page-table
+    /// updates for physical `slot`, coalescing contiguous logical ranges into
+    /// minimal async H2D transfers into `qsa_page_table_dev`.
+    pub fn update_page_table_entries(
+        &mut self,
+        slot: usize,
+        updates: &[(usize, u32)],
+    ) -> Result<(), RuntimeError> {
+        if !self.paged_qsa_mode {
+            return Err(RuntimeError::Backend(
+                "update_page_table_entries requires new_with_bindings_exact_paged".to_owned(),
+            ));
+        }
+        let (pt_dev, carved, pool_pages) = {
+            let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+            (
+                self.arena.slice_device_ptr(&exact.qsa_page_table_dev),
+                exact.n_seqs.max(1),
+                exact.qsa_pool_pages,
+            )
+        };
+        if slot >= carved {
+            return Err(RuntimeError::Backend(format!(
+                "update_page_table_entries: slot {slot} outside 0..{}",
+                carved - 1
+            )));
+        }
+        if updates.is_empty() {
+            return Ok(());
+        }
+        for &(logical, phys) in updates {
+            if logical >= pool_pages {
+                return Err(RuntimeError::Backend(format!(
+                    "update_page_table_entries: logical page {logical} >= pool_pages {pool_pages}"
+                )));
+            }
+            if phys != u32::MAX && (phys as usize) >= pool_pages {
+                return Err(RuntimeError::Backend(format!(
+                    "update_page_table_entries: phys page {phys} >= pool_pages {pool_pages}"
+                )));
+            }
+        }
+        let mut logical_indices = Vec::with_capacity(updates.len());
+        for &(logical, phys) in updates {
+            self.host_page_tables[slot][logical] = phys;
+            if let Some(pin) = self.host_pt_staging.as_mut() {
+                let off = (slot * pool_pages + logical) * std::mem::size_of::<u32>();
+                pin.as_mut_bytes()[off..off + 4].copy_from_slice(&phys.to_le_bytes());
+            }
+            logical_indices.push(logical);
+        }
+        let runs = coalesce_contiguous_indices(&mut logical_indices);
+        let sh = self.stream.handle();
+        let mut need_sync = false;
+        for (start, len) in runs {
+            let bytes = len * std::mem::size_of::<u32>();
+            let elem_off = slot * pool_pages + start;
+            let byte_off = elem_off * std::mem::size_of::<u32>();
+            if let Some(pin) = self.host_pt_staging.as_ref() {
+                let src_ptr = unsafe { pin.as_ptr().cast::<u8>().add(byte_off) };
+                self.rt.memcpy_htod_async(
+                    (pt_dev + byte_off as u64) as *mut std::ffi::c_void,
+                    src_ptr.cast::<std::ffi::c_void>(),
+                    bytes,
+                    sh,
+                )?;
+            } else {
+                let src_ptr = self.host_page_tables[slot][start..start + len].as_ptr();
+                self.rt.memcpy_htod_async(
+                    (pt_dev + byte_off as u64) as *mut std::ffi::c_void,
+                    src_ptr.cast::<std::ffi::c_void>(),
+                    bytes,
+                    sh,
+                )?;
+                need_sync = true;
+            }
+        }
+        if need_sync {
+            self.rt.stream_synchronize(sh)?;
+        }
         self.prestaged_qsa_ctrl = None;
         self.prestaged_ctrl_snapshot = None;
         Ok(())
@@ -7588,9 +8119,337 @@ impl Gfx1201LiveBackend {
         }
         self.seq_slot = 0;
         self.batch_seqs = 1;
+        self.active_slots = [0, 1, 2, 3];
         self.gdn_src_slots = [-1; 4];
         self.prestaged_qsa_ctrl = None;
         self.prestaged_ctrl_snapshot = None;
+        Ok(())
+    }
+
+    /// Wave 97 / v0.2 — reset persistent recurrent & indexer tail state for a
+    /// SINGLE physical slot `slot` without disturbing any sibling slot or
+    /// cached graphs/tapes:
+    /// * zeroes `gdn_state_all[0..n_gdn][slot]`
+    /// * zeroes `gdn_conv_state_all[0..n_gdn][slot]`
+    /// * zeroes `ple_conv_hist_bf16[slot]`
+    /// * zeroes `qsa_idx_tail_k_all[0..n_qsa][slot]`
+    /// * resets ONLY `gdn_src_slots[slot] = -1` and clears prestaged inputs.
+    pub fn reset_decode_slot(&mut self, slot: usize) -> Result<(), RuntimeError> {
+        self.wait_spec_restore()?;
+        let (
+            carved_ns,
+            gdn_state_base,
+            gdn_conv_base,
+            ple_hist_base,
+            tail_k_base,
+        ) = {
+            let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+            let carved = exact.n_seqs.max(1);
+            if slot >= carved {
+                return Err(RuntimeError::Backend(format!(
+                    "reset_decode_slot: slot {slot} outside carved range 0..{}",
+                    carved - 1
+                )));
+            }
+            (
+                carved as u64,
+                self.arena.slice_device_ptr(&exact.gdn_state_all),
+                self.arena.slice_device_ptr(&exact.gdn_conv_state_all),
+                self.arena.slice_device_ptr(&exact.ple_conv_hist_bf16),
+                self.arena.slice_device_ptr(&exact.qsa_idx_tail_k_all),
+            )
+        };
+        let off = exact_offsets(&self.cfg_snapshot, self.gdn_n_v_heads);
+        let n_gdn = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 != 3)
+            .count() as u64;
+        let n_qsa = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 == 3)
+            .count() as u64;
+        let gdn_state_slot_bytes = (self.gdn_n_v_heads as usize) * 128 * 128 * 4;
+        let gdn_conv_slot_bytes = 3 * (off.conv_ch as usize) * 2;
+        let ple_hist_slot_bytes = ple_exact::PLE_HIST * PLE_HN * 2;
+        let tail_k_slot_bytes = 16 * 128 * 2;
+        let slot_u64 = slot as u64;
+        let sh = self.stream.handle();
+
+        if self.rt.has_memset_async() {
+            for gi in 0..n_gdn {
+                let s_off = (gi * carved_ns + slot_u64) * gdn_state_slot_bytes as u64;
+                self.rt
+                    .memset_async(
+                        (gdn_state_base + s_off) as *mut std::os::raw::c_void,
+                        0,
+                        gdn_state_slot_bytes,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("reset_decode_slot gdn_state: {e}")))?;
+                let c_off = (gi * carved_ns + slot_u64) * gdn_conv_slot_bytes as u64;
+                self.rt
+                    .memset_async(
+                        (gdn_conv_base + c_off) as *mut std::os::raw::c_void,
+                        0,
+                        gdn_conv_slot_bytes,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("reset_decode_slot gdn_conv: {e}")))?;
+            }
+            let p_off = slot_u64 * ple_hist_slot_bytes as u64;
+            self.rt
+                .memset_async(
+                    (ple_hist_base + p_off) as *mut std::os::raw::c_void,
+                    0,
+                    ple_hist_slot_bytes,
+                    sh,
+                )
+                .map_err(|e| RuntimeError::Backend(format!("reset_decode_slot ple_hist: {e}")))?;
+            for qi in 0..n_qsa {
+                let t_off = (qi * carved_ns + slot_u64) * tail_k_slot_bytes as u64;
+                self.rt
+                    .memset_async(
+                        (tail_k_base + t_off) as *mut std::os::raw::c_void,
+                        0,
+                        tail_k_slot_bytes,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("reset_decode_slot tail_k: {e}")))?;
+            }
+        } else {
+            let max_span = gdn_state_slot_bytes
+                .max(gdn_conv_slot_bytes)
+                .max(ple_hist_slot_bytes)
+                .max(tail_k_slot_bytes);
+            let zero_buf = vec![0u8; max_span];
+            for gi in 0..n_gdn {
+                let s_off = (gi * carved_ns + slot_u64) * gdn_state_slot_bytes as u64;
+                self.rt
+                    .memcpy_htod_async(
+                        (gdn_state_base + s_off) as *mut std::os::raw::c_void,
+                        zero_buf.as_ptr().cast::<std::os::raw::c_void>(),
+                        gdn_state_slot_bytes,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("reset_decode_slot gdn_state: {e}")))?;
+                let c_off = (gi * carved_ns + slot_u64) * gdn_conv_slot_bytes as u64;
+                self.rt
+                    .memcpy_htod_async(
+                        (gdn_conv_base + c_off) as *mut std::os::raw::c_void,
+                        zero_buf.as_ptr().cast::<std::os::raw::c_void>(),
+                        gdn_conv_slot_bytes,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("reset_decode_slot gdn_conv: {e}")))?;
+            }
+            let p_off = slot_u64 * ple_hist_slot_bytes as u64;
+            self.rt
+                .memcpy_htod_async(
+                    (ple_hist_base + p_off) as *mut std::os::raw::c_void,
+                    zero_buf.as_ptr().cast::<std::os::raw::c_void>(),
+                    ple_hist_slot_bytes,
+                    sh,
+                )
+                .map_err(|e| RuntimeError::Backend(format!("reset_decode_slot ple_hist: {e}")))?;
+            for qi in 0..n_qsa {
+                let t_off = (qi * carved_ns + slot_u64) * tail_k_slot_bytes as u64;
+                self.rt
+                    .memcpy_htod_async(
+                        (tail_k_base + t_off) as *mut std::os::raw::c_void,
+                        zero_buf.as_ptr().cast::<std::os::raw::c_void>(),
+                        tail_k_slot_bytes,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("reset_decode_slot tail_k: {e}")))?;
+            }
+            self.rt.stream_synchronize(sh)?;
+        }
+        if slot < 4 {
+            self.gdn_src_slots[slot] = -1;
+        }
+        self.prestaged_qsa_ctrl = None;
+        self.prestaged_ctrl_snapshot = None;
+        Ok(())
+    }
+
+    /// Wave 97 / v0.2 — materialize a pending zero-copy GDN snapshot for
+    /// physical `slot` (`gdn_src_slots[slot] >= 0`) back into live
+    /// `gdn_state_all[*][slot]`, synchronize the stream, and reset
+    /// `gdn_src_slots[slot] = -1`. No-op if `slot` has no pending snapshot.
+    pub fn flush_gdn_snap_slot(&mut self, slot: usize) -> Result<(), RuntimeError> {
+        self.wait_spec_restore()?;
+        let carved = self
+            .exact_scratch
+            .as_ref()
+            .ok_or(RuntimeError::NoScratch)?
+            .n_seqs
+            .max(1);
+        if slot >= carved {
+            return Err(RuntimeError::Backend(format!(
+                "flush_gdn_snap_slot: slot {slot} outside carved range 0..{}",
+                carved - 1
+            )));
+        }
+        if slot >= 4 || self.gdn_src_slots[slot] < 0 {
+            return Ok(());
+        }
+        let src_slot = self.gdn_src_slots[slot] as u32;
+        if src_slot as usize >= DF_BLOCK - 1 {
+            return Err(RuntimeError::Backend(format!(
+                "flush_gdn_snap_slot: invalid gdn_src_slots[{slot}] = {src_slot}"
+            )));
+        }
+        let s = self.spec.ok_or_else(|| {
+            RuntimeError::Backend("flush_gdn_snap_slot requires enable_dflash2_spec".to_owned())
+        })?;
+        let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+        let n_gdn = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 != 3)
+            .count() as u64;
+        let state_el = (self.gdn_n_v_heads as u64) * 128 * 128;
+        let seq_region_el = ((DF_BLOCK as u64) - 1) * n_gdn * state_el;
+        let carved_ns = carved as u64;
+        let gdn_all = self.arena.slice_device_ptr(&exact.gdn_state_all);
+        let sh = self.stream.handle();
+
+        if let Some(sr) = self.spec_restore.as_mut() {
+            if sr.inflight {
+                self.rt.stream_synchronize(sh)?;
+                sr.inflight = false;
+            }
+        }
+        let sr = self.spec_restore.as_mut().ok_or_else(|| {
+            RuntimeError::Backend("flush_gdn_snap_slot requires spec_restore".to_owned())
+        })?;
+        let mut ctrl_n = [0u32; 4];
+        ctrl_n[slot] = src_slot + 1;
+        let b = sr.staging.as_mut_bytes();
+        b[..16].fill(0);
+        for (i, &v) in ctrl_n.iter().enumerate() {
+            b[i * 4..i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let ctrl_dev = sr.ctrl;
+        self.rt.memcpy_htod_async(
+            ctrl_dev as *mut std::ffi::c_void,
+            sr.staging.as_ptr().cast::<std::ffi::c_void>(),
+            16,
+            sh,
+        )?;
+
+        let state_kernel = if crate::forward_plan::w90_gdn_fp16snap_default() {
+            "ferrite_w90_gdn_spec_restore_state_fp16snap"
+        } else {
+            "ferrite_w58_spec_restore_state"
+        };
+        let f_state = self
+            .kernels
+            .kernel(state_kernel)
+            .map_err(|e| RuntimeError::Backend(e.to_string()))?;
+        let mut a = KernelArgs::new();
+        a.push(s.gdn_state_snaps)
+            .push(gdn_all)
+            .push(ctrl_dev)
+            .push(state_el)
+            .push(seq_region_el)
+            .push(carved_ns)
+            .push(n_gdn as u32)
+            .push(DF_BLOCK as u32);
+        launch_kernel(
+            f_state,
+            [n_gdn as u32, 4, carved_ns as u32],
+            [256, 1, 1],
+            0,
+            sh,
+            &mut a,
+        )?;
+        self.rt.stream_synchronize(sh)?;
+        if let Some(sr) = self.spec_restore.as_mut() {
+            sr.inflight = false;
+        }
+        self.gdn_src_slots[slot] = -1;
+        self.prestaged_qsa_ctrl = None;
+        self.prestaged_ctrl_snapshot = None;
+        Ok(())
+    }
+
+    /// Wave 97 / v0.2 — device-to-device copy of ONE physical QSA KV page
+    /// (`k_pages`, `v_pages`, `k_scales`, `v_scales`, and `blk_k`) across all
+    /// QSA layers for Copy-on-Write partial-page fork detaches.
+    pub fn copy_qsa_kv_page(
+        &mut self,
+        src_phys_page: u32,
+        dst_phys_page: u32,
+    ) -> Result<(), RuntimeError> {
+        self.wait_spec_restore()?;
+        let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+        let pages = exact.qsa_pages.max(1) as u64;
+        if (src_phys_page as u64) >= pages || (dst_phys_page as u64) >= pages {
+            return Err(RuntimeError::Backend(format!(
+                "copy_qsa_kv_page: src={src_phys_page} dst={dst_phys_page} outside 0..{pages}"
+            )));
+        }
+        if src_phys_page == dst_phys_page {
+            return Ok(());
+        }
+        let n_qsa = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 == 3)
+            .count();
+        let ns_qsa = if exact.shared_qsa_pool {
+            1u64
+        } else {
+            exact.n_seqs.max(1) as u64
+        };
+        let heads = self.cfg_snapshot.n_kv_heads as u64;
+        let hd = self.cfg_snapshot.head_dim as u64;
+        let page_stride = heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
+        let scale_stride = heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
+        let bkey_stride = 128u64 * 2;
+        let sh = self.stream.handle();
+        let kp_base = self.arena.slice_device_ptr(&exact.qsa_k_pages_all);
+        let vp_base = self.arena.slice_device_ptr(&exact.qsa_v_pages_all);
+        let ks_base = self.arena.slice_device_ptr(&exact.qsa_k_scales_all);
+        let vs_base = self.arena.slice_device_ptr(&exact.qsa_v_scales_all);
+        let bk_base = self.arena.slice_device_ptr(&exact.qsa_idx_blk_k_all);
+        let src_pg = src_phys_page as u64;
+        let dst_pg = dst_phys_page as u64;
+        for qi in 0..n_qsa {
+            let pool_idx = (qi as u64) * ns_qsa;
+            let base_pg = pool_idx * pages;
+            let p_src = (base_pg + src_pg) * page_stride;
+            let p_dst = (base_pg + dst_pg) * page_stride;
+            let s_src = (base_pg + src_pg) * scale_stride;
+            let s_dst = (base_pg + dst_pg) * scale_stride;
+            let b_src = (base_pg + src_pg) * bkey_stride;
+            let b_dst = (base_pg + dst_pg) * bkey_stride;
+            self.rt.memcpy_dtod_async(
+                (kp_base + p_dst) as *mut std::ffi::c_void,
+                (kp_base + p_src) as *const std::ffi::c_void,
+                page_stride as usize,
+                sh,
+            )?;
+            self.rt.memcpy_dtod_async(
+                (vp_base + p_dst) as *mut std::ffi::c_void,
+                (vp_base + p_src) as *const std::ffi::c_void,
+                page_stride as usize,
+                sh,
+            )?;
+            self.rt.memcpy_dtod_async(
+                (ks_base + s_dst) as *mut std::ffi::c_void,
+                (ks_base + s_src) as *const std::ffi::c_void,
+                scale_stride as usize,
+                sh,
+            )?;
+            self.rt.memcpy_dtod_async(
+                (vs_base + s_dst) as *mut std::ffi::c_void,
+                (vs_base + s_src) as *const std::ffi::c_void,
+                scale_stride as usize,
+                sh,
+            )?;
+            self.rt.memcpy_dtod_async(
+                (bk_base + b_dst) as *mut std::ffi::c_void,
+                (bk_base + b_src) as *const std::ffi::c_void,
+                bkey_stride as usize,
+                sh,
+            )?;
+        }
         Ok(())
     }
 
@@ -7753,7 +8612,399 @@ impl Gfx1201LiveBackend {
         self.rt.stream_synchronize(sh)?;
         self.seq_slot = 0;
         self.batch_seqs = 1;
+        self.active_slots = [0, 1, 2, 3];
         self.gdn_src_slots = [-1; 4];
+        self.prestaged_qsa_ctrl = None;
+        self.prestaged_ctrl_snapshot = None;
+        Ok(())
+    }
+
+    /// Wave 97 / v0.2 — D2H-copy ONLY physical `slot`'s single-sequence slice
+    /// from `gdn_state_all`, `gdn_conv_state_all`, `ple_conv_hist_bf16`, and
+    /// `qsa_idx_tail_k_all` into a slot-independent single-seq
+    /// [`RecurrentCheckpoint`] (~61.6 MiB). Automatically calls
+    /// [`flush_gdn_snap_slot`](Self::flush_gdn_snap_slot) first so zero-copy
+    /// FP16 GDN snapshots are materialized before D2H.
+    pub fn save_recurrent_checkpoint_slot(
+        &mut self,
+        slot: usize,
+    ) -> Result<RecurrentCheckpoint, RuntimeError> {
+        self.flush_gdn_snap_slot(slot)?;
+        let (carved_ns, p0, p1, p2, p3) = {
+            let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+            let carved = exact.n_seqs.max(1);
+            if slot >= carved {
+                return Err(RuntimeError::Backend(format!(
+                    "save_recurrent_checkpoint_slot: slot {slot} outside 0..{}",
+                    carved - 1
+                )));
+            }
+            (
+                carved as u64,
+                self.arena.slice_device_ptr(&exact.gdn_state_all),
+                self.arena.slice_device_ptr(&exact.gdn_conv_state_all),
+                self.arena.slice_device_ptr(&exact.ple_conv_hist_bf16),
+                self.arena.slice_device_ptr(&exact.qsa_idx_tail_k_all),
+            )
+        };
+        let off = exact_offsets(&self.cfg_snapshot, self.gdn_n_v_heads);
+        let n_gdn = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 != 3)
+            .count();
+        let n_qsa = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 == 3)
+            .count();
+        let gdn_state_slot = (self.gdn_n_v_heads as usize) * 128 * 128 * 4;
+        let gdn_conv_slot = 3 * (off.conv_ch as usize) * 2;
+        let ple_hist_slot = ple_exact::PLE_HIST * PLE_HN * 2;
+        let tail_k_slot = 16 * 128 * 2;
+        let b0 = n_gdn * gdn_state_slot;
+        let b1 = n_gdn * gdn_conv_slot;
+        let b2 = ple_hist_slot;
+        let b3 = n_qsa * tail_k_slot;
+        let total = b0 + b1 + b2 + b3;
+        let slot_u64 = slot as u64;
+        let sh = self.stream.handle();
+
+        if self
+            .host_ckpt_staging
+            .as_ref()
+            .is_none_or(|p| p.bytes() < total)
+            && total > 0
+        {
+            self.host_ckpt_staging = PinnedHost::alloc(&self.rt, total).ok();
+        }
+        if let Some(pin) = self.host_ckpt_staging.as_mut() {
+            if pin.bytes() >= total {
+                let base_host = pin.as_mut_ptr().cast::<u8>();
+                let off0 = 0usize;
+                let off1 = b0;
+                let off2 = b0 + b1;
+                let off3 = b0 + b1 + b2;
+                for gi in 0..n_gdn {
+                    let s_dev = p0 + ((gi as u64) * carved_ns + slot_u64) * gdn_state_slot as u64;
+                    self.rt
+                        .memcpy_dtoh_async(
+                            unsafe { base_host.add(off0 + gi * gdn_state_slot) }
+                                as *mut std::os::raw::c_void,
+                            s_dev as *const std::os::raw::c_void,
+                            gdn_state_slot,
+                            sh,
+                        )
+                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+                    let c_dev = p1 + ((gi as u64) * carved_ns + slot_u64) * gdn_conv_slot as u64;
+                    self.rt
+                        .memcpy_dtoh_async(
+                            unsafe { base_host.add(off1 + gi * gdn_conv_slot) }
+                                as *mut std::os::raw::c_void,
+                            c_dev as *const std::os::raw::c_void,
+                            gdn_conv_slot,
+                            sh,
+                        )
+                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+                }
+                let ple_dev = p2 + slot_u64 * ple_hist_slot as u64;
+                self.rt
+                    .memcpy_dtoh_async(
+                        unsafe { base_host.add(off2) } as *mut std::os::raw::c_void,
+                        ple_dev as *const std::os::raw::c_void,
+                        ple_hist_slot,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+                for qi in 0..n_qsa {
+                    let t_dev = p3 + ((qi as u64) * carved_ns + slot_u64) * tail_k_slot as u64;
+                    self.rt
+                        .memcpy_dtoh_async(
+                            unsafe { base_host.add(off3 + qi * tail_k_slot) }
+                                as *mut std::os::raw::c_void,
+                            t_dev as *const std::os::raw::c_void,
+                            tail_k_slot,
+                            sh,
+                        )
+                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+                }
+                self.rt.stream_synchronize(sh)?;
+                let slice = unsafe { std::slice::from_raw_parts(base_host, total) };
+                return Ok(RecurrentCheckpoint {
+                    gdn_state: slice[off0..off1].to_vec(),
+                    gdn_conv_state: slice[off1..off2].to_vec(),
+                    ple_conv_hist: slice[off2..off3].to_vec(),
+                    qsa_idx_tail_k: slice[off3..total].to_vec(),
+                });
+            }
+        }
+        let mut ckpt = RecurrentCheckpoint {
+            gdn_state: vec![0u8; b0],
+            gdn_conv_state: vec![0u8; b1],
+            ple_conv_hist: vec![0u8; b2],
+            qsa_idx_tail_k: vec![0u8; b3],
+        };
+        for gi in 0..n_gdn {
+            let s_dev = p0 + ((gi as u64) * carved_ns + slot_u64) * gdn_state_slot as u64;
+            self.rt
+                .memcpy_dtoh_async(
+                    ckpt.gdn_state[gi * gdn_state_slot..].as_mut_ptr()
+                        as *mut std::os::raw::c_void,
+                    s_dev as *const std::os::raw::c_void,
+                    gdn_state_slot,
+                    sh,
+                )
+                .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+            let c_dev = p1 + ((gi as u64) * carved_ns + slot_u64) * gdn_conv_slot as u64;
+            self.rt
+                .memcpy_dtoh_async(
+                    ckpt.gdn_conv_state[gi * gdn_conv_slot..].as_mut_ptr()
+                        as *mut std::os::raw::c_void,
+                    c_dev as *const std::os::raw::c_void,
+                    gdn_conv_slot,
+                    sh,
+                )
+                .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+        }
+        let ple_dev = p2 + slot_u64 * ple_hist_slot as u64;
+        self.rt
+            .memcpy_dtoh_async(
+                ckpt.ple_conv_hist.as_mut_ptr() as *mut std::os::raw::c_void,
+                ple_dev as *const std::os::raw::c_void,
+                ple_hist_slot,
+                sh,
+            )
+            .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+        for qi in 0..n_qsa {
+            let t_dev = p3 + ((qi as u64) * carved_ns + slot_u64) * tail_k_slot as u64;
+            self.rt
+                .memcpy_dtoh_async(
+                    ckpt.qsa_idx_tail_k[qi * tail_k_slot..].as_mut_ptr()
+                        as *mut std::os::raw::c_void,
+                    t_dev as *const std::os::raw::c_void,
+                    tail_k_slot,
+                    sh,
+                )
+                .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+        }
+        self.rt.stream_synchronize(sh)?;
+        Ok(ckpt)
+    }
+
+    /// Wave 97 / v0.2 — H2D-restore a single-sequence [`RecurrentCheckpoint`]
+    /// into ONLY physical `slot` across all layers, resetting only
+    /// `gdn_src_slots[slot] = -1` and leaving all sibling slots untouched.
+    pub fn restore_recurrent_checkpoint_slot(
+        &mut self,
+        slot: usize,
+        ckpt: &RecurrentCheckpoint,
+    ) -> Result<(), RuntimeError> {
+        self.wait_spec_restore()?;
+        let (carved_ns, p0, p1, p2, p3) = {
+            let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+            let carved = exact.n_seqs.max(1);
+            if slot >= carved {
+                return Err(RuntimeError::Backend(format!(
+                    "restore_recurrent_checkpoint_slot: slot {slot} outside 0..{}",
+                    carved - 1
+                )));
+            }
+            (
+                carved as u64,
+                self.arena.slice_device_ptr(&exact.gdn_state_all),
+                self.arena.slice_device_ptr(&exact.gdn_conv_state_all),
+                self.arena.slice_device_ptr(&exact.ple_conv_hist_bf16),
+                self.arena.slice_device_ptr(&exact.qsa_idx_tail_k_all),
+            )
+        };
+        let off = exact_offsets(&self.cfg_snapshot, self.gdn_n_v_heads);
+        let n_gdn = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 != 3)
+            .count();
+        let n_qsa = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 == 3)
+            .count();
+        let gdn_state_slot = (self.gdn_n_v_heads as usize) * 128 * 128 * 4;
+        let gdn_conv_slot = 3 * (off.conv_ch as usize) * 2;
+        let ple_hist_slot = ple_exact::PLE_HIST * PLE_HN * 2;
+        let tail_k_slot = 16 * 128 * 2;
+        let b0 = n_gdn * gdn_state_slot;
+        let b1 = n_gdn * gdn_conv_slot;
+        let b2 = ple_hist_slot;
+        let b3 = n_qsa * tail_k_slot;
+        for (name, got, expected) in [
+            ("gdn_state", ckpt.gdn_state.len(), b0),
+            ("gdn_conv_state", ckpt.gdn_conv_state.len(), b1),
+            ("ple_conv_hist", ckpt.ple_conv_hist.len(), b2),
+            ("qsa_idx_tail_k", ckpt.qsa_idx_tail_k.len(), b3),
+        ] {
+            if got != expected {
+                return Err(RuntimeError::Backend(format!(
+                    "restore_recurrent_checkpoint_slot: {name} size {got} != single-seq {expected}"
+                )));
+            }
+        }
+        let total = b0 + b1 + b2 + b3;
+        let slot_u64 = slot as u64;
+        let sh = self.stream.handle();
+        if self
+            .host_ckpt_staging
+            .as_ref()
+            .is_none_or(|p| p.bytes() < total)
+            && total > 0
+        {
+            self.host_ckpt_staging = PinnedHost::alloc(&self.rt, total).ok();
+        }
+        if let Some(pin) = self.host_ckpt_staging.as_mut() {
+            if pin.bytes() >= total {
+                let base_host = pin.as_mut_ptr().cast::<u8>();
+                let off0 = 0usize;
+                let off1 = b0;
+                let off2 = b0 + b1;
+                let off3 = b0 + b1 + b2;
+                unsafe {
+                    std::slice::from_raw_parts_mut(base_host.add(off0), b0)
+                        .copy_from_slice(&ckpt.gdn_state);
+                    std::slice::from_raw_parts_mut(base_host.add(off1), b1)
+                        .copy_from_slice(&ckpt.gdn_conv_state);
+                    std::slice::from_raw_parts_mut(base_host.add(off2), b2)
+                        .copy_from_slice(&ckpt.ple_conv_hist);
+                    std::slice::from_raw_parts_mut(base_host.add(off3), b3)
+                        .copy_from_slice(&ckpt.qsa_idx_tail_k);
+                }
+                for gi in 0..n_gdn {
+                    let s_dev = p0 + ((gi as u64) * carved_ns + slot_u64) * gdn_state_slot as u64;
+                    self.rt
+                        .memcpy_htod_async(
+                            s_dev as *mut std::os::raw::c_void,
+                            unsafe { base_host.add(off0 + gi * gdn_state_slot) }
+                                as *const std::os::raw::c_void,
+                            gdn_state_slot,
+                            sh,
+                        )
+                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+                    let c_dev = p1 + ((gi as u64) * carved_ns + slot_u64) * gdn_conv_slot as u64;
+                    self.rt
+                        .memcpy_htod_async(
+                            c_dev as *mut std::os::raw::c_void,
+                            unsafe { base_host.add(off1 + gi * gdn_conv_slot) }
+                                as *const std::os::raw::c_void,
+                            gdn_conv_slot,
+                            sh,
+                        )
+                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+                }
+                let ple_dev = p2 + slot_u64 * ple_hist_slot as u64;
+                self.rt
+                    .memcpy_htod_async(
+                        ple_dev as *mut std::os::raw::c_void,
+                        unsafe { base_host.add(off2) } as *const std::os::raw::c_void,
+                        ple_hist_slot,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+                for qi in 0..n_qsa {
+                    let t_dev = p3 + ((qi as u64) * carved_ns + slot_u64) * tail_k_slot as u64;
+                    self.rt
+                        .memcpy_htod_async(
+                            t_dev as *mut std::os::raw::c_void,
+                            unsafe { base_host.add(off3 + qi * tail_k_slot) }
+                                as *const std::os::raw::c_void,
+                            tail_k_slot,
+                            sh,
+                        )
+                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+                }
+            } else {
+                for gi in 0..n_gdn {
+                    let s_dev = p0 + ((gi as u64) * carved_ns + slot_u64) * gdn_state_slot as u64;
+                    self.rt
+                        .memcpy_htod_async(
+                            s_dev as *mut std::os::raw::c_void,
+                            ckpt.gdn_state[gi * gdn_state_slot..].as_ptr()
+                                as *const std::os::raw::c_void,
+                            gdn_state_slot,
+                            sh,
+                        )
+                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+                    let c_dev = p1 + ((gi as u64) * carved_ns + slot_u64) * gdn_conv_slot as u64;
+                    self.rt
+                        .memcpy_htod_async(
+                            c_dev as *mut std::os::raw::c_void,
+                            ckpt.gdn_conv_state[gi * gdn_conv_slot..].as_ptr()
+                                as *const std::os::raw::c_void,
+                            gdn_conv_slot,
+                            sh,
+                        )
+                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+                }
+                let ple_dev = p2 + slot_u64 * ple_hist_slot as u64;
+                self.rt
+                    .memcpy_htod_async(
+                        ple_dev as *mut std::os::raw::c_void,
+                        ckpt.ple_conv_hist.as_ptr() as *const std::os::raw::c_void,
+                        ple_hist_slot,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+                for qi in 0..n_qsa {
+                    let t_dev = p3 + ((qi as u64) * carved_ns + slot_u64) * tail_k_slot as u64;
+                    self.rt
+                        .memcpy_htod_async(
+                            t_dev as *mut std::os::raw::c_void,
+                            ckpt.qsa_idx_tail_k[qi * tail_k_slot..].as_ptr()
+                                as *const std::os::raw::c_void,
+                            tail_k_slot,
+                            sh,
+                        )
+                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+                }
+            }
+        } else {
+            for gi in 0..n_gdn {
+                let s_dev = p0 + ((gi as u64) * carved_ns + slot_u64) * gdn_state_slot as u64;
+                self.rt
+                    .memcpy_htod_async(
+                        s_dev as *mut std::os::raw::c_void,
+                        ckpt.gdn_state[gi * gdn_state_slot..].as_ptr()
+                            as *const std::os::raw::c_void,
+                        gdn_state_slot,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+                let c_dev = p1 + ((gi as u64) * carved_ns + slot_u64) * gdn_conv_slot as u64;
+                self.rt
+                    .memcpy_htod_async(
+                        c_dev as *mut std::os::raw::c_void,
+                        ckpt.gdn_conv_state[gi * gdn_conv_slot..].as_ptr()
+                            as *const std::os::raw::c_void,
+                        gdn_conv_slot,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+            }
+            let ple_dev = p2 + slot_u64 * ple_hist_slot as u64;
+            self.rt
+                .memcpy_htod_async(
+                    ple_dev as *mut std::os::raw::c_void,
+                    ckpt.ple_conv_hist.as_ptr() as *const std::os::raw::c_void,
+                    ple_hist_slot,
+                    sh,
+                )
+                .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+            for qi in 0..n_qsa {
+                let t_dev = p3 + ((qi as u64) * carved_ns + slot_u64) * tail_k_slot as u64;
+                self.rt
+                    .memcpy_htod_async(
+                        t_dev as *mut std::os::raw::c_void,
+                        ckpt.qsa_idx_tail_k[qi * tail_k_slot..].as_ptr()
+                            as *const std::os::raw::c_void,
+                        tail_k_slot,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("slot checkpoint h2d: {e}")))?;
+            }
+        }
+        self.rt.stream_synchronize(sh)?;
+        if slot < 4 {
+            self.gdn_src_slots[slot] = -1;
+        }
         self.prestaged_qsa_ctrl = None;
         self.prestaged_ctrl_snapshot = None;
         Ok(())
@@ -7767,7 +9018,11 @@ impl Gfx1201LiveBackend {
         let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
         let n_pages = n_pages.min(exact.qsa_pages);
         let n_qsa = (0..self.cfg_snapshot.n_layers).filter(|l| l % 4 == 3).count();
-        let carved_ns = exact.n_seqs.max(1) as u64;
+        let ns_qsa = if exact.shared_qsa_pool {
+            1u64
+        } else {
+            exact.n_seqs.max(1) as u64
+        };
         let pages = exact.qsa_pages.max(1) as u64;
         let heads = self.cfg_snapshot.n_kv_heads as u64;
         let hd = self.cfg_snapshot.head_dim as u64;
@@ -7796,7 +9051,7 @@ impl Gfx1201LiveBackend {
         let vs_base = self.arena.slice_device_ptr(&exact.qsa_v_scales_all);
         let bk_base = self.arena.slice_device_ptr(&exact.qsa_idx_blk_k_all);
         for qi in 0..n_qsa {
-            let slot_idx = (qi as u64) * carved_ns;
+            let slot_idx = (qi as u64) * ns_qsa;
             let p_off = slot_idx * pages * page_stride;
             let s_off = slot_idx * pages * scale_stride;
             let b_off = slot_idx * pages * bkey_stride;
@@ -7825,7 +9080,11 @@ impl Gfx1201LiveBackend {
             )));
         }
         let n_qsa = backup.k_pages.len();
-        let carved_ns = exact.n_seqs.max(1) as u64;
+        let ns_qsa = if exact.shared_qsa_pool {
+            1u64
+        } else {
+            exact.n_seqs.max(1) as u64
+        };
         let pages = exact.qsa_pages.max(1) as u64;
         let heads = self.cfg_snapshot.n_kv_heads as u64;
         let hd = self.cfg_snapshot.head_dim as u64;
@@ -7839,7 +9098,7 @@ impl Gfx1201LiveBackend {
         let vs_base = self.arena.slice_device_ptr(&exact.qsa_v_scales_all);
         let bk_base = self.arena.slice_device_ptr(&exact.qsa_idx_blk_k_all);
         for qi in 0..n_qsa {
-            let slot_idx = (qi as u64) * carved_ns;
+            let slot_idx = (qi as u64) * ns_qsa;
             let p_off = slot_idx * pages * page_stride;
             let s_off = slot_idx * pages * scale_stride;
             let b_off = slot_idx * pages * bkey_stride;
@@ -7848,6 +9107,223 @@ impl Gfx1201LiveBackend {
             self.rt.memcpy_htod_async((ks_base + s_off) as *mut _, backup.k_scales[qi].as_ptr() as *const _, backup.k_scales[qi].len(), sh)?;
             self.rt.memcpy_htod_async((vs_base + s_off) as *mut _, backup.v_scales[qi].as_ptr() as *const _, backup.v_scales[qi].len(), sh)?;
             self.rt.memcpy_htod_async((bk_base + b_off) as *mut _, backup.blk_k[qi].as_ptr() as *const _, backup.blk_k[qi].len(), sh)?;
+        }
+        self.rt.stream_synchronize(sh)?;
+        Ok(())
+    }
+
+    /// Wave 97 / v0.2 — D2H-backup an arbitrary list of physical QSA KV pages
+    /// (`k_pages`, `v_pages`, `k_scales`, `v_scales`, `blk_k`) across all QSA
+    /// layers in `paged_qsa_mode` (`ns_qsa = 1`). Consecutive ascending
+    /// physical pages are coalesced into minimal D2H transfers while preserving
+    /// logical page order inside the returned [`QsaKvPrefixBackup`].
+    pub fn save_qsa_kv_pages(&self, phys_pages: &[u32]) -> Result<QsaKvPrefixBackup, RuntimeError> {
+        let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+        let pages = exact.qsa_pages.max(1) as u64;
+        for &pg in phys_pages {
+            if (pg as u64) >= pages {
+                return Err(RuntimeError::Backend(format!(
+                    "save_qsa_kv_pages: phys page {pg} >= pool_pages {pages}"
+                )));
+            }
+        }
+        let n_pages = phys_pages.len();
+        let n_qsa = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 == 3)
+            .count();
+        let ns_qsa = if exact.shared_qsa_pool {
+            1u64
+        } else {
+            exact.n_seqs.max(1) as u64
+        };
+        let heads = self.cfg_snapshot.n_kv_heads as u64;
+        let hd = self.cfg_snapshot.head_dim as u64;
+        let page_stride = heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
+        let scale_stride = heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
+        let bkey_stride = 128u64 * 2;
+        let copy_page_bytes = (n_pages as u64 * page_stride) as usize;
+        let copy_scale_bytes = (n_pages as u64 * scale_stride) as usize;
+        let copy_bkey_bytes = (n_pages as u64 * bkey_stride) as usize;
+
+        let mut backup = QsaKvPrefixBackup {
+            n_pages,
+            k_pages: (0..n_qsa).map(|_| vec![0u8; copy_page_bytes]).collect(),
+            v_pages: (0..n_qsa).map(|_| vec![0u8; copy_page_bytes]).collect(),
+            k_scales: (0..n_qsa).map(|_| vec![0u8; copy_scale_bytes]).collect(),
+            v_scales: (0..n_qsa).map(|_| vec![0u8; copy_scale_bytes]).collect(),
+            blk_k: (0..n_qsa).map(|_| vec![0u8; copy_bkey_bytes]).collect(),
+        };
+        if n_pages == 0 {
+            return Ok(backup);
+        }
+        let runs = coalesce_physical_page_runs(phys_pages);
+        let sh = self.stream.handle();
+        let kp_base = self.arena.slice_device_ptr(&exact.qsa_k_pages_all);
+        let vp_base = self.arena.slice_device_ptr(&exact.qsa_v_pages_all);
+        let ks_base = self.arena.slice_device_ptr(&exact.qsa_k_scales_all);
+        let vs_base = self.arena.slice_device_ptr(&exact.qsa_v_scales_all);
+        let bk_base = self.arena.slice_device_ptr(&exact.qsa_idx_blk_k_all);
+        for qi in 0..n_qsa {
+            let layer_base_pg = (qi as u64) * ns_qsa * pages;
+            for &(start_phys, run_len, backup_off) in &runs {
+                let pg = layer_base_pg + start_phys as u64;
+                let p_bytes = run_len * page_stride as usize;
+                let s_bytes = run_len * scale_stride as usize;
+                let b_bytes = run_len * bkey_stride as usize;
+                let p_host = backup_off * page_stride as usize;
+                let s_host = backup_off * scale_stride as usize;
+                let b_host = backup_off * bkey_stride as usize;
+                self.rt.memcpy_dtoh_async(
+                    backup.k_pages[qi][p_host..].as_mut_ptr() as *mut _,
+                    (kp_base + pg * page_stride) as *const _,
+                    p_bytes,
+                    sh,
+                )?;
+                self.rt.memcpy_dtoh_async(
+                    backup.v_pages[qi][p_host..].as_mut_ptr() as *mut _,
+                    (vp_base + pg * page_stride) as *const _,
+                    p_bytes,
+                    sh,
+                )?;
+                self.rt.memcpy_dtoh_async(
+                    backup.k_scales[qi][s_host..].as_mut_ptr() as *mut _,
+                    (ks_base + pg * scale_stride) as *const _,
+                    s_bytes,
+                    sh,
+                )?;
+                self.rt.memcpy_dtoh_async(
+                    backup.v_scales[qi][s_host..].as_mut_ptr() as *mut _,
+                    (vs_base + pg * scale_stride) as *const _,
+                    s_bytes,
+                    sh,
+                )?;
+                self.rt.memcpy_dtoh_async(
+                    backup.blk_k[qi][b_host..].as_mut_ptr() as *mut _,
+                    (bk_base + pg * bkey_stride) as *const _,
+                    b_bytes,
+                    sh,
+                )?;
+            }
+        }
+        self.rt.stream_synchronize(sh)?;
+        Ok(backup)
+    }
+
+    /// Wave 97 / v0.2 — H2D-restore a [`QsaKvPrefixBackup`] into the target
+    /// physical page list `phys_pages` (which may differ from the physical
+    /// pages saved earlier), coalescing contiguous runs into minimal H2D
+    /// transfers across all QSA layers.
+    pub fn restore_qsa_kv_pages(
+        &mut self,
+        phys_pages: &[u32],
+        backup: &QsaKvPrefixBackup,
+    ) -> Result<(), RuntimeError> {
+        self.wait_spec_restore()?;
+        if phys_pages.len() != backup.n_pages {
+            return Err(RuntimeError::Backend(format!(
+                "restore_qsa_kv_pages: phys_pages len {} != backup.n_pages {}",
+                phys_pages.len(),
+                backup.n_pages
+            )));
+        }
+        if backup.n_pages == 0 {
+            return Ok(());
+        }
+        let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+        let pages = exact.qsa_pages.max(1) as u64;
+        for &pg in phys_pages {
+            if (pg as u64) >= pages {
+                return Err(RuntimeError::Backend(format!(
+                    "restore_qsa_kv_pages: phys page {pg} >= pool_pages {pages}"
+                )));
+            }
+        }
+        let n_qsa = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 == 3)
+            .count();
+        if backup.k_pages.len() != n_qsa
+            || backup.v_pages.len() != n_qsa
+            || backup.k_scales.len() != n_qsa
+            || backup.v_scales.len() != n_qsa
+            || backup.blk_k.len() != n_qsa
+        {
+            return Err(RuntimeError::Backend(format!(
+                "restore_qsa_kv_pages: backup layer count mismatch (expected {n_qsa})"
+            )));
+        }
+        let ns_qsa = if exact.shared_qsa_pool {
+            1u64
+        } else {
+            exact.n_seqs.max(1) as u64
+        };
+        let heads = self.cfg_snapshot.n_kv_heads as u64;
+        let hd = self.cfg_snapshot.head_dim as u64;
+        let page_stride = heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
+        let scale_stride = heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
+        let bkey_stride = 128u64 * 2;
+        let exp_page_bytes = backup.n_pages * page_stride as usize;
+        let exp_scale_bytes = backup.n_pages * scale_stride as usize;
+        let exp_bkey_bytes = backup.n_pages * bkey_stride as usize;
+        for qi in 0..n_qsa {
+            if backup.k_pages[qi].len() != exp_page_bytes
+                || backup.v_pages[qi].len() != exp_page_bytes
+                || backup.k_scales[qi].len() != exp_scale_bytes
+                || backup.v_scales[qi].len() != exp_scale_bytes
+                || backup.blk_k[qi].len() != exp_bkey_bytes
+            {
+                return Err(RuntimeError::Backend(format!(
+                    "restore_qsa_kv_pages: layer {qi} buffer byte length mismatch"
+                )));
+            }
+        }
+        let runs = coalesce_physical_page_runs(phys_pages);
+        let sh = self.stream.handle();
+        let kp_base = self.arena.slice_device_ptr(&exact.qsa_k_pages_all);
+        let vp_base = self.arena.slice_device_ptr(&exact.qsa_v_pages_all);
+        let ks_base = self.arena.slice_device_ptr(&exact.qsa_k_scales_all);
+        let vs_base = self.arena.slice_device_ptr(&exact.qsa_v_scales_all);
+        let bk_base = self.arena.slice_device_ptr(&exact.qsa_idx_blk_k_all);
+        for qi in 0..n_qsa {
+            let layer_base_pg = (qi as u64) * ns_qsa * pages;
+            for &(start_phys, run_len, backup_off) in &runs {
+                let pg = layer_base_pg + start_phys as u64;
+                let p_bytes = run_len * page_stride as usize;
+                let s_bytes = run_len * scale_stride as usize;
+                let b_bytes = run_len * bkey_stride as usize;
+                let p_host = backup_off * page_stride as usize;
+                let s_host = backup_off * scale_stride as usize;
+                let b_host = backup_off * bkey_stride as usize;
+                self.rt.memcpy_htod_async(
+                    (kp_base + pg * page_stride) as *mut _,
+                    backup.k_pages[qi][p_host..].as_ptr() as *const _,
+                    p_bytes,
+                    sh,
+                )?;
+                self.rt.memcpy_htod_async(
+                    (vp_base + pg * page_stride) as *mut _,
+                    backup.v_pages[qi][p_host..].as_ptr() as *const _,
+                    p_bytes,
+                    sh,
+                )?;
+                self.rt.memcpy_htod_async(
+                    (ks_base + pg * scale_stride) as *mut _,
+                    backup.k_scales[qi][s_host..].as_ptr() as *const _,
+                    s_bytes,
+                    sh,
+                )?;
+                self.rt.memcpy_htod_async(
+                    (vs_base + pg * scale_stride) as *mut _,
+                    backup.v_scales[qi][s_host..].as_ptr() as *const _,
+                    s_bytes,
+                    sh,
+                )?;
+                self.rt.memcpy_htod_async(
+                    (bk_base + pg * bkey_stride) as *mut _,
+                    backup.blk_k[qi][b_host..].as_ptr() as *const _,
+                    b_bytes,
+                    sh,
+                )?;
+            }
         }
         self.rt.stream_synchronize(sh)?;
         Ok(())
@@ -7908,18 +9384,18 @@ impl Gfx1201LiveBackend {
             .filter(|l| l % 4 != 3)
             .count() as u64;
         let n_v = self.gdn_n_v_heads as u64;
-        // Wave 42C snap7 carve. The 7-slot `gdn_state_snaps` plane
-        // ([c][DF_BLOCK - 1][n_gdn][n_v * 128 * 128] f32 = 420 MiB at
-        // c = 1, 1.68 GiB at c = 4) replaces the Wave 40A anchor-replay
-        // conv/ab replay planes (GONE: the verify's conv/ab rows ride
-        // the shared gdn_conv_out / gdn_ab_f32 scratch planes), next to
-        // the kept 7 x 1.44 MiB conv snapshots + 144 KiB PLE pre-snap.
+        // Wave 42C / Wave 90 / Wave 97 snap7 carve: FP16 GDN snapshots save
+        // 50% VRAM (-840 MiB at C=4: 840 MiB vs 1.68 GiB; 210 MiB at C=1)
+        // when `w90_gdn_fp16snap_default()` is active, falling back to FP32
+        // (`4 B/el`) when `FERRITE_W90_GDN_FP16SNAP=0`.
+        let fp16_snap = crate::forward_plan::w90_gdn_fp16snap_default();
+        let snap_elem_bytes: u64 = if fp16_snap { 2 } else { 4 };
         let state_el = n_v * 128 * 128;
         let snaps_el = (c as u64) * (DF_BLOCK as u64 - 1) * n_gdn * state_el;
         let conv_el = n_gdn * 3 * off.conv_ch;
         let conv_region_el = (DF_BLOCK as u64 - 1) * conv_el;
         let ple_el = ple_exact::PLE_HIST as u64 * PLE_HN as u64;
-        let snaps_bytes = (snaps_el * 4) as usize;
+        let snaps_bytes = (snaps_el * snap_elem_bytes) as usize;
         // Wave 75E A: TWO 64 B ctrl slots ride the tail (the alternating
         // rotation pair); slot B simply goes unused when the flag is off, so
         // mid-run `set_async_gdn_commit(true)` stays sound.
@@ -7990,7 +9466,11 @@ impl Gfx1201LiveBackend {
         self.spec_anchor_mode = anchor;
         self.prestaged_qsa_ctrl = None;
         self.prestaged_ctrl_snapshot = None;
-        if !anchor {
+        // Wave 97 / v0.2: in `paged_qsa_mode`, interleaved prefill chunks on
+        // one slot touch only that slot's live `gdn_state_all[slot]` and never
+        // overwrite `gdn_state_snaps`, so sibling decode slots' pending
+        // zero-copy FP16 snapshots MUST stay intact.
+        if !anchor && !self.paged_qsa_mode {
             self.gdn_src_slots = [-1; 4];
         }
     }
@@ -8048,7 +9528,10 @@ impl Gfx1201LiveBackend {
         // Wave 41C: prefill-capture mode never rolls back — the plain
         // inject kernels roll the live history in place, so the pre-step
         // snapshot is unnecessary.
-        if !self.spec_anchor_mode {
+        // Wave 97: in `paged_qsa_mode`, `ferrite_w97_ple_conv_inject_bf16_spec_batched`
+        // snapshots `ple_pre[slot]` inline for active slots, so skip the
+        // separate pre-step D2D copy.
+        if !self.spec_anchor_mode || self.paged_qsa_mode {
             return Ok(());
         }
         // Wave 75E B: in-place T=1 commit skip — a one-row spec verify block
@@ -8630,6 +10113,258 @@ impl Gfx1201LiveBackend {
         Ok(())
     }
 
+    /// Wave 97 / v0.2 — slot-mapped speculative rollback for compacted active
+    /// batches (`C = 1..=4`, arbitrary subset of physical slots `0..n_seqs`):
+    /// * updates `gdn_src_slots[slot]` for each `(slot, n_commit)` when
+    ///   `zero_copy_gdn_restore` is enabled (including resetting to `-1` on
+    ///   full accept);
+    /// * early-returns with 0 GPU launches when every active slot committed
+    ///   `0` or `>= block_len`;
+    /// * packs `ctrl_n_by_slot[0..4]` + `flags = StepControlSlot::pack_slot_map(active_slots)`
+    ///   into `spec_restore.ctrl[_b]` (100% race-free with `control_dev` under
+    ///   `restore_overlap` and `prestage_step_inputs`);
+    /// * launches eager `ferrite_w90_gdn_spec_restore_state_fp16snap` (or `w58`
+    ///   when `!fp16snap`, only when `!zero_copy_gdn_restore`),
+    ///   `ferrite_w58_spec_restore_conv`, and `ferrite_w97_spec_restore_ple_slots`
+    ///   on `aux_stream` (when `restore_overlap`) or `self.stream`.
+    pub fn restore_spec_state_slots(
+        &mut self,
+        active_slots: &[u32],
+        n_commits: &[usize],
+        block_len: usize,
+    ) -> Result<(), RuntimeError> {
+        self.prestaged_qsa_ctrl = None;
+        self.prestaged_ctrl_snapshot = None;
+        let Some(s) = self.spec else {
+            return Err(RuntimeError::Backend(
+                "restore_spec_state_slots needs enable_dflash2_spec".to_owned(),
+            ));
+        };
+        let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+        let carved = exact.n_seqs.max(1);
+        let max_c = carved.min(4);
+        if active_slots.len() != n_commits.len() {
+            return Err(RuntimeError::Backend(format!(
+                "restore_spec_state_slots: active_slots len {} != n_commits len {}",
+                active_slots.len(),
+                n_commits.len()
+            )));
+        }
+        let c = active_slots.len();
+        if c == 0 || c > max_c {
+            return Err(RuntimeError::Backend(format!(
+                "restore_spec_state_slots: active_slots len {c} outside 1..={max_c}"
+            )));
+        }
+        let mut seen_mask = 0u32;
+        for &slot in active_slots {
+            if (slot as usize) >= carved {
+                return Err(RuntimeError::Backend(format!(
+                    "restore_spec_state_slots: slot {slot} outside carved range 0..{}",
+                    carved - 1
+                )));
+            }
+            let bit = 1u32 << slot;
+            if (seen_mask & bit) != 0 {
+                return Err(RuntimeError::Backend(format!(
+                    "restore_spec_state_slots: duplicate slot {slot} in {active_slots:?}"
+                )));
+            }
+            seen_mask |= bit;
+        }
+        if self.zero_copy_gdn_restore {
+            for (&slot_u32, &n) in active_slots.iter().zip(n_commits.iter()) {
+                let slot = slot_u32 as usize;
+                if n >= block_len {
+                    self.gdn_src_slots[slot] = -1;
+                } else if n > 0 {
+                    self.gdn_src_slots[slot] = (n - 1) as i32;
+                }
+            }
+        }
+        if n_commits.iter().all(|&n| n == 0 || n >= block_len) {
+            return Ok(());
+        }
+
+        let off = exact_offsets(&self.cfg_snapshot, self.gdn_n_v_heads);
+        let n_gdn = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 != 3)
+            .count() as u64;
+        let state_el = (self.gdn_n_v_heads as u64) * 128 * 128;
+        let hist_el = 3 * off.conv_ch;
+        let carved_ns = carved as u64;
+        let gdn_all = self.arena.slice_device_ptr(&exact.gdn_state_all);
+        let conv_all = self.arena.slice_device_ptr(&exact.gdn_conv_state_all);
+        let ple_gvn = self.arena.slice_device_ptr(&exact.ple_gvn_bf16);
+        let ple_hist = self.arena.slice_device_ptr(&exact.ple_conv_hist_bf16);
+
+        let use_aux = (self.restore_overlap || self.async_gdn_commit)
+            && self.aux_stream.is_some()
+            && self.fork_event.is_some()
+            && self.restore_done_event.is_some();
+        let rotate = self.async_gdn_commit;
+        let buf = rotate && self.spec_restore.as_ref().is_some_and(|sr| sr.toggle);
+
+        // Guard pinned staging overwrite when rotation is off and a previous
+        // restore H2D may still be in flight.
+        if let Some(sr) = self.spec_restore.as_mut() {
+            if sr.inflight && !rotate {
+                sr.inflight = false;
+                if self.restore_pending.load(Ordering::Acquire) {
+                    if let Some(aux) = self.aux_stream.as_ref() {
+                        aux.synchronize()?;
+                    }
+                    self.restore_pending.store(false, Ordering::Release);
+                } else {
+                    self.stream.synchronize()?;
+                }
+            }
+        }
+
+        if use_aux {
+            let aux_h = self.aux_stream.as_ref().unwrap().handle();
+            let fork_h = self.fork_event.as_ref().unwrap().handle();
+            self.rt.event_record(fork_h, self.stream.handle())?;
+            self.rt.stream_wait_event(aux_h, fork_h, 0)?;
+        }
+        let restore_stream_handle = if use_aux {
+            self.aux_stream.as_ref().unwrap().handle()
+        } else {
+            self.stream.handle()
+        };
+
+        // Pack `ctrl_n_by_slot[0..4]` into bytes 0..16 and `flags = pack_slot_map(active_slots)`
+        // at byte offset 28 of the 64-byte `spec_restore.ctrl[_b]` slot so
+        // `ferrite_w97_spec_restore_ple_slots` never races with `self.control_dev`.
+        const _: () = assert!(std::mem::offset_of!(StepControlSlot, flags) == 28);
+        let mut ctrl_n_by_slot = [0u32; 4];
+        for (&slot_u32, &n) in active_slots.iter().zip(n_commits.iter()) {
+            if n > 0 && n < block_len {
+                ctrl_n_by_slot[slot_u32 as usize] = n as u32;
+            }
+        }
+        let mut restore_ctrl = StepControlSlot::default();
+        restore_ctrl.step_index = ctrl_n_by_slot[0];
+        restore_ctrl.batch_tokens = ctrl_n_by_slot[1];
+        restore_ctrl.num_seqs_decode = ctrl_n_by_slot[2];
+        restore_ctrl.draft_window = ctrl_n_by_slot[3];
+        restore_ctrl.flags = StepControlSlot::pack_slot_map(active_slots);
+
+        let sr_ctrl = {
+            let sr = self.spec_restore.as_mut().ok_or_else(|| {
+                RuntimeError::Backend("restore_spec_state_slots needs spec_restore".to_owned())
+            })?;
+            let dev_ptr = if buf { sr.ctrl_b } else { sr.ctrl };
+            let staging = if buf {
+                sr.staging_b.as_mut().unwrap()
+            } else {
+                &mut sr.staging
+            };
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    std::ptr::addr_of!(restore_ctrl).cast::<u8>(),
+                    staging.as_mut_ptr().cast::<u8>(),
+                    std::mem::size_of::<StepControlSlot>(),
+                );
+            }
+            self.rt.memcpy_htod_async(
+                dev_ptr as *mut std::ffi::c_void,
+                staging.as_ptr().cast::<std::ffi::c_void>(),
+                std::mem::size_of::<StepControlSlot>(),
+                restore_stream_handle,
+            )?;
+            sr.inflight = true;
+            if rotate {
+                sr.toggle = !sr.toggle;
+            }
+            dev_ptr
+        };
+
+        // 1. GDN recurrent state restore (skipped when zero-copy GDN restore is active).
+        if !self.zero_copy_gdn_restore {
+            let state_kernel = if crate::forward_plan::w90_gdn_fp16snap_default() {
+                "ferrite_w90_gdn_spec_restore_state_fp16snap"
+            } else {
+                "ferrite_w58_spec_restore_state"
+            };
+            let f_state = self
+                .kernels
+                .kernel(state_kernel)
+                .map_err(|e| RuntimeError::Backend(e.to_string()))?;
+            let mut a1 = KernelArgs::new();
+            a1.push(s.gdn_state_snaps)
+                .push(gdn_all)
+                .push(sr_ctrl)
+                .push(state_el)
+                .push(((DF_BLOCK as u64) - 1) * n_gdn * state_el)
+                .push(carved_ns)
+                .push(n_gdn as u32)
+                .push(block_len as u32);
+            launch_kernel(
+                f_state,
+                [n_gdn as u32, 4, carved_ns as u32],
+                [256, 1, 1],
+                0,
+                restore_stream_handle,
+                &mut a1,
+            )?;
+        }
+
+        // 2. GDN conv history restore (indexed by physical slot via blockIdx.z).
+        let f_conv = self
+            .kernels
+            .kernel("ferrite_w58_spec_restore_conv")
+            .map_err(|e| RuntimeError::Backend(e.to_string()))?;
+        let mut a2 = KernelArgs::new();
+        a2.push(s.gdn_conv_snaps)
+            .push(conv_all)
+            .push(sr_ctrl)
+            .push(hist_el)
+            .push(carved_ns)
+            .push(s.conv_region / 2)
+            .push(n_gdn as u32)
+            .push(block_len as u32);
+        launch_kernel(
+            f_conv,
+            [n_gdn as u32, 2, carved_ns as u32],
+            [256, 1, 1],
+            0,
+            restore_stream_handle,
+            &mut a2,
+        )?;
+
+        // 3. PLE conv history restore (slot-mapped active lanes via `sr_ctrl->flags`).
+        let f_ple = self
+            .kernels
+            .kernel("ferrite_w97_spec_restore_ple_slots")
+            .map_err(|e| RuntimeError::Backend(e.to_string()))?;
+        let mut a3 = KernelArgs::new();
+        a3.push(s.ple_conv_pre)
+            .push(ple_gvn)
+            .push(ple_hist)
+            .push(sr_ctrl)
+            .push(sr_ctrl)
+            .push(PLE_HN as u64)
+            .push(s.ple_region / 2)
+            .push((block_len as u64) * (PLE_HN as u64))
+            .push(block_len as u32);
+        launch_kernel(
+            f_ple,
+            [1, 32, c as u32],
+            [256, 1, 1],
+            0,
+            restore_stream_handle,
+            &mut a3,
+        )?;
+
+        if use_aux {
+            let done_h = self.restore_done_event.as_ref().unwrap().handle();
+            self.rt.event_record(done_h, restore_stream_handle)?;
+            self.restore_pending.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
     /// Wave 24B — build the live backend WITH the exact-trunk startup
     /// pieces: the compact scratch (the inject / readback planes), the
     /// [`ExactScratchLayout`] (per-layer GDN state, QSA page pools, the
@@ -8645,6 +10380,63 @@ impl Gfx1201LiveBackend {
         cfg: &Qwen4ModelConfig,
         max_t: usize,
         n_seqs: usize,
+        plan: &WeightUploadPlan,
+        rad: Option<&RadContainer>,
+    ) -> Result<Self, EngineError> {
+        let qsa_pages = qsa_pages_from_env();
+        Self::new_with_bindings_exact_inner(
+            rt,
+            kernels,
+            capacity_bytes,
+            cfg,
+            max_t,
+            n_seqs,
+            qsa_pages,
+            false,
+            plan,
+            rad,
+        )
+    }
+
+    /// Wave 97 / v0.2 — build the live exact-trunk backend with a shared dynamic
+    /// paged QSA KV pool (`ns_qsa = 1`, `pool_pages` physical pages shared
+    /// dynamically across `n_seqs` live slots via `qsa_page_table_dev`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_bindings_exact_paged(
+        rt: Arc<HipRuntime>,
+        kernels: LoadedKernelTable,
+        capacity_bytes: usize,
+        cfg: &Qwen4ModelConfig,
+        max_t: usize,
+        n_seqs: usize,
+        pool_pages: usize,
+        plan: &WeightUploadPlan,
+        rad: Option<&RadContainer>,
+    ) -> Result<Self, EngineError> {
+        Self::new_with_bindings_exact_inner(
+            rt,
+            kernels,
+            capacity_bytes,
+            cfg,
+            max_t,
+            n_seqs,
+            pool_pages,
+            true,
+            plan,
+            rad,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_bindings_exact_inner(
+        rt: Arc<HipRuntime>,
+        kernels: LoadedKernelTable,
+        capacity_bytes: usize,
+        cfg: &Qwen4ModelConfig,
+        max_t: usize,
+        n_seqs: usize,
+        qsa_pages: usize,
+        paged_qsa_mode: bool,
         plan: &WeightUploadPlan,
         rad: Option<&RadContainer>,
     ) -> Result<Self, EngineError> {
@@ -8686,16 +10478,15 @@ impl Gfx1201LiveBackend {
             arena.carve_bytes(SAMPLED_TOKEN_CAPACITY * std::mem::size_of::<u32>(), 256)?;
         let scratch = ActivationScratchLayout::carve(&mut arena, cfg, max_t)
             .map_err(EngineError::Hal)?;
-        // Wave 29A: `n_seqs > 1` carves the per-seq persistent state slots
-        // (GDN state + conv histories, QSA KV pools, PLE conv histories)
-        // for lockstep batched decode; `n_seqs = 1` is the chain carve.
-        // Wave 78A: the QSA page-pool capacity follows `FERRITE_MAX_CONTEXT`
-        // (default 256 pages = 1,024 tokens; 655,360 tokens = 163,840
-        // pages for the live long-context serving container).
-        let qsa_pages = qsa_pages_from_env();
-        let exact_scratch =
+        let exact_scratch = if paged_qsa_mode {
+            ExactScratchLayout::carve_exact_shared_paged(
+                &mut arena, cfg, max_t, n_seqs, qsa_pages,
+            )
+            .map_err(EngineError::Hal)?
+        } else {
             ExactScratchLayout::carve_exact_batched(&mut arena, cfg, max_t, n_seqs, qsa_pages)
-                .map_err(EngineError::Hal)?;
+                .map_err(EngineError::Hal)?
+        };
         let carved_heads = gdn_state_heads(&scratch);
         if carved_heads != cfg.n_v_heads.max(GDN_STATE_MIN_HEADS) as u32 {
             return Err(EngineError::Backend(format!(
@@ -8705,6 +10496,18 @@ impl Gfx1201LiveBackend {
         }
         let max_batch = max_t.max(1);
         let host_bufs = prealloc_host_buffers(&rt, cfg, max_batch);
+        let (host_page_tables, host_pt_staging) = if paged_qsa_mode {
+            let carved_ns = exact_scratch.n_seqs.max(1);
+            let pool = exact_scratch.qsa_pool_pages;
+            let pt_bytes = (carved_ns * pool * std::mem::size_of::<u32>()).max(64);
+            let mut pin = PinnedHost::alloc(&rt, pt_bytes).ok();
+            if let Some(p) = pin.as_mut() {
+                p.as_mut_bytes().fill(0xFF);
+            }
+            (vec![vec![u32::MAX; pool]; carved_ns], pin)
+        } else {
+            (Vec::new(), None)
+        };
         let weight_region = match rad {
             Some(container) => {
                 let (_entries, dev_total) = compute_device_layout(container, plan)
@@ -8944,6 +10747,10 @@ impl Gfx1201LiveBackend {
             gdn_fast_mid: gdn_fast_mid_default(),
             batch_seqs: 1,
             seq_slot: 0,
+            paged_qsa_mode,
+            active_slots: [0, 1, 2, 3],
+            host_page_tables,
+            host_pt_staging,
             steps: 0,
         })
     }
@@ -9142,6 +10949,8 @@ impl Gfx1201LiveBackend {
         let bindings = self.bindings.as_ref().ok_or_else(|| {
             EngineError::Backend("exact trunk needs resolved bindings".to_owned())
         })?;
+        let c = self.batch_seqs.clamp(1, 4);
+        let tok_per_seq = (t_tokens / c).max(1);
         let ctx = ExactStepCtx {
             control_dev: self.arena.slice_device_ptr(&self.control_dev),
             arena_base: self.arena.base_ptr(),
@@ -9152,7 +10961,13 @@ impl Gfx1201LiveBackend {
             seq: 0,
             state_seq: self.seq_slot,
             spec: self.spec_pack(),
-            spec_block: if self.spec.is_some() && self.spec_anchor_mode && self.batch_seqs > 1 {
+            spec_block: if self.paged_qsa_mode {
+                if self.spec_anchor_mode || c > 1 {
+                    tok_per_seq as u32
+                } else {
+                    0
+                }
+            } else if self.spec.is_some() && self.spec_anchor_mode && self.batch_seqs > 1 {
                 DF_BLOCK as u32
             } else {
                 0
@@ -9164,7 +10979,12 @@ impl Gfx1201LiveBackend {
         // Wave 38B: multi-seq speculative verify mode (spec bound + C > 1).
         // Wave 41C: only in anchor-replay mode — prefill-capture dispatches
         // as a plain chain prefill per sequence.
-        let spec_ms = self.spec.is_some() && self.spec_anchor_mode && self.batch_seqs > 1;
+        // Wave 97: disabled in `paged_qsa_mode`, which uses unified `ferrite_w97_*`
+        // slot-mapped kernels for all `C = 1..=4`.
+        let spec_ms = !self.paged_qsa_mode
+            && self.spec.is_some()
+            && self.spec_anchor_mode
+            && self.batch_seqs > 1;
         let mut launches = 0usize;
         let mut spec_inc = (0u32, 0u32, 0u32, 0u32);
         // The span window counts TAPE STEPS (host steps included), so a
@@ -9347,7 +11167,70 @@ impl Gfx1201LiveBackend {
                 }
                 continue;
             }
-            let ms = exact_step_uses_multiseq(step, self.batch_seqs);
+            if self.paged_qsa_mode {
+                if step.phase == PlanPhase::ExactPleConvInject && (self.spec_anchor_mode || c > 1) {
+                    let mut step_eff = step.clone();
+                    step_eff.kernel = "ferrite_w97_ple_conv_inject_bf16_spec_batched";
+                    let (grid, block, lds) = exact_dispatch_geometry(
+                        &step_eff,
+                        t_tokens,
+                        self.gdn_n_v_heads,
+                        &off,
+                        c,
+                    );
+                    let mut args = KernelArgs::new();
+                    pack_exact_args(&mut args, &step_eff, &ctx, exact, bindings, &off, 0);
+                    emit_one(
+                        target,
+                        launch_stream,
+                        step_eff.kernel,
+                        step.phase,
+                        step.layer,
+                        grid,
+                        block,
+                        lds,
+                        args,
+                    )?;
+                    launches += 1;
+                    continue;
+                }
+                if !self.spec_anchor_mode && c > 1 {
+                    if matches!(step.phase, PlanPhase::ExactGdnConv | PlanPhase::ExactGdnNormGate) {
+                        continue;
+                    }
+                    if step.phase == PlanPhase::ExactGdnRecurrent {
+                        let mut step_eff = step.clone();
+                        step_eff.kernel = if crate::forward_plan::w90_gdn_fp16snap_default() {
+                            "ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap"
+                        } else {
+                            "ferrite_w71_gdn_conv_recurrent_norm_gate_had_spec"
+                        };
+                        let (grid, block, lds) = exact_dispatch_geometry(
+                            &step_eff,
+                            t_tokens,
+                            self.gdn_n_v_heads,
+                            &off,
+                            c,
+                        );
+                        let mut args = KernelArgs::new();
+                        pack_exact_args(&mut args, &step_eff, &ctx, exact, bindings, &off, 0);
+                        emit_one(
+                            target,
+                            launch_stream,
+                            step_eff.kernel,
+                            step.phase,
+                            step.layer,
+                            grid,
+                            block,
+                            lds,
+                            args,
+                        )?;
+                        launches += 1;
+                        continue;
+                    }
+                }
+            }
+            let ms = !self.paged_qsa_mode && exact_step_uses_multiseq(step, self.batch_seqs);
             if step.phase == PlanPhase::ExactGdnConv {
                 if ms && in_conv_group {
                     continue;
@@ -9357,7 +11240,7 @@ impl Gfx1201LiveBackend {
                 in_conv_group = false;
             }
             if matches!(step.phase, PlanPhase::ExactQsaAttn | PlanPhase::ExactQsaIdxKeyOnly) {
-                if !(self.qsa_indexer && self.batch_seqs == 1) {
+                if !(self.qsa_indexer && (self.paged_qsa_mode || self.batch_seqs == 1)) {
                     if step.phase == PlanPhase::ExactQsaIdxKeyOnly {
                         continue;
                     }
@@ -9367,14 +11250,29 @@ impl Gfx1201LiveBackend {
                     let qsa_w = bindings.layers[layer_idx].qsa.expect("QSA bindings");
                     let carved_ns = exact.n_seqs.max(1) as u64;
                     let max_pages = exact.qsa_pages.max(1) as u32;
-                    let slot_idx = qsa_idx * carved_ns + self.seq_slot as u64;
                     let arena_base = ctx.arena_base;
-                    let tail_k_dev = arena_base
-                        + exact.qsa_idx_tail_k_all.byte_offset as u64
-                        + slot_idx * (16 * 128 * 2);
-                    let blk_k_dev = arena_base
-                        + exact.qsa_idx_blk_k_all.byte_offset as u64
-                        + slot_idx * (max_pages as u64) * (128 * 2);
+                    let tail_k_dev = if self.paged_qsa_mode {
+                        arena_base
+                            + exact.qsa_idx_tail_k_all.byte_offset as u64
+                            + qsa_idx * carved_ns * (16 * 128 * 2)
+                    } else {
+                        let slot_idx = qsa_idx * carved_ns + self.seq_slot as u64;
+                        arena_base
+                            + exact.qsa_idx_tail_k_all.byte_offset as u64
+                            + slot_idx * (16 * 128 * 2)
+                    };
+                    let blk_k_dev = if self.paged_qsa_mode {
+                        arena_base
+                            + exact.qsa_idx_blk_k_all.byte_offset as u64
+                            + qsa_idx * (max_pages as u64) * (128 * 2)
+                    } else {
+                        let slot_idx = qsa_idx * carved_ns + self.seq_slot as u64;
+                        arena_base
+                            + exact.qsa_idx_blk_k_all.byte_offset as u64
+                            + slot_idx * (max_pages as u64) * (128 * 2)
+                    };
+                    let pt_dev = arena_base + exact.qsa_page_table_dev.byte_offset as u64;
+                    let pt_stride = max_pages;
                     let qk_dev = arena_base + exact.qsa_idx_qk_bf16.byte_offset as u64;
                     let q_out_dev = arena_base + exact.qsa_idx_q_bf16.byte_offset as u64;
                     let scores_dev = arena_base + exact.qsa_idx_scores_f32.byte_offset as u64;
@@ -9429,34 +11327,68 @@ impl Gfx1201LiveBackend {
                     launches += 1;
 
                     // 2. Stream raw_k into 16-slot ring + emit completing block keys.
-                    let mut a_bkey = KernelArgs::new();
-                    a_bkey.push(qk_dev);
-                    a_bkey.push(qsa_w.qsa_k_norm);
-                    a_bkey.push(cos_dev);
-                    a_bkey.push(sin_dev);
-                    a_bkey.push(pos_dev);
-                    a_bkey.push(tail_k_dev);
-                    a_bkey.push(blk_k_dev);
-                    a_bkey.push(t_tokens as u32);
-                    a_bkey.push(max_pages);
-                    a_bkey.push(rope_theta);
-                    a_bkey.push(eps);
-                    let gx_bkey = if t_tokens >= 16 {
-                        cliff_pad((t_tokens as c_uint).div_ceil(4) + 1, 4)
+                    if self.paged_qsa_mode {
+                        let mut a_bkey = KernelArgs::new();
+                        a_bkey.push(qk_dev);
+                        a_bkey.push(qsa_w.qsa_k_norm);
+                        a_bkey.push(cos_dev);
+                        a_bkey.push(sin_dev);
+                        a_bkey.push(pos_dev);
+                        a_bkey.push(tail_k_dev);
+                        a_bkey.push(blk_k_dev);
+                        a_bkey.push(pt_dev);
+                        a_bkey.push(ctx.control_dev);
+                        a_bkey.push(pt_stride);
+                        a_bkey.push(tok_per_seq as u32);
+                        a_bkey.push(max_pages);
+                        a_bkey.push(rope_theta);
+                        a_bkey.push(eps);
+                        let gx_bkey = if c == 1 && tok_per_seq >= 16 {
+                            cliff_pad((tok_per_seq as c_uint).div_ceil(4) + 1, 4)
+                        } else {
+                            1
+                        };
+                        emit_one(
+                            target,
+                            launch_stream,
+                            "ferrite_w97_qsa_index_bkey_update_paged_bf16",
+                            PlanPhase::ExactQsaAttn,
+                            step.layer,
+                            [gx_bkey, c as c_uint, 1],
+                            [128, 1, 1],
+                            0,
+                            a_bkey,
+                        )?;
                     } else {
-                        1
-                    };
-                    emit_one(
-                        target,
-                        launch_stream,
-                        "ferrite_qsa_index_bkey_update_bf16",
-                        PlanPhase::ExactQsaAttn,
-                        step.layer,
-                        [gx_bkey, 1, 1],
-                        [128, 1, 1],
-                        0,
-                        a_bkey,
-                    )?;
+                        let mut a_bkey = KernelArgs::new();
+                        a_bkey.push(qk_dev);
+                        a_bkey.push(qsa_w.qsa_k_norm);
+                        a_bkey.push(cos_dev);
+                        a_bkey.push(sin_dev);
+                        a_bkey.push(pos_dev);
+                        a_bkey.push(tail_k_dev);
+                        a_bkey.push(blk_k_dev);
+                        a_bkey.push(t_tokens as u32);
+                        a_bkey.push(max_pages);
+                        a_bkey.push(rope_theta);
+                        a_bkey.push(eps);
+                        let gx_bkey = if t_tokens >= 16 {
+                            cliff_pad((t_tokens as c_uint).div_ceil(4) + 1, 4)
+                        } else {
+                            1
+                        };
+                        emit_one(
+                            target,
+                            launch_stream,
+                            "ferrite_qsa_index_bkey_update_bf16",
+                            PlanPhase::ExactQsaAttn,
+                            step.layer,
+                            [gx_bkey, 1, 1],
+                            [128, 1, 1],
+                            0,
+                            a_bkey,
+                        )?;
+                    }
                     launches += 1;
 
                     if step.phase == PlanPhase::ExactQsaIdxKeyOnly {
@@ -9489,44 +11421,14 @@ impl Gfx1201LiveBackend {
                         launches += 1;
 
                         let score_stride = self.qsa_score_bucket.min(max_pages).max(1);
-                        let win_max = (exact.qsa_idx_scores_f32.byte_len
-                            / (score_stride as usize * 4))
-                            .clamp(1, t_tokens);
                         let tiles = score_stride.div_ceil(16);
-                        let mut t_off = 0usize;
-                        while t_off < t_tokens {
-                            let win_t = (t_tokens - t_off).min(win_max);
-                            let qt = (win_t as u32).div_ceil(16);
-                            let tpw = (tiles.saturating_mul(qt).div_ceil(4096)).max(4);
-                            let q_win = q_out_dev + (t_off as u64) * 512 * 2;
-                            let pos_win = pos_dev + (t_off as u64) * 4;
-                            let sel_win = sel_dev + (t_off as u64) * 512 * 4;
-                            let nsel_win = nsel_dev + (t_off as u64) * 4;
-
-                            let mut a_sc = KernelArgs::new();
-                            a_sc.push(q_win);
-                            a_sc.push(blk_k_dev);
-                            a_sc.push(pos_win);
-                            a_sc.push(scores_dev);
-                            a_sc.push(score_stride);
-                            a_sc.push(win_t as u32);
-                            a_sc.push(tpw);
-                            // Suite 19A triage: baseline `ferrite_qsa_score_pages_bf16_wmma`
-                            // beats both `lds_q` (0.58-0.71x) and `m64` (0.65x) on silicon.
-                            let gx = tiles.div_ceil(tpw * 4).max(1);
-                            emit_one(
-                                target,
-                                launch_stream,
-                                "ferrite_qsa_score_pages_bf16_wmma",
-                                PlanPhase::ExactQsaAttn,
-                                step.layer,
-                                [gx, cliff_pad(qt, gx as u64 * 4), 1],
-                                [128, 1, 1],
-                                0,
-                                a_sc,
-                            )?;
-                            launches += 1;
-
+                        let emit_select = |target: &mut ExactEmitTarget<'_>,
+                                           launches: &mut usize,
+                                           pos_win: u64,
+                                           sel_win: u64,
+                                           nsel_win: u64,
+                                           win_t: usize|
+                         -> Result<(), EngineError> {
                             let use_w92_chunk_640k = self.w92_qsa_idx
                                 && std::env::var("FERRITE_W92_QSA_CHUNK_640K").as_deref() == Ok("1")
                                 && win_t <= 16
@@ -9534,7 +11436,8 @@ impl Gfx1201LiveBackend {
                                 && exact.qsa_sel_scratch.byte_len >= 2_097_152;
                             if use_w92_chunk_640k {
                                 let n_chunks = (score_stride.div_ceil(8192)).clamp(8, 32) as u32;
-                                let chunk_ids_dev = arena_base + exact.qsa_sel_scratch.byte_offset as u64;
+                                let chunk_ids_dev =
+                                    arena_base + exact.qsa_sel_scratch.byte_offset as u64;
                                 let chunk_scores_dev = chunk_ids_dev + 1_048_576;
                                 let mut a_chunk = KernelArgs::new();
                                 a_chunk.push(scores_dev);
@@ -9556,7 +11459,7 @@ impl Gfx1201LiveBackend {
                                     0,
                                     a_chunk,
                                 )?;
-                                launches += 1;
+                                *launches += 1;
 
                                 let mut a_mrg = KernelArgs::new();
                                 a_mrg.push(chunk_ids_dev);
@@ -9577,7 +11480,7 @@ impl Gfx1201LiveBackend {
                                     0,
                                     a_mrg,
                                 )?;
-                                launches += 1;
+                                *launches += 1;
                             } else if self.w92_qsa_idx && score_stride > 8192 {
                                 // Suite 19A triage: `ferrite_w92_qsa_select_wide_sampled` (2.40x)
                                 // wins across all `win_t >= 1` with 1 launch and zero merge.
@@ -9598,9 +11501,10 @@ impl Gfx1201LiveBackend {
                                     0,
                                     a_sel,
                                 )?;
-                                launches += 1;
+                                *launches += 1;
                             } else if self.qsa_split_sel && win_t <= 16 && score_stride > 2048 {
-                                let sel_base = arena_base + exact.qsa_sel_scratch.byte_offset as u64;
+                                let sel_base =
+                                    arena_base + exact.qsa_sel_scratch.byte_offset as u64;
                                 let c_ids = sel_base;
                                 let c_sc = sel_base + 262_144;
                                 let c_cnt = sel_base + 524_288;
@@ -9624,7 +11528,7 @@ impl Gfx1201LiveBackend {
                                     0,
                                     a_loc,
                                 )?;
-                                launches += 1;
+                                *launches += 1;
 
                                 let mut a_mrg = KernelArgs::new();
                                 a_mrg.push(c_ids);
@@ -9645,7 +11549,7 @@ impl Gfx1201LiveBackend {
                                     0,
                                     a_mrg,
                                 )?;
-                                launches += 1;
+                                *launches += 1;
                             } else if self.qsa_select_1024 {
                                 let mut a_sel = KernelArgs::new();
                                 a_sel.push(scores_dev);
@@ -9664,7 +11568,7 @@ impl Gfx1201LiveBackend {
                                     0,
                                     a_sel,
                                 )?;
-                                launches += 1;
+                                *launches += 1;
                             } else {
                                 let mut a_sel = KernelArgs::new();
                                 a_sel.push(scores_dev);
@@ -9683,10 +11587,111 @@ impl Gfx1201LiveBackend {
                                     0,
                                     a_sel,
                                 )?;
-                                launches += 1;
+                                *launches += 1;
                             }
+                            Ok(())
+                        };
 
-                            t_off += win_t;
+                        if self.paged_qsa_mode && c >= 2 {
+                            let max_rows_in_scores =
+                                exact.qsa_idx_scores_f32.byte_len / (score_stride as usize * 4);
+                            if t_tokens > max_rows_in_scores {
+                                return Err(EngineError::Backend(format!(
+                                    "paged QSA batched indexer: T={t_tokens} exceeds qsa_idx_scores_f32 row capacity {max_rows_in_scores} at score_stride={score_stride}"
+                                )));
+                            }
+                            let qt = (tok_per_seq as u32).div_ceil(16);
+                            let tpw = (tiles.saturating_mul(qt * c as u32).div_ceil(4096)).max(4);
+                            let gx = tiles.div_ceil(tpw * 4).max(1);
+                            let mut a_sc = KernelArgs::new();
+                            a_sc.push(q_out_dev);
+                            a_sc.push(blk_k_dev);
+                            a_sc.push(pos_dev);
+                            a_sc.push(scores_dev);
+                            a_sc.push(pt_dev);
+                            a_sc.push(ctx.control_dev);
+                            a_sc.push(pt_stride);
+                            a_sc.push(score_stride);
+                            a_sc.push(tok_per_seq as u32);
+                            a_sc.push(tpw);
+                            emit_one(
+                                target,
+                                launch_stream,
+                                "ferrite_w97_qsa_score_pages_paged_bf16_wmma",
+                                PlanPhase::ExactQsaAttn,
+                                step.layer,
+                                [gx, cliff_pad(qt, gx as u64 * 4), c as c_uint],
+                                [128, 1, 1],
+                                0,
+                                a_sc,
+                            )?;
+                            launches += 1;
+                            emit_select(target, &mut launches, pos_dev, sel_dev, nsel_dev, t_tokens)?;
+                        } else {
+                            let win_max = (exact.qsa_idx_scores_f32.byte_len
+                                / (score_stride as usize * 4))
+                                .clamp(1, t_tokens);
+                            let mut t_off = 0usize;
+                            while t_off < t_tokens {
+                                let win_t = (t_tokens - t_off).min(win_max);
+                                let qt = (win_t as u32).div_ceil(16);
+                                let tpw = (tiles.saturating_mul(qt).div_ceil(4096)).max(4);
+                                let q_win = q_out_dev + (t_off as u64) * 512 * 2;
+                                let pos_win = pos_dev + (t_off as u64) * 4;
+                                let sel_win = sel_dev + (t_off as u64) * 512 * 4;
+                                let nsel_win = nsel_dev + (t_off as u64) * 4;
+                                let gx = tiles.div_ceil(tpw * 4).max(1);
+
+                                if self.paged_qsa_mode {
+                                    let mut a_sc = KernelArgs::new();
+                                    a_sc.push(q_win);
+                                    a_sc.push(blk_k_dev);
+                                    a_sc.push(pos_win);
+                                    a_sc.push(scores_dev);
+                                    a_sc.push(pt_dev);
+                                    a_sc.push(ctx.control_dev);
+                                    a_sc.push(pt_stride);
+                                    a_sc.push(score_stride);
+                                    a_sc.push(win_t as u32);
+                                    a_sc.push(tpw);
+                                    emit_one(
+                                        target,
+                                        launch_stream,
+                                        "ferrite_w97_qsa_score_pages_paged_bf16_wmma",
+                                        PlanPhase::ExactQsaAttn,
+                                        step.layer,
+                                        [gx, cliff_pad(qt, gx as u64 * 4), 1],
+                                        [128, 1, 1],
+                                        0,
+                                        a_sc,
+                                    )?;
+                                } else {
+                                    let mut a_sc = KernelArgs::new();
+                                    a_sc.push(q_win);
+                                    a_sc.push(blk_k_dev);
+                                    a_sc.push(pos_win);
+                                    a_sc.push(scores_dev);
+                                    a_sc.push(score_stride);
+                                    a_sc.push(win_t as u32);
+                                    a_sc.push(tpw);
+                                    // Suite 19A triage: baseline `ferrite_qsa_score_pages_bf16_wmma`
+                                    // beats both `lds_q` (0.58-0.71x) and `m64` (0.65x) on silicon.
+                                    emit_one(
+                                        target,
+                                        launch_stream,
+                                        "ferrite_qsa_score_pages_bf16_wmma",
+                                        PlanPhase::ExactQsaAttn,
+                                        step.layer,
+                                        [gx, cliff_pad(qt, gx as u64 * 4), 1],
+                                        [128, 1, 1],
+                                        0,
+                                        a_sc,
+                                    )?;
+                                }
+                                launches += 1;
+                                emit_select(target, &mut launches, pos_win, sel_win, nsel_win, win_t)?;
+                                t_off += win_t;
+                            }
                         }
                     }
                 }
@@ -9696,7 +11701,7 @@ impl Gfx1201LiveBackend {
             } else {
                 manifest_kernel_name(step.kernel)
             };
-            // Wave 92: USEL union-table GQA-8 prefill attention + guarded BQ=2 pair fallback
+            // Wave 92 / Wave 97: USEL union-table GQA-8 prefill attention + guarded BQ=2 pair fallback
             // (`T >= 64`, `qsa_score_bucket > 0`, `batch_seqs == 1`), reusing dead `qsa_idx_scores_f32`.
             if base_kernel == "ferrite_attn_qsa_exact_i8"
                 && self.w92_qsa_usel
@@ -9730,7 +11735,11 @@ impl Gfx1201LiveBackend {
                     let hd = self.cfg_snapshot.head_dim as u64;
                     let page_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
                     let scale_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
-                    let pool = qsa_idx * carved_ns + self.seq_slot as u64;
+                    let pool = if self.paged_qsa_mode {
+                        qsa_idx
+                    } else {
+                        qsa_idx * carved_ns + self.seq_slot as u64
+                    };
 
                     let q_normed = p(&exact.qsa_q_normed_bf16);
                     let qg_bf16 = p(&exact.qkv_bf16);
@@ -9743,6 +11752,8 @@ impl Gfx1201LiveBackend {
                     let positions_dev = p(&exact.qsa_positions);
                     let out_i8 = p(&exact.norm_i8);
                     let out_scales = p(&exact.norm_scales);
+                    let pt_dev = p(&exact.qsa_page_table_dev);
+                    let pt_stride = pages as u32;
 
                     let mut a_bld = KernelArgs::new();
                     a_bld.push(selected_pages);
@@ -9786,10 +11797,19 @@ impl Gfx1201LiveBackend {
                     a_gqa.push(EXACT_ATTN_SCALE);
                     a_gqa.push(t_tokens as u32);
                     a_gqa.push(upitch as u32);
+                    if self.paged_qsa_mode {
+                        a_gqa.push(pt_dev);
+                        a_gqa.push(ctx.control_dev);
+                        a_gqa.push(pt_stride);
+                    }
                     emit_one(
                         target,
                         launch_stream,
-                        "ferrite_w92_attn_usel_gqa8_i8",
+                        if self.paged_qsa_mode {
+                            "ferrite_w97_attn_usel_gqa8_i8_paged"
+                        } else {
+                            "ferrite_w92_attn_usel_gqa8_i8"
+                        },
                         PlanPhase::ExactQsaAttn,
                         step.layer,
                         [2, tiles as c_uint, 1],
@@ -9814,10 +11834,19 @@ impl Gfx1201LiveBackend {
                     a_fb.push(out_scales);
                     a_fb.push(EXACT_ATTN_SCALE);
                     a_fb.push(t_tokens as u32);
+                    if self.paged_qsa_mode {
+                        a_fb.push(pt_dev);
+                        a_fb.push(ctx.control_dev);
+                        a_fb.push(pt_stride);
+                    }
                     emit_one(
                         target,
                         launch_stream,
-                        "ferrite_w92_attn_usel_fallback_pair_i8",
+                        if self.paged_qsa_mode {
+                            "ferrite_w97_attn_usel_fallback_pair_i8_paged"
+                        } else {
+                            "ferrite_w92_attn_usel_fallback_pair_i8"
+                        },
                         PlanPhase::ExactQsaAttn,
                         step.layer,
                         [2, (t_tokens as c_uint).div_ceil(2), 1],
@@ -9829,9 +11858,101 @@ impl Gfx1201LiveBackend {
                     continue;
                 }
             }
+            // Wave 97: paged multi-seq BQ=2 split-KV pair attention (`C = 1..=4`,
+            // `tok_per_seq >= 2`, `T <= 32`) + unchanged combine epilogue.
+            if self.paged_qsa_mode
+                && base_kernel == "ferrite_attn_qsa_exact_i8"
+                && self.qsa_pair_splitkv
+                && tok_per_seq >= 2
+                && t_tokens <= 32
+                && exact.qsa_splitkv_scratch.byte_len >= t_tokens * 16 * 258 * 4
+            {
+                let qsa_idx = (step.layer.expect("QSA layer") / 4) as u64;
+                let pages = exact.qsa_pages.max(1) as u64;
+                let heads = self.cfg_snapshot.n_kv_heads as u64;
+                let hd = self.cfg_snapshot.head_dim as u64;
+                let page_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
+                let scale_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
+                let pool = qsa_idx;
+                let arena_base = ctx.arena_base;
+                let p = |s: &VramSlice| arena_base + s.byte_offset as u64;
+                let skv_base = p(&exact.qsa_splitkv_scratch);
+                let max_splits =
+                    (exact.qsa_splitkv_scratch.byte_len / (t_tokens * 16 * 258 * 4)).max(1) as u32;
+                let desired_splits = if c == 1 {
+                    8u32
+                } else if t_tokens <= 16 {
+                    8
+                } else {
+                    4
+                };
+                let n_splits = desired_splits.min(max_splits).max(1);
+                let o_bytes = (t_tokens as u64) * 16 * (n_splits as u64) * 256 * 4;
+                let ml_bytes = (t_tokens as u64) * 16 * (n_splits as u64) * 4;
+                let o_part = skv_base;
+                let m_part = skv_base + o_bytes;
+                let l_part = m_part + ml_bytes;
+                let pt_dev = p(&exact.qsa_page_table_dev);
+                let pt_stride = pages as u32;
+                let tiles_per_seq = (tok_per_seq as c_uint).div_ceil(8);
+
+                let mut a_skv = KernelArgs::new();
+                a_skv.push(p(&exact.qsa_q_normed_bf16));
+                a_skv.push(p(&exact.qsa_k_pages_all) + pool * page_layer);
+                a_skv.push(p(&exact.qsa_k_scales_all) + pool * scale_layer);
+                a_skv.push(p(&exact.qsa_v_pages_all) + pool * page_layer);
+                a_skv.push(p(&exact.qsa_v_scales_all) + pool * scale_layer);
+                a_skv.push(p(&exact.qsa_selected_pages));
+                a_skv.push(p(&exact.qsa_num_sel_pages));
+                a_skv.push(p(&exact.qsa_positions));
+                a_skv.push(o_part);
+                a_skv.push(m_part);
+                a_skv.push(l_part);
+                a_skv.push(1.0f32 / (hd as f32).sqrt());
+                a_skv.push(t_tokens as u32);
+                a_skv.push(pt_dev);
+                a_skv.push(ctx.control_dev);
+                a_skv.push(pt_stride);
+                a_skv.push(tok_per_seq as u32);
+                emit_one(
+                    target,
+                    launch_stream,
+                    "ferrite_w97_attn_qsa_pair_splitkv_i8_paged",
+                    PlanPhase::ExactQsaAttn,
+                    step.layer,
+                    [2, tiles_per_seq * c as c_uint, n_splits],
+                    [128, 1, 1],
+                    0,
+                    a_skv,
+                )?;
+                launches += 1;
+
+                let mut a_cmb = KernelArgs::new();
+                a_cmb.push(o_part);
+                a_cmb.push(m_part);
+                a_cmb.push(l_part);
+                a_cmb.push(p(&exact.qkv_bf16));
+                a_cmb.push(p(&exact.norm_i8));
+                a_cmb.push(p(&exact.norm_scales));
+                a_cmb.push(n_splits);
+                emit_one(
+                    target,
+                    launch_stream,
+                    "ferrite_w83_attn_qsa_pair_splitkv_combine",
+                    PlanPhase::ExactQsaAttn,
+                    step.layer,
+                    [16, t_tokens as c_uint, 1],
+                    [64, 1, 1],
+                    0,
+                    a_cmb,
+                )?;
+                launches += 1;
+                continue;
+            }
             // Wave 83: split-KV zero-LDS BQ=2 GQA-8 f16-WMMA QSA pair decode + combine
             // for T = 2..=16 (64 CTAs at T=8, ~16x fewer KV reads than splitkv4).
-            if base_kernel == "ferrite_attn_qsa_exact_i8"
+            if !self.paged_qsa_mode
+                && base_kernel == "ferrite_attn_qsa_exact_i8"
                 && self.qsa_pair_splitkv
                 && self.batch_seqs == 1
                 && (2..=16).contains(&t_tokens)
@@ -9902,7 +12023,17 @@ impl Gfx1201LiveBackend {
                 continue;
             }
             let kernel = if base_kernel == "ferrite_attn_qsa_exact_i8" {
-                if self.qsa_pair && self.batch_seqs == 1 && t_tokens >= 64 {
+                if self.paged_qsa_mode {
+                    if c == 1 && self.qsa_pair && t_tokens >= 64 {
+                        "ferrite_w97_attn_qsa_pair_i8_lds_paged"
+                    } else if c == 1 && self.qsa_wmma && t_tokens >= 24 {
+                        "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged"
+                    } else if self.qsa_splitkv4 {
+                        "ferrite_w97_attn_qsa_splitkv4_i8_paged"
+                    } else {
+                        "ferrite_w97_attn_qsa_exact_i8_paged"
+                    }
+                } else if self.qsa_pair && self.batch_seqs == 1 && t_tokens >= 64 {
                     if self.w88_qsa_lds {
                         "ferrite_w88_attn_qsa_pair_i8_lds"
                     } else {
@@ -9986,7 +12117,7 @@ impl Gfx1201LiveBackend {
                 && step.phase == PlanPhase::ExactLmHead
                 && !take.is_some_and(|n| n <= 1)
             {
-                if self.lm_topk_gpu && t_tokens <= 8 {
+                if self.lm_topk_gpu && t_tokens <= LM_TOPK_MAX_ROWS {
                     let mut args_red = KernelArgs::new();
                     args_red.push(ctx.arena_base + exact.lm_head_logits.byte_offset as u64);
                     args_red.push(ctx.arena_base + exact.lm_head_ids.byte_offset as u64);
@@ -10072,7 +12203,10 @@ impl Gfx1201LiveBackend {
         let mut recorded = Vec::with_capacity(stage0.steps.len() + stage1.steps.len() + 16);
 
         if let Some(s) = self.spec {
-            if self.spec_anchor_mode && !self.skip_pre_step_snapshot(batch_tokens) {
+            if self.spec_anchor_mode
+                && !self.paged_qsa_mode
+                && !self.skip_pre_step_snapshot(batch_tokens)
+            {
                 let n_el = ple_exact::PLE_HIST * PLE_HN * exact.n_seqs;
                 let mut args = KernelArgs::new();
                 args.push(self.arena.slice_device_ptr(&exact.ple_conv_hist_bf16))
@@ -10222,28 +12356,59 @@ impl Gfx1201LiveBackend {
         let n_sel = EXACT_QSA_SELECTED_STRIDE;
         let (pos_off, s2p_off, nsel_off, sel_off, _) = qsa_staging_layout(self.max_batch);
         let max_pos = positions.iter().copied().max().unwrap_or(0);
-        // Wave 83: when the GPU QSA top-512 indexer is active for this step,
-        // `ferrite_qsa_select_top512` overwrites both `qsa_selected_pages` and
+        // Wave 83 / Wave 97: when the GPU QSA top-512 indexer is active for
+        // this step (C=1 legacy, or C=1..=4 in `paged_qsa_mode`),
+        // `ferrite_*_qsa_select_*` overwrites both `qsa_selected_pages` and
         // `qsa_num_sel_pages` on GPU before attention runs — skip filling up
         // to 2.0 MiB on CPU and sending it over OCuLink H2D.
-        let gpu_selects = self.qsa_indexer && self.batch_seqs == 1 && max_pos >= 2048;
+        let gpu_selects =
+            self.qsa_indexer && (self.paged_qsa_mode || self.batch_seqs == 1) && max_pos >= 2048;
         // Wave 91A: at short context (`max_pos < 2048`, so `n_pages <= 512` for
         // every row), `qsa_selected_pages[t, 0..nsel[t]]` is always `[0..nsel[t]]`,
         // all QSA attention kernels strictly bound reads by `num_sel_pages[t]`,
         // and `select_top512` does not run (`qsa_score_bucket == 0`). Cache the
-        // identity rows in `exact.qsa_selected_pages` (up to 16 spec rows) once
-        // and skip both the `t * 512` CPU fill and the 16+ KiB H2D on
-        // subsequent short steps while `qsa_sel_identity_rows >= batch_t`.
+        // identity rows in `exact.qsa_selected_pages` once and skip both the
+        // `t * 512` CPU fill and H2D while `qsa_sel_identity_rows >= batch_t`.
         let short_identity = !gpu_selects && max_pos < 2048;
         let identity_upload_rows =
             if short_identity && batch_t > 0 && self.qsa_sel_identity_rows < batch_t {
                 let exact_sel_rows = exact_sel_bytes / (n_sel * std::mem::size_of::<i32>());
                 let max_rows = self.max_batch.min(exact_sel_rows);
-                batch_t.max(16).min(max_rows)
+                let cache_floor = if self.paged_qsa_mode { 32 } else { 16 };
+                batch_t.max(cache_floor).min(max_rows)
             } else {
                 0
             };
         let upload_sel = !gpu_selects && (!short_identity || identity_upload_rows > 0);
+        // Wave 97: in `paged_qsa_mode`, validate and resolve every token's
+        // physical write page BEFORE mutating pinned staging or queueing H2D.
+        let mut paged_phys_pages: Vec<u32> = Vec::new();
+        if self.paged_qsa_mode {
+            let c = self.batch_seqs.clamp(1, 4);
+            let tok_per_seq = (batch_t / c).max(1);
+            paged_phys_pages.reserve(batch_t);
+            for (t, &pos) in positions.iter().enumerate() {
+                let batch_idx = (t / tok_per_seq).min(c - 1);
+                let slot = self.active_slots[batch_idx] as usize;
+                let logical_pg = (pos as usize) / EXACT_QSA_PAGE_SLOTS;
+                let phys_pg = self
+                    .host_page_tables
+                    .get(slot)
+                    .and_then(|pt| pt.get(logical_pg))
+                    .copied()
+                    .ok_or_else(|| {
+                        RuntimeError::Backend(format!(
+                            "paged QSA: logical page {logical_pg} (pos={pos}) out of bounds for slot {slot}"
+                        ))
+                    })?;
+                if phys_pg == u32::MAX {
+                    return Err(RuntimeError::Backend(format!(
+                        "paged QSA: unmapped logical page {logical_pg} (pos={pos}) for slot {slot}"
+                    )));
+                }
+                paged_phys_pages.push(phys_pg);
+            }
+        }
         if !short_identity {
             self.qsa_sel_identity_rows = 0;
         }
@@ -10253,15 +12418,23 @@ impl Gfx1201LiveBackend {
             pos_buf.copy_from_slice(positions);
             let s2p_buf = std::slice::from_raw_parts_mut(pin_base.add(s2p_off).cast::<u32>(), batch_t);
             if gpu_selects {
-                for t in 0..batch_t {
-                    s2p_buf[t] = positions[t] / EXACT_QSA_PAGE_SLOTS as u32;
+                if self.paged_qsa_mode {
+                    s2p_buf.copy_from_slice(&paged_phys_pages);
+                } else {
+                    for t in 0..batch_t {
+                        s2p_buf[t] = positions[t] / EXACT_QSA_PAGE_SLOTS as u32;
+                    }
                 }
             } else if short_identity {
                 let nsel_buf =
                     std::slice::from_raw_parts_mut(pin_base.add(nsel_off).cast::<u32>(), batch_t);
                 for t in 0..batch_t {
                     let pos = positions[t];
-                    s2p_buf[t] = pos / EXACT_QSA_PAGE_SLOTS as u32;
+                    s2p_buf[t] = if self.paged_qsa_mode {
+                        paged_phys_pages[t]
+                    } else {
+                        pos / EXACT_QSA_PAGE_SLOTS as u32
+                    };
                     nsel_buf[t] = (pos + 1).div_ceil(EXACT_QSA_PAGE_SLOTS as u32);
                 }
                 if identity_upload_rows > 0 {
@@ -10290,7 +12463,11 @@ impl Gfx1201LiveBackend {
                     // long context (> 512 pages) keeps 16 sink pages (0..16) +
                     // 496 most-recent pages ending at pos / 4.
                     let (page, _) = qsa_page_mapping(pos, n_sel);
-                    s2p_buf[t] = page;
+                    s2p_buf[t] = if self.paged_qsa_mode {
+                        paged_phys_pages[t]
+                    } else {
+                        page
+                    };
                     let row = &mut sel_buf[t * n_sel..(t + 1) * n_sel];
                     nsel_buf[t] = qsa_fill_selected_pages(pos, n_sel, row);
                 }
@@ -10350,7 +12527,13 @@ impl Gfx1201LiveBackend {
     ) -> Result<(), RuntimeError> {
         self.control_host = step_ctrl;
         self.control_host.batch_tokens = batch_tokens as u32;
-        self.control_host.num_seqs_decode = batch_tokens as u32;
+        if self.paged_qsa_mode {
+            let c = self.batch_seqs.clamp(1, 4);
+            self.control_host.num_seqs_decode = c as u32;
+            self.control_host.flags = StepControlSlot::pack_slot_map(&self.active_slots[..c]);
+        } else {
+            self.control_host.num_seqs_decode = batch_tokens as u32;
+        }
         self.control_host.step_index = self.steps as u32;
         let mut positions4 = [0u32; 4];
         for (i, p) in positions.iter().enumerate().take(4) {
@@ -10939,10 +13122,10 @@ impl Gfx1201LiveBackend {
         )
     }
 
-    /// Wave 80 / 89: bucketed QSA score width (0 when `max_pos < 2048` or
+    /// Wave 80 / 89 / 97: bucketed QSA score width (0 when `max_pos < 2048` or
     /// indexer off; else `ceil(max_complete / 4096) * 4096`).
     fn compute_qsa_score_bucket(&self, max_pos: u32) -> u32 {
-        if self.qsa_indexer && self.batch_seqs == 1 && max_pos >= 2048 {
+        if self.qsa_indexer && (self.paged_qsa_mode || self.batch_seqs == 1) && max_pos >= 2048 {
             let max_complete = (max_pos + 1) / 4;
             let step = 4096;
             max_complete.div_ceil(step) * step
@@ -11034,6 +13217,95 @@ impl Gfx1201LiveBackend {
         res
     }
 
+    /// Wave 97 / v0.2 — prewarm spec-verify AQL `PassTape` / HIP graphs for each
+    /// active batch size `c` in `active_c_values` (1..=min(n_seqs, 4)) and each
+    /// per-sequence verify block width `w` in `widths` (`total_t = c * w`).
+    /// Temporarily uploads identity page-table entries (`0..max_page`) for
+    /// dummy `active_slots = [0..c]`, captures/compiles the slot-invariant
+    /// tapes/graphs (`key_seq_slot = 0`), and restores all slot/page-table
+    /// state cleanly before returning.
+    pub fn prewarm_spec_verify_graphs_paged(
+        &mut self,
+        active_c_values: &[usize],
+        widths: &[usize],
+        bucket_positions: &[usize],
+    ) -> Result<usize, RuntimeError> {
+        if !self.paged_qsa_mode {
+            return Err(RuntimeError::Backend(
+                "prewarm_spec_verify_graphs_paged requires new_with_bindings_exact_paged".to_owned(),
+            ));
+        }
+        if self.spec.is_none() || (!self.exact_hip_graph && !self.aql_tape_enabled) {
+            return Ok(0);
+        }
+        let (carved_ns, pool_pages) = {
+            let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+            (exact.n_seqs.max(1), exact.qsa_pool_pages)
+        };
+        let prev_batch_seqs = self.batch_seqs;
+        let prev_seq_slot = self.seq_slot;
+        let prev_active_slots = self.active_slots;
+        let prev_anchor = self.spec_anchor_mode;
+        let prev_bucket = self.qsa_score_bucket;
+        let prev_identity = self.qsa_sel_identity_rows;
+
+        let max_c = active_c_values
+            .iter()
+            .copied()
+            .filter(|&c| c >= 1 && c <= carved_ns.min(4))
+            .max()
+            .unwrap_or(0);
+        let max_pos = bucket_positions.iter().copied().max().unwrap_or(0);
+        let max_init_pages = ((max_pos / EXACT_QSA_PAGE_SLOTS) + 2).min(pool_pages);
+        let saved_pt_prefixes: Vec<Vec<u32>> = (0..max_c)
+            .map(|s| self.host_page_tables[s][..max_init_pages].to_vec())
+            .collect();
+        let identity_pt: Vec<u32> = (0..max_init_pages).map(|i| i as u32).collect();
+
+        let res = (|| -> Result<usize, RuntimeError> {
+            for s in 0..max_c {
+                if !identity_pt.is_empty() {
+                    self.upload_page_table_slot(s, &identity_pt)?;
+                }
+            }
+            let mut total_captured = 0usize;
+            for &c in active_c_values {
+                if c == 0 || c > carved_ns.min(4) {
+                    continue;
+                }
+                let dummy_slots: Vec<u32> = (0..c as u32).collect();
+                self.set_active_slots(&dummy_slots)?;
+                let total_widths: Vec<usize> = widths
+                    .iter()
+                    .copied()
+                    .filter_map(|w| w.checked_mul(c))
+                    .filter(|&t| t > 0 && t <= self.max_batch)
+                    .collect();
+                if !total_widths.is_empty() {
+                    total_captured +=
+                        self.prewarm_spec_verify_graphs_inner(&total_widths, bucket_positions)?;
+                }
+            }
+            Ok(total_captured)
+        })();
+
+        for (s, saved) in saved_pt_prefixes.iter().enumerate() {
+            if !saved.is_empty() {
+                let _ = self.upload_page_table_slot(s, saved);
+            }
+        }
+        let _ = self.stream.synchronize();
+        self.batch_seqs = prev_batch_seqs;
+        self.seq_slot = prev_seq_slot;
+        self.active_slots = prev_active_slots;
+        self.spec_anchor_mode = prev_anchor;
+        self.qsa_score_bucket = prev_bucket;
+        self.qsa_sel_identity_rows = prev_identity;
+        self.prestaged_qsa_ctrl = None;
+        self.prestaged_ctrl_snapshot = None;
+        res
+    }
+
     fn prewarm_spec_verify_graphs_inner(
         &mut self,
         widths: &[usize],
@@ -11057,10 +13329,16 @@ impl Gfx1201LiveBackend {
             for &base_pos in positions_for_buckets {
                 let qsa_score_bucket = self.compute_qsa_score_bucket(base_pos as u32);
                 self.qsa_score_bucket = qsa_score_bucket;
+                let key_slot = exact_graph_key_seq_slot(
+                    self.paged_qsa_mode,
+                    true,
+                    self.active_slots[0],
+                    self.seq_slot,
+                );
                 let key: ExactGraphKey = (
                     w,
                     self.batch_seqs,
-                    self.seq_slot,
+                    key_slot,
                     true,
                     true,
                     qsa_score_bucket,
@@ -11152,7 +13430,11 @@ impl Gfx1201LiveBackend {
                 self.exact_graph_seen.insert(key, 2);
                 captured += 1;
             }
-            if w >= 2 && self.spec_restore_graph && self.spec_restore.is_some() {
+            if !self.paged_qsa_mode
+                && w >= 2
+                && self.spec_restore_graph
+                && self.spec_restore.is_some()
+            {
                 let c = self.batch_seqs.min(4).max(1);
                 let use_aux = (self.restore_overlap || self.async_gdn_commit)
                     && self.aux_stream.is_some()
@@ -11255,6 +13537,7 @@ impl Gfx1201LiveBackend {
         }
         let current_snapshot = (
             self.batch_seqs,
+            self.active_slots,
             self.gdn_src_slots,
             self.spec.is_some(),
             self.spec_anchor_mode,
@@ -11275,14 +13558,21 @@ impl Gfx1201LiveBackend {
         let in_graph_bcast =
             self.inject_token_embeddings_hc_enter_h2d_mode(token_embeddings_bf16, !cpu_seam)?;
         if !prestaged_hit {
-            let ctrl_batch = if self.spec.is_some() && self.spec_anchor_mode {
+            let ctrl_batch = if self.paged_qsa_mode {
+                let c = self.batch_seqs.clamp(1, 4);
+                (batch_tokens / c).max(1)
+            } else if self.spec.is_some() && self.spec_anchor_mode {
                 DF_BLOCK.min(batch_tokens)
             } else if batched {
                 1
             } else {
                 batch_tokens
             };
-            let ctrl_pos_n = if batched && self.spec.is_none() { 1 } else { 4 };
+            let ctrl_pos_n = if batched && self.spec.is_none() && !self.paged_qsa_mode {
+                1
+            } else {
+                4
+            };
             self.push_exact_control(
                 step_ctrl,
                 ctrl_batch,
@@ -11293,10 +13583,16 @@ impl Gfx1201LiveBackend {
         let max_pos = positions.iter().copied().max().unwrap_or(0);
         let qsa_score_bucket = self.compute_qsa_score_bucket(max_pos);
         self.qsa_score_bucket = qsa_score_bucket;
+        let key_slot = exact_graph_key_seq_slot(
+            self.paged_qsa_mode,
+            self.spec_anchor_mode,
+            self.active_slots[0],
+            self.seq_slot,
+        );
         let key: ExactGraphKey = (
             batch_tokens,
             self.batch_seqs,
-            self.seq_slot,
+            key_slot,
             self.spec.is_some(),
             self.spec_anchor_mode,
             qsa_score_bucket,
@@ -11596,7 +13892,7 @@ impl Gfx1201LiveBackend {
             return Ok(Vec::new());
         }
         if self.lm_argmax_gpu {
-            if self.lm_topk_gpu && batch_tokens <= 8 {
+            if self.lm_topk_gpu && batch_tokens <= LM_TOPK_MAX_ROWS {
                 let bytes = batch_tokens * 64 * std::mem::size_of::<f32>();
                 self.rt.memcpy_dtoh_async(
                     self.host_topk_logits.as_mut_ptr().cast::<std::ffi::c_void>(),
@@ -12774,8 +15070,9 @@ long fake_get(const char* name) {{
         // + Wave 90   (+11: 8 trunk kernels + 3 drafter conv fusions)
         // + Wave 91   (+4: w91_shexp_gate_up_silu_wmma_t16, w91_shexp_fwht_down_f32_wmma_t16, w91_dense_bf16_proj_wmma_t16, w91_router_topk8_wmma_fused_buildgrp)
         // + Wave 92   (+11: 4 qsa indexer + 3 usel prefill + 4 pk_moe_lowt / moe_prefetch)
-        // -> 264 entry points.
-        assert_eq!(names.len(), 264, "the manifest carries 264 entry points");
+        // + Wave 97   (+13: shared dynamic paged QSA KV + compacted-slot PLE continuous batching)
+        // -> 277 entry points.
+        assert_eq!(names.len(), 277, "the manifest carries 277 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -12784,7 +15081,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 264);
+        assert_eq!(table.len(), 277);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -17789,5 +20086,348 @@ long fake_get(const char* name) {{
                 .all(|s| s.barrier),
             "pk_moe steps remain serialized"
         );
+    }
+
+    #[test]
+    fn w97_paged_qsa_kernel_tables_indexer_and_graph_key_invariance() {
+        let counts = hip_param_counts();
+        let expected_blocks: [(&str, u32, usize); 13] = [
+            ("ferrite_w97_spec_restore_ple_slots", 256, 9),
+            ("ferrite_w97_ple_conv_inject_bf16_spec_batched", 256, 9),
+            ("ferrite_w97_qsa_index_bkey_update_paged_bf16", 128, 14),
+            ("ferrite_w97_qsa_score_pages_paged_bf16_wmma", 128, 10),
+            ("ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q", 128, 10),
+            ("ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64", 128, 10),
+            ("ferrite_w97_attn_qsa_exact_i8_paged", 32, 16),
+            ("ferrite_w97_attn_qsa_splitkv4_i8_paged", 128, 16),
+            ("ferrite_w97_attn_qsa_pair_splitkv_i8_paged", 128, 17),
+            ("ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged", 128, 15),
+            ("ferrite_w97_attn_qsa_pair_i8_lds_paged", 32, 16),
+            ("ferrite_w97_attn_usel_gqa8_i8_paged", 256, 19),
+            ("ferrite_w97_attn_usel_fallback_pair_i8_paged", 32, 17),
+        ];
+        for (name, threads, argc) in expected_blocks {
+            assert_eq!(
+                kernel_block_threads(name),
+                threads,
+                "kernel_block_threads mismatch for {name}"
+            );
+            assert_eq!(
+                exact_kernel_block_threads(name),
+                threads,
+                "exact_kernel_block_threads mismatch for {name}"
+            );
+            let hip_argc = *counts
+                .get(name)
+                .unwrap_or_else(|| panic!("{name}: missing .hip signature"));
+            assert_eq!(hip_argc, argc, "{name} .hip param count mismatch");
+        }
+
+        // All 4 paged QSA indexer kernels must classify as QSA indexer kernels
+        // so `apply_aql_concurrency` overlaps QK-norm/KV-store with them.
+        for name in [
+            "ferrite_w97_qsa_index_bkey_update_paged_bf16",
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma",
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q",
+            "ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64",
+        ] {
+            assert!(
+                is_qsa_indexer_kernel(name),
+                "{name} must be recognized by is_qsa_indexer_kernel"
+            );
+        }
+        for name in [
+            "ferrite_w97_attn_qsa_exact_i8_paged",
+            "ferrite_w97_attn_qsa_pair_splitkv_i8_paged",
+            "ferrite_w97_ple_conv_inject_bf16_spec_batched",
+        ] {
+            assert!(
+                !is_qsa_indexer_kernel(name),
+                "{name} must not classify as an indexer kernel"
+            );
+        }
+
+        // StepControlSlot slot-map packing + graph-key slot-invariance.
+        let flags = StepControlSlot::pack_slot_map(&[3, 1, 0, 2]);
+        assert_eq!(StepControlSlot::decode_slot_id(flags, 0), 3);
+        assert_eq!(StepControlSlot::decode_slot_id(flags, 1), 1);
+        assert_eq!(StepControlSlot::decode_slot_id(flags, 2), 0);
+        assert_eq!(StepControlSlot::decode_slot_id(flags, 3), 2);
+
+        // In paged spec-anchor mode, graph key seq_slot collapses to 0 across all active slots.
+        for slot in 0..4u32 {
+            assert_eq!(exact_graph_key_seq_slot(true, true, slot, slot), 0);
+            // In paged prefill mode (!spec_anchor), graph key keeps active_slot0.
+            assert_eq!(exact_graph_key_seq_slot(true, false, slot, 0), slot);
+            // In legacy mode, graph key keeps seq_slot verbatim.
+            assert_eq!(exact_graph_key_seq_slot(false, true, 0, slot), slot);
+            assert_eq!(exact_graph_key_seq_slot(false, false, 0, slot), slot);
+        }
+    }
+
+    #[test]
+    fn w97_coalescing_helpers_handle_runs_duplicates_and_order() {
+        assert!(coalesce_contiguous_indices(&mut []).is_empty());
+        assert_eq!(coalesce_contiguous_indices(&mut [7]), vec![(7, 1)]);
+        assert_eq!(
+            coalesce_contiguous_indices(&mut [10, 4, 5, 11, 5, 9, 2, 12]),
+            vec![(2, 1), (4, 2), (9, 4)]
+        );
+
+        assert!(coalesce_physical_page_runs(&[]).is_empty());
+        assert_eq!(coalesce_physical_page_runs(&[42]), vec![(42, 1, 0)]);
+        // Non-monotonic physical pages preserve logical backup offsets while
+        // coalescing strictly ascending contiguous runs.
+        assert_eq!(
+            coalesce_physical_page_runs(&[10, 11, 12, 5, 6, 9, 2, 3]),
+            vec![(10, 3, 0), (5, 2, 3), (9, 1, 5), (2, 2, 6)]
+        );
+    }
+
+    #[test]
+    fn w97_paged_backend_aql_spec_lifecycle_and_topk32() {
+        let _guard = FAKE_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = fake_live();
+        fake_reset(&rt);
+        let kernels = LoadedKernelTable::load_from_paths(
+            &rt,
+            &fake_module_specs()
+                .iter()
+                .map(|(p, k)| (*p, k.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .expect("fake kernel table");
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        let upload = synthetic_w5_plan();
+        let mut backend = Gfx1201LiveBackend::new_with_bindings_exact_paged(
+            rt.clone(),
+            kernels,
+            1usize << 30,
+            &cfg,
+            64,
+            4,
+            256,
+            &upload,
+            None,
+        )
+        .expect("fake paged exact backend must build");
+
+        assert!(backend.is_paged_qsa());
+        assert_eq!(backend.qsa_pool_pages(), 256);
+        assert_eq!(backend.active_slots(), &[0]);
+        assert!(backend.exact_scratch().as_ref().unwrap().shared_qsa_pool);
+
+        // Slot validation rejects empty, > 4, OOB, and duplicate slots.
+        assert!(backend.set_active_slots(&[]).is_err());
+        assert!(backend.set_active_slots(&[0, 1, 2, 3, 4]).is_err());
+        assert!(backend.set_active_slots(&[4]).is_err());
+        assert!(backend.set_active_slots(&[1, 2, 1]).is_err());
+
+        // Enable DFlash2 spec and verify FP16 spec_buf sizing (~50% of FP32 at C=4).
+        backend.enable_dflash2_spec().expect("enable_dflash2_spec");
+        let spec_bytes = backend.spec_buf.as_ref().unwrap().bytes();
+        let n_gdn = (0..cfg.n_layers).filter(|l| l % 4 != 3).count() as u64;
+        let state_el = backend.gdn_n_v_heads as u64 * 128 * 128;
+        let fp32_snaps_bytes = (4u64 * (DF_BLOCK as u64 - 1) * n_gdn * state_el * 4) as usize;
+        if crate::forward_plan::w90_gdn_fp16snap_default() {
+            assert!(
+                spec_bytes < fp32_snaps_bytes * 6 / 10,
+                "FP16 spec_buf ({spec_bytes} B) must be ~50% smaller than FP32 snaps ({fp32_snaps_bytes} B)"
+            );
+        }
+
+        // Page-table upload/update validation and unmapped-page rejection in qsa_upload_planes.
+        assert!(backend.upload_page_table_slot(4, &[0]).is_err());
+        assert!(backend.upload_page_table_slot(0, &[256]).is_err());
+        assert!(backend.update_page_table_entries(0, &[(0, 5), (999, 1)]).is_err());
+        assert_eq!(
+            backend.host_page_tables[0][0],
+            u32::MAX,
+            "atomic validation must not partially mutate host_page_tables on error"
+        );
+        backend.set_active_slots(&[2]).expect("slot 2 active");
+        assert!(
+            backend.qsa_upload_planes(&[0, 1, 2, 3]).is_err(),
+            "unmapped page must fail cleanly in paged_qsa_mode"
+        );
+        backend
+            .upload_page_table_slot(2, &[10, 11, 12])
+            .expect("upload slot 2 pt");
+        backend
+            .update_page_table_entries(2, &[(4, 20), (3, 19), (6, 22)])
+            .expect("incremental pt update");
+        assert_eq!(backend.host_page_tables[2][0], 10);
+        assert_eq!(backend.host_page_tables[2][3], 19);
+        assert_eq!(backend.host_page_tables[2][4], 20);
+        assert_eq!(backend.host_page_tables[2][6], 22);
+        backend
+            .qsa_upload_planes(&[0, 1, 2, 3, 12, 13, 16, 17])
+            .expect("mapped pages upload cleanly");
+
+        // Record AQL steps for C=1 on slot 2 (T=8, spec_anchor=true, bucket=4096).
+        backend.set_qsa_indexer(true);
+        backend.set_spec_anchor_mode(true);
+        backend.qsa_score_bucket = 4096;
+        {
+            let exact = backend.exact_scratch.as_mut().unwrap();
+            exact.qsa_pages = 4096;
+            exact.qsa_idx_scores_f32.byte_len = 40 * 1024 * 1024;
+        }
+        let rec_c1 = backend
+            .record_exact_steps_for_aql(8, true, true, false)
+            .expect("record C=1 slot-2 paged AQL steps");
+        assert!(
+            !rec_c1.iter().any(|s| s.kernel == "ferrite_dflash_copy_bf16"),
+            "paged mode must skip separate pre-step PLE D2D snapshot"
+        );
+        let ple_c1 = rec_c1
+            .iter()
+            .find(|s| s.phase == PlanPhase::ExactPleConvInject)
+            .expect("PLE step");
+        assert_eq!(ple_c1.kernel, "ferrite_w97_ple_conv_inject_bf16_spec_batched");
+        assert_eq!(ple_c1.grid, [1, 32, 1]);
+        assert_eq!(ple_c1.block, [256, 1, 1]);
+        assert_eq!(ple_c1.args.count(), 9);
+        assert!(rec_c1.iter().any(|s| s.kernel == "ferrite_w97_qsa_index_bkey_update_paged_bf16" && s.args.count() == 14));
+        assert!(rec_c1.iter().any(|s| s.kernel == "ferrite_w97_qsa_score_pages_paged_bf16_wmma" && s.args.count() == 10));
+        assert!(rec_c1.iter().any(|s| s.kernel == "ferrite_w97_attn_qsa_pair_splitkv_i8_paged" && s.grid == [2, 1, 8] && s.block == [128, 1, 1] && s.args.count() == 17));
+        assert!(rec_c1.iter().any(|s| s.phase == PlanPhase::ExactQsaQkNormRopeKv && !s.barrier));
+        assert!(!rec_c1.iter().any(|s| s.kernel.ends_with("_multiseq")));
+
+        // Record AQL steps for C=4 active_slots=[3, 1, 0, 2] at T=32 (block_len=8):
+        // verify batched paged PLE, GDN, indexer, pair split-KV, and LM-head top-64 at T=32!
+        backend
+            .set_active_slots(&[3, 1, 0, 2])
+            .expect("set 4 active slots");
+        assert_eq!(backend.active_slots(), &[3, 1, 0, 2]);
+        let rec_c4 = backend
+            .record_exact_steps_for_aql(32, true, true, false)
+            .expect("record C=4 T=32 paged AQL steps");
+        let ple_c4 = rec_c4
+            .iter()
+            .find(|s| s.phase == PlanPhase::ExactPleConvInject)
+            .expect("PLE step C=4");
+        assert_eq!(ple_c4.kernel, "ferrite_w97_ple_conv_inject_bf16_spec_batched");
+        assert_eq!(ple_c4.grid, [1, 32, 4]);
+        let gdn_c4 = rec_c4
+            .iter()
+            .find(|s| s.phase == PlanPhase::ExactGdnRecurrent)
+            .expect("GDN step C=4");
+        assert_eq!(gdn_c4.grid[2], 4);
+        assert_eq!(gdn_c4.args.count(), 29);
+        assert!(rec_c4.iter().any(|s| {
+            s.kernel == "ferrite_qknorm_rope_kv_store_exact_i8"
+                && s.grid == [32, QSA_NORM_TASKS as u32, 1]
+                && !s.barrier
+        }));
+        assert!(rec_c4.iter().any(|s| {
+            s.kernel == "ferrite_w97_qsa_index_bkey_update_paged_bf16" && s.grid == [1, 4, 1]
+        }));
+        assert!(rec_c4.iter().any(|s| {
+            s.kernel == "ferrite_w97_qsa_score_pages_paged_bf16_wmma" && s.grid[2] == 4
+        }));
+        assert!(rec_c4.iter().any(|s| {
+            s.kernel == "ferrite_w97_attn_qsa_pair_splitkv_i8_paged"
+                && s.grid == [2, 4, 4]
+                && s.block == [128, 1, 1]
+                && s.args.count() == 17
+        }));
+        assert!(rec_c4.iter().any(|s| {
+            s.kernel == "ferrite_w88_lm_head_reduce_topk64" && s.grid == [32, 1, 1]
+        }));
+
+        // Verify USEL paged prefill at C=1, T=64, spec_anchor=false.
+        backend.set_active_slots(&[2]).expect("slot 2 prefill");
+        backend.set_spec_anchor_mode(false);
+        backend.set_w92_qsa_usel(true);
+        let rec_usel = backend
+            .record_exact_steps_for_aql(64, true, false, false)
+            .expect("record C=1 T=64 paged USEL prefill");
+        assert!(rec_usel.iter().any(|s| s.kernel == "ferrite_ple_conv_inject_bf16"));
+        assert!(rec_usel.iter().any(|s| s.kernel == "ferrite_w97_attn_usel_gqa8_i8_paged" && s.block == [256, 1, 1] && s.args.count() == 19));
+        assert!(rec_usel.iter().any(|s| s.kernel == "ferrite_w97_attn_usel_fallback_pair_i8_paged" && s.block == [32, 1, 1] && s.args.count() == 17));
+
+        // Verify interleaved prefill (`set_spec_anchor_mode(false)`) preserves sibling
+        // `gdn_src_slots`, while `restore_spec_state_slots`, `flush_gdn_snap_slot`, and
+        // `reset_decode_slot` update ONLY their targeted slots.
+        backend.set_zero_copy_gdn_restore(true);
+        backend.set_spec_anchor_mode(true);
+        backend.gdn_src_slots = [2, 5, 1, 4];
+        backend.set_spec_anchor_mode(false);
+        assert_eq!(
+            backend.gdn_src_slots(),
+            [2, 5, 1, 4],
+            "paged_qsa_mode must preserve sibling gdn_src_slots across interleaved prefill"
+        );
+        backend.set_spec_anchor_mode(true);
+        backend
+            .restore_spec_state_slots(&[3, 1], &[4, 8], 8)
+            .expect("restore_spec_state_slots");
+        assert_eq!(backend.gdn_src_slots(), [2, -1, 1, 3]);
+        backend.flush_gdn_snap_slot(3).expect("flush slot 3");
+        assert_eq!(backend.gdn_src_slots(), [2, -1, 1, -1]);
+        backend.reset_decode_slot(2).expect("reset slot 2");
+        assert_eq!(backend.gdn_src_slots(), [2, -1, -1, -1]);
+
+        // Verify single-seq per-slot checkpoint save/restore and CoW / page backup.
+        backend.exact_scratch.as_mut().unwrap().qsa_pages = 256;
+        let ckpt = backend
+            .save_recurrent_checkpoint_slot(0)
+            .expect("save slot 0 checkpoint");
+        assert_eq!(
+            backend.gdn_src_slots()[0],
+            -1,
+            "save_recurrent_checkpoint_slot must flush pending zero-copy snap first"
+        );
+        assert_eq!(
+            ckpt.gdn_state.len(),
+            backend.exact_scratch().as_ref().unwrap().gdn_state_all.byte_len / 4
+        );
+        backend
+            .restore_recurrent_checkpoint_slot(3, &ckpt)
+            .expect("restore single-seq checkpoint into slot 3");
+        backend.copy_qsa_kv_page(0, 5).expect("CoW page copy");
+        let pg_bak = backend
+            .save_qsa_kv_pages(&[0, 1, 5])
+            .expect("save scattered physical pages");
+        assert_eq!(pg_bak.n_pages, 3);
+        backend
+            .restore_qsa_kv_pages(&[10, 11, 12], &pg_bak)
+            .expect("restore into contiguous destination pages");
+
+        // Verify lm_head_topk_from_last_step_into supports row 31 (LM_TOPK_MAX_ROWS = 32).
+        backend.last_lm_batch_t = 32;
+        backend.host_topk_synced.set(true);
+        unsafe {
+            let logits = std::slice::from_raw_parts_mut(
+                backend.host_topk_logits.as_mut_ptr().cast::<f32>(),
+                LM_TOPK_MAX_ROWS * 64,
+            );
+            let ids = std::slice::from_raw_parts_mut(
+                backend.host_topk_ids.as_mut_ptr().cast::<i32>(),
+                LM_TOPK_MAX_ROWS * 64,
+            );
+            logits.fill(f32::NAN);
+            ids.fill(-1);
+            logits[31 * 64] = 9.5;
+            ids[31 * 64] = 1234;
+            logits[31 * 64 + 1] = 8.25;
+            ids[31 * 64 + 1] = 5678;
+        }
+        let mut top = Vec::new();
+        backend.lm_head_topk_from_last_step_into(31, 2, &mut top);
+        assert_eq!(top, vec![(1234, 9.5), (5678, 8.25)]);
+
+        // Verify prewarm_spec_verify_graphs_paged captures graphs and restores state cleanly.
+        backend.set_active_slots(&[2]).expect("restore slot 2");
+        backend.set_exact_hip_graph(true);
+        backend.set_aql_tape_enabled(false);
+        let captured = backend
+            .prewarm_spec_verify_graphs_paged(&[1, 2, 4], &[4, 8], &[0])
+            .expect("prewarm_spec_verify_graphs_paged");
+        assert_eq!(captured, 6, "3 batch sizes x 2 widths x 1 bucket = 6 graphs");
+        assert_eq!(backend.active_slots(), &[2]);
+        assert_eq!(backend.host_page_tables[2][0], 10);
+        assert_eq!(backend.host_page_tables[0][0], u32::MAX);
     }
 }

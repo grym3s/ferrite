@@ -16,6 +16,7 @@
 +-------------------------------------------------------------------+
 |  ferrite-api     (protocol v1, uds, engine_bridge)                |
 |  Bin: ferrited                                                    |
+|  C=1..=4 Continuous Batcher + Shared 640K PagedKvPool + CoW,      |
 |  32-slot PrefixCheckpointCache + Host-RAM QSA KV swap,            |
 |  MADV_WILLNEED prefault, adaptive PLE guard, fail-stop recovery   |
 +---------------------------------+---------------------------------+
@@ -31,9 +32,9 @@
 +---+-----------+-----------+---+       |  ferrite-kernel-parity,   |
     |           |           |           |  ferrite-profile,         |
     v           v           v           |  ferrite-dflash2-parity,  |
-+--------+ +--------+ +------------+    |  ferrite-spec-parity      |
-|ferrite-| |ferrite-| |ferrite-    |    +-------------+-------------+
-|kv      | |kernels | |weights     |                  |
++--------+ +--------+ +------------+    |  ferrite-spec-parity,     |
+|ferrite-| |ferrite-| |ferrite-    |    |  ferrite-paged-parity     |
+|kv      | |kernels | |weights     |    +-------------+-------------+
 |Pool,   | |22 HIP  | |.rad v2 mmap|                  |
 |Hybrid  | |HSACOs  | |TrellisMad /|                  |
 |Prefix  | |        | |w4nl64a8h,  |                  |
@@ -57,11 +58,11 @@ Core architectural invariants:
 - **`ferrite-hal`:** Dynamic `libloading` HIP & ROCr/HSA FFI, strict `gfx1201` selection (`R9700_PROFILE`), `VramArenaPlanner` (`align_up` 256 B), 64-byte `StepControlSlot`, typed `KernelArgs`, pure-Rust ELF/MsgPack code-object decoder (`aql_code.rs`), and direct HSA AQL `OwnedAqlPassTape` / `OwnedAqlTapeDispatcher` (`hsa_aql.rs`).
 - **`ferrite-kernels`:** ROCm 10.1 build pipeline (`build.rs`) compiling 22 HIP modules under [`kernels/hip/gfx1201/`](../kernels/hip/gfx1201) into `GFX1201_BUNDLES` with Wave32 (`__AMDGCN_WAVEFRONT_SIZE__ == 32`) zero-spill invariants.
 - **`ferrite-weights`:** `.rad` v2 quantized model container reader (`rad.rs`), placement classifier (`uploader.rs`), `TrellisMad` / `w4nl64a8h` / `FWHT-128` CPU reference & GPU relayout decoders (`quant_ref.rs`, `relayout.rs`, `relayout_gpu.rs`), BPE tokenizer (`tokenizer.rs`), and `PleNgramTable`.
-- **`ferrite-kv`:** Paged QSA KV pool geometry (`i8` `516 B/tok/head` and `i4r` `260 B/tok/head`, 4-token blocks), GDN/conv/QSA rollback bookkeeping (`pool.rs`), and content-hashed `HybridPrefixCache` (`prefix_cache.rs`).
+- **`ferrite-kv`:** Shared dynamic `PagedKvPool` (`163,840` physical 4-token QSA pages = `655,360` tokens shared across `C=1..=4` slots, refcounted zero-copy prefix adoption, CoW partial-page detachment, cached-page LRU reclamation), QSA KV geometry (`i8` `516 B/tok/head` and `i4r` `260 B/tok/head`), GDN/conv/QSA rollback bookkeeping (`pool.rs`), and content-hashed `HybridPrefixCache` (`prefix_cache.rs`).
 - **`ferrite-runtime`:** `Qwen4ModelConfig` (40 layers: 30 GDN + 10 QSA where `layer % 4 == 3`, PLE at layer 1), `Gfx1201LiveBackend`, `ForwardPlan`, `Dflash2Runner`, `DraftVocab`, `DraftPolicy`, `SuffixDrafter`, `PleExact`, and `bounds_audit`.
 - **`ferrite-api`:** Length-prefixed binary UDS IPC protocol v1 (`protocol.rs`, `uds.rs`), `engine_bridge`, and the `ferrited` daemon hosting `PrefixCheckpointCache` and host-RAM resilience logic.
 - **`ferrite-compat`:** Feature-gated (`http-compat`) HTTP/1.1 + SSE OpenAI server (`ferrite-http`, `openai.rs`) with Qwen4 ChatML formatting, `<think>` splitter, and XML `<tool_call>` parsing.
-- **`ferrite-bench`:** Verification, inspection, and profiling binaries: `ferrite-hsaco-gate`, `ferrite-cli`, `ferrite-inspect`, `ferrite-gpu-bench`, `ferrite-kernel-parity`, `ferrite-profile`, `ferrite-dflash2-parity`, and `ferrite-spec-parity`.
+- **`ferrite-bench`:** Verification, inspection, and profiling binaries: `ferrite-hsaco-gate`, `ferrite-cli`, `ferrite-inspect`, `ferrite-gpu-bench`, `ferrite-kernel-parity`, `ferrite-profile`, `ferrite-dflash2-parity`, `ferrite-spec-parity`, and `ferrite-paged-parity`.
 
 ---
 
@@ -75,7 +76,7 @@ Core architectural invariants:
 3. Parses `llvm-readelf -n` `amdhsa.kernels:` `PT_NOTE` MsgPack entries for every kernel symbol.
 4. Fails closed if any expected kernel is missing or reports `.private_segment_fixed_size != 0`, `.vgpr_spill_count != 0`, or `.sgpr_spill_count != 0`.
 
-This guarantees **264/264** `gfx1201` kernels execute with `0 B` private segment and `0` VGPR/SGPR spills, eliminating scratch-memory traffic over GDDR6.
+This guarantees **277/277** `gfx1201` kernels execute with `0 B` private segment and `0` VGPR/SGPR spills, eliminating scratch-memory traffic over GDDR6. All cross-wave LDS reductions also obey explicit RDNA 4 `s_wait_dscnt 0` + disjoint-slot WAR discipline verified via `llvm-objdump` disassembly checks.
 
 ---
 
@@ -90,13 +91,13 @@ On ROCm 10.1 (`gfx1201`), multi-stream `hipGraphExec` launches incur graph-dispa
 ### Compilation, HDP Flush, and `StepControlSlot` Invariance
 - **Kernarg Pool & HDP Discipline:** `OwnedAqlPassTape::compile()` allocates one 64-byte-aligned slab in the HSA kernarg memory pool, packs every dispatch's explicit + hidden kernargs once, issues `_mm_sfence()`, and writes `1` + reads back `HSA_AMD_AGENT_INFO_HDP_FLUSH` (`HDP_MEM_FLUSH_CNTL`) before any doorbell rings so host write-combining buffers are visible to the GPU over PCIe.
 - **Acquire/Release Scopes:** Packet `0` acquires at `SYSTEM` scope (`2`), intermediate packets acquire/release at `AGENT` scope (`1`), and packet `N - 1` releases at `SYSTEM` scope (`2`).
-- **`StepControlSlot` Kernarg Invariance:** Dynamic per-step scalars live in a fixed-address 64-byte VRAM `StepControlSlot` (updated via one 64 B async H2D copy before tape submission) alongside fixed QSA page/position/PLE staging addresses. Pre-compiled `HsaKernelDispatchPacket` templates and kernarg slabs therefore remain immutable across steps:
+- **`StepControlSlot` Kernarg Invariance & Slot Map (`v0.2.0`):** Dynamic per-step scalars live in a fixed-address 64-byte VRAM `StepControlSlot` (updated via one 64 B async H2D copy before tape submission) alongside fixed QSA page/position/page-table/PLE staging addresses. In `paged_qsa_mode`, `StepControlSlot::flags` packs the active batch-to-physical slot mapping (`pack_slot_map(&active_slots[..c])`), allowing non-contiguous active slots (e.g., `[0, 2]`, `[3, 1, 0, 2]`) to reuse the same pre-compiled `PassTape` per `(T, C, bucket)` without recompiling kernargs:
 
 ```text
 StepControlSlot (64 B, align(64), VRAM)
   step_index | batch_tokens | num_seqs_decode | draft_window
-  accepted_tokens | gdn_ping_pong | qsa_exact_bound | flags
-  seq_pos[0..4] | reserved[0..4]
+  accepted_tokens | gdn_ping_pong | qsa_exact_bound | flags (slot map)
+  seq_pos[0..4] | reserved[0..4] (per-slot zero-copy GDN snapshot idx)
 ```
 
 ### Four Buffer-Disjoint Concurrent Dispatch Groups (`apply_aql_concurrency`)
@@ -108,45 +109,40 @@ When `FERRITE_AQL_CONCURRENT != "0"`, `apply_aql_concurrency()` reorders exact-t
 
 ---
 
-## 4. `PrefixCheckpointCache`, Host-RAM Swap & Memory Resilience
+## 4. Shared `640K` Paged QSA KV Pool, Continuous Batching (`C=1..=4`) & `PrefixCheckpointCache`
 
-`ferrited` manages up to `32` LRU prefix checkpoints (`PrefixCheckpoint`) covering `active_kv_tokens`, recurrent GDN/conv state (`~60 MiB` `RecurrentCheckpoint`), PLE 2-token id window, DFlash2 KV window snapshot (`<= 2,048` rows), and optional host-RAM QSA KV backups (`QsaKvPrefixBackup`):
+`ferrited` (`v0.2.0`) runs up to `FERRITE_MAX_SEQS=4` active sequences inside one `28.58 GiB` R9700 VRAM arena:
 
-1. **Zero-Copy VRAM Hit:**
-   - If `active_kv_prefix_hash` matches and the incoming prompt shares a boundary checkpoint with `active_kv_tokens`, QSA KV pages in VRAM require zero copies.
-   - Only the `~60 MiB` recurrent state (`RecurrentCheckpoint`), PLE 2-token window, and DFlash2 KV snapshot are restored; only the delta suffix is prefilled.
-2. **Short-Request Shielding (`<= 4,096` tokens):**
-   - When an active long-context session (`> 4,096` tokens) sits in VRAM and an unrelated short auxiliary request (`<= 4,096` tokens, `vram_hit == 0`) arrives, `ferrited` backs up only the small leading page span needed by the short request (`<= 8,192` tokens including decode/verify slack) and restores it afterward.
-   - Auxiliary turns never evict a warm 50K–300K VRAM session.
-3. **Lazy Host-RAM QSA KV Offload & Restore:**
-   - When a diverging long request (`> 4,096` tokens) evicts an active long VRAM session, `ferrited` snapshots the outgoing session's QSA KV + indexer block-key pages to host RAM (`FERRITE_PREFIX_KV_RAM_GIB=16` budget) provided `/proc/meminfo` `MemAvailable + reclaimable_same_session_bytes >= 20 GiB + est_bytes`.
-   - `attach_qsa_kv()` automatically drops strictly shorter prefix backups from the same session (`strict-prefix deduplication`) before enforcing the LRU byte cap.
-   - Subsequent turns for an offloaded session swap back into VRAM (`restore_qsa_kv_prefix_pages`) without cold prefilling.
-4. **Mid-Prefill Checkpoints & Host Memory Resilience:**
-   - During long prefills, `ferrited` checkpoints recurrent + QSA KV state every `FERRITE_MID_CKPT_STEP` tokens (default `65536`) so partially prefilled prefixes remain recoverable.
-   - At startup, `FERRITE_BG_PREFAULT=1` warms `token_embd` and PLE mmap pages via `MADV_WILLNEED` without registering KFD `USERPTR` hooks (keeping `FERRITE_PIN_TOKEN_EMBD=1` `hipHostRegister` pinning opt-in so host page reclaim on shared-GPU machines cannot trigger KFD queue evictions).
-   - If an unrecoverable GPU/HSA/AQL fault ever poisons the device context, `ferrited` fails stop with exit status `70` so the service supervisor cleanly restarts it instead of racing an abandoned queue.
-   - During decode, an adaptive PLE page-cache eviction guard switches from serial gather to `MADV_WILLNEED` + 8-thread bounded gather for 64 steps whenever a serial lookup exceeds `200 µs`.
+1. **Unified Dynamic Paged QSA Pool (`PagedKvPool`, `ns_qsa = 1`):**
+   - Instead of statically dividing QSA KV VRAM per sequence, all `163,840` physical 4-token pages (`655,360` tokens total) live in one flat pool indexed by a per-slot device page table `qsa_page_table_dev [4, pool_pages]` (`2.5 MiB`).
+   - All QSA attention (`ferrite_w97_attn_qsa_pair_splitkv_i8_paged`, `_pair_i8_lds_paged`, `_exact_gqa8_wmma_i8_paged`, `_splitkv4_i8_paged`, `_exact_i8_paged`) and QSA sparse indexer kernels (`ferrite_w97_qsa_index_bkey_update_paged_bf16`, `ferrite_w97_qsa_score_pages_paged_bf16_wmma*`) translate logical pages through `qsa_page_table_dev[slot, logical_pg]`.
+   - Persistent per-slot GDN recurrent states, GDN conv histories, PLE conv histories (`ferrite_w97_ple_conv_inject_bf16_spec_batched` + `ferrite_w97_spec_restore_ple_slots`), and QSA indexer 16-slot raw-K rings remain isolated per physical slot (`0..=3`) using `StepControlSlot::flags`.
+2. **Zero-Copy Prefix Sharing & CoW Partial-Page Detachment:**
+   - `PrefixCheckpoint` entries store generation-tagged physical page handles (`(PageId, gen)`). When another slot shares a prefix, `adopt_prefix_pages()` increments physical page refcounts with zero VRAM copies and restores only the `~61.6 MiB` slot-local `RecurrentCheckpoint` via `restore_recurrent_checkpoint_slot()`.
+   - When a sequence diverges inside a shared partially filled 4-token page (`pos % 4 != 0`), `ensure_writable_span()` allocates a fresh page and `copy_qsa_kv_page()` performs a device-to-device copy of K/V/scales and block keys across all 10 QSA layers before appending suffix tokens, protecting sibling slots.
+3. **Interleaved Prefill, Dynamic Retirement & Host-RAM Swap:**
+   - Incoming requests prefill on a free physical slot between batched decode ticks without clobbering active siblings' zero-copy `gdn_src_slots`. Finished slots retire immediately and return unshared pages to the pool or cached-page LRU (`reclaim_cached_pages()`).
+   - `PrefixCheckpointCache` (32 LRU slots) retains lazy host-RAM QSA KV offload/restore (`FERRITE_PREFIX_KV_RAM_GIB=16`, `20 GiB` `MemAvailable` floor), short-request shielding (`<= 4,096` tokens), tiered mid-prefill checkpoints (`FERRITE_MID_CKPT_STEP=4096`), `MADV_WILLNEED` startup prefaulting, adaptive PLE page-cache eviction guarding (`> 200 µs` -> 8-thread bounded gather), and fail-stop exit status `70` on unrecoverable GPU faults.
 
 ---
 
 ## 5. DFlash2 Speculative Decoding & OpenAI UDS Boundary
 
-Each decode step in `ferrited` (`C=1` live serve) coordinates four components:
+Each decode step in `ferrited` (`C=1..=4` live continuous batching) coordinates four components:
 
-1. **Drafter & Circular 2,048-Slot KV Ring (`Dflash2Runner`):**
-   - 5 transformer layers (`dflash.blk.0..4`, hidden `2048`, 16Q / 4KV heads) maintain context + accepted taps in a circular `win_k` / `win_v` ring (`DF_WINDOW = 2048`).
+1. **Per-Slot Drafter & Circular 2,048-Slot KV Rings (`Dflash2Runner`):**
+   - 5 transformer layers (`dflash.blk.0..4`, hidden `2048`, 16Q / 4KV heads) maintain per-slot context + accepted taps in circular `win_k` / `win_v` rings (`DF_WINDOW = 2048`), executing batched multi-slot drafting (`draft_tokens_batch_with_anchors_slots_len`) and tap ingestion (`ingest_context_taps_batch_slots`) across arbitrary active slot subsets `active_slots[..c]`.
    - `kv_cursor` advances modulo `2048` with zero compaction copies; `ring_start()` tracks the oldest live slot.
 2. **Listed `write_cmax` Head & `DraftVocab`:**
    - Under `FERRITE_DF_DRAFT_VOCAB=1`, `DraftCtx` combines the static sorted `24,000`-token base list (`data/qwen4-mtp.txt`) with a `4,096`-slot dynamic context ring (`3,072` prompt cap + decode misses/anchors), uploading only dirty spans (`<= 28,160` rows).
    - `ferrite_dflash_draft_head_u2_topk_r4_listed` with `write_cmax` scores ~28K rows instead of `248,077` while target verification remains 100% exact.
 3. **Side Drafters & Adaptive Width:**
    - When `FERRITE_SUFFIX_DRAFT=1`, `SuffixDrafter` (or `DraftPolicy` under `FERRITE_DRAFT_POLICY=1`) proposes zero-GPU suffix/series continuations when history matches.
-   - Otherwise `Dflash2Runner` drafts `7` tokens (`DF_BLOCK = 8` verify block) and adaptive sizing (`FERRITE_ADAPTIVE_DRAFT=1`) shrinks/widens the verified block (`T = 4..=8`) with hysteresis hold.
-4. **Verification, Exact Leviathan-Chen Sampling & Rollback:**
-   - The exact trunk verifies `[anchor, d_1..d_{T-1}]` in one `PassTape` step (`<= 8` tokens).
-   - Greedy mode commits the longest matching prefix + bonus token; non-greedy mode (`temperature > 0`) extracts top-64 target logits (`lm_head_topk_from_last_step_into`) and runs exact Leviathan-Chen residual rejection sampling (`p_draft` acceptance, residual resampling on rejection, bonus draw on full accept).
-   - `restore_spec_state_seqs()` rolls back uncommitted GDN/conv/QSA tail state, and `commit_ingested_kv()` advances the DFlash2 ring cursor to `pos + n_commit`.
+   - Otherwise `Dflash2Runner` drafts up to `7` tokens per active slot (`DF_BLOCK = 8` verify block) and adaptive sizing (`FERRITE_ADAPTIVE_DRAFT=1`) selects a unified per-tick verify width (`T = 4..=8`) with hysteresis hold.
+4. **Verification, Exact Leviathan-Chen Sampling & Per-Slot Rollback:**
+   - The exact trunk verifies `[anchor, d_1..d_{B-1}]` across all `C` active slots (`C × B <= 32` tokens) in one prewarmed AQL `PassTape` step.
+   - Greedy mode commits each slot's longest matching prefix + bonus token; non-greedy mode (`temperature > 0`) extracts per-row top-64 target logits (`lm_head_topk_from_last_step_into`) and runs exact Leviathan-Chen residual rejection sampling independently per slot.
+   - `restore_spec_state_slots()` rolls back uncommitted GDN/conv/PLE tail state only for active slots via `ferrite_w58_spec_restore_conv` and `ferrite_w97_spec_restore_ple_slots`, `PagedKvPool::set_committed_len()` trims uncommitted trailing pages, and `ingest_context_taps_batch_slots()` advances each active slot's DFlash2 ring cursor.
 
 ### IPC & OpenAI HTTP/SSE Boundary (`ferrite-api` <-> `ferrite-compat`)
 - `ferrited` speaks length-prefixed 20-byte little-endian binary frames (`Ping`, `Pong`, `SubmitTokens`, `SubmitWithParams`, `TokenDelta`, `TokenBatch`, `Finish`, `Stats`, `Cancel`) over a Unix Domain Socket (`FERRITE_SOCKET`, default `/tmp/ferrited.sock`), keeping tokenization and JSON completely off the GPU daemon's critical path.

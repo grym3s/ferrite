@@ -3329,6 +3329,7 @@ void ferrite_w71_gdn_conv_recurrent_norm_gate_had_spec(
     const uint32_t hv = blockIdx.x;          // 0..n_v-1
     const uint32_t n_v = gridDim.x;
     const uint32_t seq = blockIdx.z;         // 0..C-1
+    const uint32_t slot = ferrite_ctrl_slot_id(ctrl, seq);
     const uint32_t t_count = min(ctrl->batch_tokens, 8u);
     const uint32_t grp = n_v / n_k_heads;
     const uint32_t kh = hv / grp;
@@ -3341,14 +3342,14 @@ void ferrite_w71_gdn_conv_recurrent_norm_gate_had_spec(
 
     x += static_cast<uint64_t>(seq) * x_seq_stride;
     z_bf16 += static_cast<uint64_t>(seq) * x_seq_stride;
-    conv_hist += static_cast<uint64_t>(seq) * hist_seq_stride;
+    conv_hist += static_cast<uint64_t>(slot) * hist_seq_stride;
     if (conv_snap != nullptr) {
-        conv_snap += static_cast<uint64_t>(seq) * conv_snap_seq_stride;
+        conv_snap += static_cast<uint64_t>(slot) * conv_snap_seq_stride;
     }
     ab += static_cast<uint64_t>(seq) * seq_ab_stride;
-    state += static_cast<uint64_t>(seq) * seq_state_stride;
+    state += static_cast<uint64_t>(slot) * seq_state_stride;
     if (state_snaps != nullptr) {
-        state_snaps += static_cast<uint64_t>(seq) * seq_snap_stride;
+        state_snaps += static_cast<uint64_t>(slot) * seq_snap_stride;
     }
 
     __shared__ __attribute__((aligned(16))) uint16_t s_conv[8 * 384u];
@@ -3507,7 +3508,7 @@ void ferrite_w71_gdn_conv_recurrent_norm_gate_had_spec(
     const uint32_t e_wave = wave * E;
     const uint64_t state_wave_off = (static_cast<uint64_t>(hv) * 128u + e_wave) * 128u + lane * 4u;
     float* state_wave_ptr = state + state_wave_off;
-    const uint32_t src_slot_plus_1 = (seq < 4u) ? ctrl->reserved[seq] : 0u;
+    const uint32_t src_slot_plus_1 = (slot < 4u) ? ctrl->reserved[slot] : 0u;
     const float* src_wave_ptr =
         (src_slot_plus_1 > 0u && state_snaps != nullptr)
             ? (state_snaps + static_cast<uint64_t>(src_slot_plus_1 - 1u) * snap_t_stride_el + state_wave_off)
@@ -4385,6 +4386,7 @@ void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
     const uint32_t hv = blockIdx.x;          // 0..n_v-1
     const uint32_t n_v = gridDim.x;
     const uint32_t seq = blockIdx.z;         // 0..C-1
+    const uint32_t slot = ferrite_ctrl_slot_id(ctrl, seq);
     const uint32_t t_count = min(ctrl->batch_tokens, 8u);
     const uint32_t grp = n_v / n_k_heads;
     const uint32_t kh = hv / grp;
@@ -4397,14 +4399,14 @@ void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
 
     x += static_cast<uint64_t>(seq) * x_seq_stride;
     z_bf16 += static_cast<uint64_t>(seq) * x_seq_stride;
-    conv_hist += static_cast<uint64_t>(seq) * hist_seq_stride;
+    conv_hist += static_cast<uint64_t>(slot) * hist_seq_stride;
     if (conv_snap != nullptr) {
-        conv_snap += static_cast<uint64_t>(seq) * conv_snap_seq_stride;
+        conv_snap += static_cast<uint64_t>(slot) * conv_snap_seq_stride;
     }
     ab += static_cast<uint64_t>(seq) * seq_ab_stride;
-    state += static_cast<uint64_t>(seq) * seq_state_stride;
+    state += static_cast<uint64_t>(slot) * seq_state_stride;
     if (state_snaps != nullptr) {
-        state_snaps += static_cast<uint64_t>(seq) * seq_snap_stride;
+        state_snaps += static_cast<uint64_t>(slot) * seq_snap_stride;
     }
 
     __shared__ __attribute__((aligned(16))) uint16_t s_conv[8 * 384u];
@@ -4563,7 +4565,7 @@ void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
     const uint32_t e_wave = wave * E;
     const uint64_t state_wave_off = (static_cast<uint64_t>(hv) * 128u + e_wave) * 128u + lane * 4u;
     float* state_wave_ptr = state + state_wave_off;
-    const uint32_t src_slot_plus_1 = (seq < 4u) ? ctrl->reserved[seq] : 0u;
+    const uint32_t src_slot_plus_1 = (slot < 4u) ? ctrl->reserved[slot] : 0u;
 
     float st0[E], st1[E], st2[E], st3[E];
     if (src_slot_plus_1 > 0u && state_snaps != nullptr) {
@@ -4725,5 +4727,49 @@ void ferrite_w90_gdn_spec_restore_state_fp16snap(
     }
     for (; v < v_end; v += 256u) {
         dst[v] = ferrite_w90_fp16x4_to_f32x4(__builtin_nontemporal_load(src + v));
+    }
+}
+
+// ============================================================================
+// Wave 97 — Slot-mapped PLE speculative rollback restore.
+// Grid: (1, 32, C) (or any (gx, gy, C)), Block: 256.
+// Maps active batch_idx = blockIdx.z -> physical persistent slot via
+// ctrl->flags (`FERRITE_CTRL_FLAG_SLOT_MAP`), then reconstructs the 9-row
+// live PLE history `ple_hist[slot]` from `ple_pre[slot]` and packed
+// `ple_gvn[batch_idx]` using the exact formula of `ferrite_w58_spec_restore_ple`.
+// ============================================================================
+extern "C" __global__ __launch_bounds__(256)
+void ferrite_w97_spec_restore_ple_slots(
+    const uint16_t* __restrict__ ple_pre,      // [carved_ns, 9, PLE_HN] pre-step history
+    const uint16_t* __restrict__ ple_gvn,      // [C, block_len, PLE_HN] packed active activations
+    uint16_t* __restrict__ ple_hist,           // [carved_ns, 9, PLE_HN] live history
+    const uint32_t* __restrict__ ctrl_n,       // [carved_ns] n_commits indexed by physical slot
+    const StepControlSlot* __restrict__ ctrl,  // slot map in ctrl->flags
+    uint64_t ple_hn,                           // 8192
+    uint64_t pre_seq_el,                       // 9 * PLE_HN
+    uint64_t gvn_seq_el,                       // block_len * PLE_HN
+    uint32_t block_len
+) {
+    const uint32_t batch_idx = blockIdx.z;
+    const uint32_t slot = ferrite_ctrl_slot_id(ctrl, batch_idx);
+    const uint32_t n = ctrl_n[slot];
+    if (n == 0u || n >= block_len) return;
+
+    const uint16_t* __restrict__ pre_s  = ple_pre  + static_cast<uint64_t>(slot)      * pre_seq_el;
+    const uint16_t* __restrict__ gvn_s  = ple_gvn  + static_cast<uint64_t>(batch_idx) * gvn_seq_el;
+    uint16_t* __restrict__       hist_s = ple_hist + static_cast<uint64_t>(slot)      * pre_seq_el;
+
+    const uint64_t ch_stride = static_cast<uint64_t>(gridDim.y) * 256u;
+    for (uint64_t ch = static_cast<uint64_t>(blockIdx.y) * 256u + threadIdx.x;
+         ch < ple_hn;
+         ch += ch_stride)
+    {
+        for (uint32_t row = blockIdx.x; row < 9u; row += gridDim.x) {
+            const uint32_t k = n + row;
+            const uint16_t val = (k < 9u)
+                ? pre_s[static_cast<uint64_t>(k) * ple_hn + ch]
+                : gvn_s[static_cast<uint64_t>(k - 9u) * ple_hn + ch];
+            hist_s[static_cast<uint64_t>(row) * ple_hn + ch] = val;
+        }
     }
 }

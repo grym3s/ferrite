@@ -157,6 +157,127 @@ pub const DF_MERGE_G: usize = 64;
 pub const DF_MERGE_TS_G: usize = 8;
 /// Wave 39A — max sequences in one batched draft (`--batch-seqs` cap).
 pub const DF_MAX_BATCH_SEQS: usize = 4;
+/// Maximum hardware slot index encodable in a 16-bit ordered `slot_key`
+/// (four 4-bit nibbles storing 1-based slot IDs `1..=15`, with `0` = unused).
+pub const DF_MAX_ENCODABLE_SLOT: usize = 15;
+
+/// Encode an ordered slice of active hardware slot indices (`len <= DF_MAX_BATCH_SEQS`,
+/// each slot `< DF_MAX_ENCODABLE_SLOT`) into a bijective `u16` key for HIP graph caching.
+///
+/// Order is preserved because batch index `bi` binds `runners[active_slots[bi]]`'s device
+/// pointers (`win_k`, `win_v`, `pos`, `slot`, `meta`, `h`) into the captured HIP graph;
+/// e.g. `&[0, 2]` and `&[2, 0]` produce distinct keys, and differing lengths (e.g. `&[2]`
+/// vs `&[2, 0]`) also produce distinct keys.
+#[inline]
+pub fn encode_slot_key(active_slots: &[usize]) -> u16 {
+    let mut key = 0u16;
+    for (bi, &slot) in active_slots.iter().enumerate().take(DF_MAX_BATCH_SEQS) {
+        key |= (((slot + 1) as u16) & 0xF) << (bi * 4);
+    }
+    key
+}
+
+/// Byte offset of batch index `batch_idx`'s tap slice within the trunk's packed
+/// `dfsrc_taps` buffer (`[C * block_len, DF_K_FC]` bf16) for adaptive draft width `block_len`.
+#[inline]
+pub fn tap_slice_offset(batch_idx: usize, block_len: usize) -> u64 {
+    (batch_idx * block_len * DF_K_FC) as u64 * 2
+}
+
+fn validate_active_slots(runners_len: usize, active_slots: &[usize]) -> Result<(), RuntimeError> {
+    let c = active_slots.len();
+    if c == 0 || c > DF_MAX_BATCH_SEQS {
+        return Err(RuntimeError::Geometry(format!(
+            "active_slots len = {c} not in 1..={DF_MAX_BATCH_SEQS}"
+        )));
+    }
+    let mut seen_mask = 0u16;
+    for &slot in active_slots {
+        if slot >= runners_len {
+            return Err(RuntimeError::Geometry(format!(
+                "active slot {slot} out of range (runners.len() = {runners_len})"
+            )));
+        }
+        if slot >= DF_MAX_ENCODABLE_SLOT {
+            return Err(RuntimeError::Geometry(format!(
+                "active slot {slot} exceeds max encodable slot {}",
+                DF_MAX_ENCODABLE_SLOT - 1
+            )));
+        }
+        let bit = 1u16 << slot;
+        if seen_mask & bit != 0 {
+            return Err(RuntimeError::Geometry(format!(
+                "duplicate active slot {slot}"
+            )));
+        }
+        seen_mask |= bit;
+    }
+    Ok(())
+}
+
+fn validate_batch_draft_args(
+    runners_len: usize,
+    active_slots: &[usize],
+    ebuf_ptrs_len: usize,
+    pos_starts_len: usize,
+    anchor_tokens_len: usize,
+) -> Result<(), RuntimeError> {
+    let c = active_slots.len();
+    if c == 0 || c > DF_MAX_BATCH_SEQS {
+        return Err(RuntimeError::Geometry(format!(
+            "batch c = {c} not in 1..={DF_MAX_BATCH_SEQS}"
+        )));
+    }
+    if ebuf_ptrs_len != c || pos_starts_len != c || anchor_tokens_len != c {
+        return Err(RuntimeError::Geometry(format!(
+            "batch args: {c} active slots vs {ebuf_ptrs_len} embs / {pos_starts_len} positions / {anchor_tokens_len} anchors"
+        )));
+    }
+    validate_active_slots(runners_len, active_slots)
+}
+
+fn validate_batch_ingest_args(
+    runners_len: usize,
+    active_slots: &[usize],
+    block_len: usize,
+    pos_starts: &[usize],
+    counts: &[usize],
+) -> Result<(), RuntimeError> {
+    let c = active_slots.len();
+    if c == 0 || c > DF_MAX_BATCH_SEQS {
+        return Err(RuntimeError::Geometry(format!(
+            "batch ingest c = {c} not in 1..={DF_MAX_BATCH_SEQS}"
+        )));
+    }
+    if pos_starts.len() != c || counts.len() != c {
+        return Err(RuntimeError::Geometry(format!(
+            "batch ingest args: {c} active slots vs {} pos_starts / {} counts",
+            pos_starts.len(),
+            counts.len()
+        )));
+    }
+    if block_len == 0 || block_len > DF_BLOCK {
+        return Err(RuntimeError::Geometry(format!(
+            "batch ingest block_len {block_len} not in 1..={DF_BLOCK}"
+        )));
+    }
+    validate_active_slots(runners_len, active_slots)?;
+    for bi in 0..c {
+        let n = counts[bi];
+        if n > block_len {
+            return Err(RuntimeError::Geometry(format!(
+                "batch ingest count {n} > block_len {block_len} at batch index {bi}"
+            )));
+        }
+        if n > 0 && pos_starts[bi] < n {
+            return Err(RuntimeError::Geometry(format!(
+                "start_pos {} < n_ctx {n} at batch index {bi}",
+                pos_starts[bi]
+            )));
+        }
+    }
+    Ok(())
+}
 /// Wave 48B — Stage B batched-head routing default once the adjacent A/B
 /// promotes the 14-row batched head (set true only on a measured win;
 /// `FERRITE_BATCH_HEAD=0/1` always overrides).
@@ -875,16 +996,20 @@ pub struct Dflash2Runner<'k> {
     /// `FERRITE_NO_DRAFT_GRAPH=1` keeps the uncaptured reference path.
     graphs_greedy: DraftGraphSlot,
     graphs_anchor: DraftGraphSlot,
-    graphs_batch: [DraftGraphSlot; DF_MAX_BATCH_SEQS + 1],
-    /// Wave 54B: hipGraph tapes of the batched context-ingest launch burst
-    /// (the `ingest_tape_batched` sequence). Keyed by the EXACT geometry
-    /// frozen in the tape: (taps_base, per-seq n_ctxs, c) — every kernel
-    /// grid, copy size and GEMM routing in the burst depends only on that
-    /// tuple; positions/slots ride the fixed `bs.ing_ps` plane staged by
-    /// the entry OUTSIDE the capture (pinned H2D). Deferred capture on the
-    /// second call per key, like the draft tapes. `FERRITE_NO_INGEST_GRAPH=1`
-    /// keeps the uncaptured eager path for the A/B.
-    graphs_ingest: HashMap<(u64, [u32; 4], usize), DraftGraphSlot>,
+    /// Continuous-batching HIP graph cache keyed by `(c, slot_key)`, where
+    /// `slot_key = encode_slot_key(active_slots)` encodes the exact ordered
+    /// sequence of active hardware slots (so `[0, 2]` vs `[2, 0]` vs `[0, 1]`
+    /// never collide on per-slot `win_k`/`win_v`/`meta`/`h` device pointers).
+    graphs_batch: HashMap<(usize, u16), DraftGraphSlot>,
+    /// Wave 54B / Ferrite v0.2: hipGraph tapes of the batched context-ingest
+    /// launch burst (`ingest_tape_batched_slots`). Keyed by the EXACT geometry
+    /// frozen in the tape: `(taps_base, per-seq counts, c, block_len, slot_key)`
+    /// — every kernel grid, tap-slice copy offset/size, per-slot `win_k`/`win_v`
+    /// target, and GEMM routing depends only on that tuple; positions/slots ride
+    /// the fixed `bs.ing_ps` plane staged OUTSIDE the capture (pinned H2D).
+    /// Deferred capture on the second call per key, like the draft tapes.
+    /// `FERRITE_NO_INGEST_GRAPH=1` keeps the uncaptured eager path for A/B.
+    graphs_ingest: HashMap<(u64, [u32; 4], usize, usize, u16), DraftGraphSlot>,
     /// Wave 55B: hipGraph tapes of the C=1 context-ingest launch burst
     /// (the `ingest_tape_c1` sequence). Keyed by (taps_dev, n_ctx) — every
     /// grid in the burst depends only on n_ctx; positions/slots ride the
@@ -1001,11 +1126,13 @@ struct PendingDraft {
     t0: Option<Instant>,
 }
 
-/// Wave 44B: one per-entry-point hipGraph slot — deferred-capture counter
-/// plus the instantiated exec (captured on the SECOND call, replayed after).
+/// Wave 44B: one per-entry-point hipGraph slot — deferred-capture counter,
+/// captured listed-vocab size (`0` when full vocab is active), and the
+/// instantiated exec (captured on the SECOND call, replayed after).
 #[derive(Default)]
 struct DraftGraphSlot {
     seen: u32,
+    listed_n: usize,
     graph: Option<HipGraphExecGuard>,
 }
 
@@ -1077,7 +1204,7 @@ impl<'k> Dflash2Runner<'k> {
             stage_ms: [0.0; 6],
             graphs_greedy: DraftGraphSlot::default(),
             graphs_anchor: DraftGraphSlot::default(),
-            graphs_batch: std::array::from_fn(|_| DraftGraphSlot::default()),
+            graphs_batch: HashMap::new(),
             graphs_ingest: HashMap::new(),
             graphs_ingest_c1: HashMap::new(),
             graphs_ingest_fc_kv: HashMap::new(),
@@ -1188,7 +1315,7 @@ impl<'k> Dflash2Runner<'k> {
         self.wmma_auto = false;
         self.graphs_greedy = DraftGraphSlot::default();
         self.graphs_anchor = DraftGraphSlot::default();
-        self.graphs_batch = std::array::from_fn(|_| DraftGraphSlot::default());
+        self.graphs_batch.clear();
         // Wave 54B: the ingest tape's fc GEMM routing depends on the mask.
         self.graphs_ingest.clear();
         // Wave 55B: the C=1 ingest tape embeds the same gemm seam.
@@ -1202,7 +1329,7 @@ impl<'k> Dflash2Runner<'k> {
         self.head_wmma = f;
         self.graphs_greedy = DraftGraphSlot::default();
         self.graphs_anchor = DraftGraphSlot::default();
-        self.graphs_batch = std::array::from_fn(|_| DraftGraphSlot::default());
+        self.graphs_batch.clear();
     }
 
     /// Wave 75A / Wave 91: enable or disable the reduced 24K + 4K dynamic context draft
@@ -1212,7 +1339,7 @@ impl<'k> Dflash2Runner<'k> {
         if self.use_draft_vocab != on {
             self.use_draft_vocab = on;
             self.graphs_anchor = DraftGraphSlot::default();
-            self.graphs_batch = std::array::from_fn(|_| DraftGraphSlot::default());
+            self.graphs_batch.clear();
         }
     }
 
@@ -1254,6 +1381,69 @@ impl<'k> Dflash2Runner<'k> {
             .draft_vocab
             .get_or_insert_with(|| DraftVocab::qwen4_default(QWEN4_VOCAB_SIZE));
         dv.note_slice_u32(tokens);
+    }
+
+    /// Ferrite v0.2: note prompt tokens for hardware slot `slot` into BOTH
+    /// `runners[slot]` (used if `slot` later drops to the `C = 1` fast path)
+    /// AND `runners[0]` (which owns the shared listed draft vocabulary for
+    /// `C >= 2` batched drafts).
+    pub fn note_prompt_tokens_slot(
+        runners: &mut [Dflash2Runner<'_>],
+        slot: usize,
+        tokens: &[u32],
+    ) -> Result<(), RuntimeError> {
+        if slot >= runners.len() {
+            return Err(RuntimeError::Geometry(format!(
+                "note_prompt_tokens_slot: slot {slot} out of range (runners.len() = {})",
+                runners.len()
+            )));
+        }
+        runners[slot].note_prompt_tokens(tokens);
+        if slot != 0 {
+            runners[0].note_prompt_tokens(tokens);
+        }
+        Ok(())
+    }
+
+    /// Ferrite v0.2: note a single committed/anchor token for hardware slot
+    /// `slot` into BOTH `runners[slot]` and `runners[0]`'s shared listed vocab.
+    pub fn note_context_token_slot(
+        runners: &mut [Dflash2Runner<'_>],
+        slot: usize,
+        token: u32,
+    ) -> Result<(), RuntimeError> {
+        if slot >= runners.len() {
+            return Err(RuntimeError::Geometry(format!(
+                "note_context_token_slot: slot {slot} out of range (runners.len() = {})",
+                runners.len()
+            )));
+        }
+        runners[slot].note_context_token(token);
+        if slot != 0 {
+            runners[0].note_context_token(token);
+        }
+        Ok(())
+    }
+
+    /// Ferrite v0.2: note a slice of committed/accepted tokens for hardware
+    /// slot `slot` into BOTH `runners[slot]` and `runners[0]`'s shared listed
+    /// vocab.
+    pub fn note_context_tokens_slot(
+        runners: &mut [Dflash2Runner<'_>],
+        slot: usize,
+        tokens: &[u32],
+    ) -> Result<(), RuntimeError> {
+        if slot >= runners.len() {
+            return Err(RuntimeError::Geometry(format!(
+                "note_context_tokens_slot: slot {slot} out of range (runners.len() = {})",
+                runners.len()
+            )));
+        }
+        runners[slot].note_context_tokens(tokens);
+        if slot != 0 {
+            runners[0].note_context_tokens(tokens);
+        }
+        Ok(())
     }
 
     /// Summary of the active listed draft vocabulary: `(base_len, ctx_cap, n_listed, ctx_noted)`.
@@ -1463,9 +1653,10 @@ impl<'k> Dflash2Runner<'k> {
 
     /// Wave 44B: reset the drafter's sliding-window bookkeeping for a fresh
     /// generation (the `--warmup-runs` seam). Zeroes the live context length
-    /// and write cursor; the window planes are overwritten by the next
-    /// `ingest_context_taps` from row 0. The captured hipGraph tapes stay
-    /// instantiated (that is the point of warm-up).
+    /// and write cursor and clears the dynamic `DraftVocab` context ring; the
+    /// window planes are overwritten by the next `ingest_context_taps` from
+    /// row 0. All GPU allocations, weights, batch scratch, pinned buffers, and
+    /// captured hipGraph tapes stay intact.
     pub fn reset_window_state(&mut self) {
         self.ctx_len = 0;
         self.kv_cursor = 0;
@@ -1473,6 +1664,48 @@ impl<'k> Dflash2Runner<'k> {
         if let Some(dv) = self.draft_vocab.as_mut() {
             dv.reset_ctx();
         }
+    }
+
+    /// Ferrite v0.2: reset per-request drafter context state (`ctx_len`,
+    /// `kv_cursor`, in-flight `pending_draft`, and dynamic `DraftVocab` ring)
+    /// when a hardware slot is reused for a new request, preserving all GPU
+    /// allocations, weights, scratch planes, and captured HIP graphs.
+    pub fn reset_context_state(&mut self) {
+        self.reset_window_state();
+    }
+
+    /// Ferrite v0.2: reset only this slot's sliding KV window bookkeeping
+    /// (`ctx_len`, `kv_cursor`, `pending_draft`) WITHOUT clearing its
+    /// `DraftVocab` ring. Use when hardware slot 0 is recycled for a new
+    /// request while other slots remain active and share `runners[0]`'s listed
+    /// draft vocabulary.
+    pub fn reset_slot_kv_only(&mut self) {
+        self.ctx_len = 0;
+        self.kv_cursor = 0;
+        self.pending_draft = None;
+    }
+
+    /// Ferrite v0.2: reset hardware slot `slot` for reuse without reallocating
+    /// VRAM or invalidating captured HIP graphs. When `slot == 0` and
+    /// `preserve_shared_vocab` is true (other slots are still active in the
+    /// continuous batch), `runners[0]`'s shared `DraftVocab` ring is preserved.
+    pub fn reset_slot_context_state(
+        runners: &mut [Dflash2Runner<'_>],
+        slot: usize,
+        preserve_shared_vocab: bool,
+    ) -> Result<(), RuntimeError> {
+        if slot >= runners.len() {
+            return Err(RuntimeError::Geometry(format!(
+                "reset_slot_context_state: slot {slot} out of range (runners.len() = {})",
+                runners.len()
+            )));
+        }
+        if slot == 0 && preserve_shared_vocab {
+            runners[0].reset_slot_kv_only();
+        } else {
+            runners[slot].reset_context_state();
+        }
+        Ok(())
     }
 
     /// Physical start slot in `[0..DF_WINDOW)` of the oldest live context row
@@ -1583,6 +1816,25 @@ impl<'k> Dflash2Runner<'k> {
     /// into slots `[0..win.ctx_len)` of `win_k` and `win_v` via pinned host
     /// staging on `self.stream`.
     pub fn restore_kv_window(&mut self, win: &DflashKvWindow) -> Result<(), RuntimeError> {
+        self.restore_kv_window_inner(win, true)
+    }
+
+    /// Ferrite v0.2: restore a previously saved [`DflashKvWindow`] without
+    /// wiping `self.draft_vocab` (use for slot 0 prefix-checkpoint hits while
+    /// other continuous-batching slots are active and share `runners[0]`'s
+    /// listed draft vocabulary).
+    pub fn restore_kv_window_preserving_vocab(
+        &mut self,
+        win: &DflashKvWindow,
+    ) -> Result<(), RuntimeError> {
+        self.restore_kv_window_inner(win, false)
+    }
+
+    fn restore_kv_window_inner(
+        &mut self,
+        win: &DflashKvWindow,
+        reset_vocab: bool,
+    ) -> Result<(), RuntimeError> {
         if win.ctx_len > DF_WINDOW || win.kv_cursor > DF_WINDOW {
             return Err(RuntimeError::Geometry(format!(
                 "restore_kv_window: invalid snapshot ctx_len={} kv_cursor={} > DF_WINDOW={DF_WINDOW}",
@@ -1603,7 +1855,11 @@ impl<'k> Dflash2Runner<'k> {
                 win.win_v.len()
             )));
         }
-        self.reset_window_state();
+        if reset_vocab {
+            self.reset_window_state();
+        } else {
+            self.reset_slot_kv_only();
+        }
         if win.ctx_len > 0 {
             let mut guard = self.ensure_kv_win_pin()?;
             let base = guard
@@ -2917,15 +3173,10 @@ impl<'k> Dflash2Runner<'k> {
         self.ingest_qknorm_rope_on(self.stream, n_ctx)
     }
 
-    /// Wave 51B — batched context pass: compacts the committed tap rows of
-    /// all `C` sequences into one plane and runs the quantize / `dflash.fc`
-    /// / hidden-norm / per-layer `attn_k` / `attn_v` chain ONCE over
-    /// `M = sum(n_ctxs) <= C * DF_BLOCK` rows instead of the full 13-launch
-    /// chain per sequence (the `ferrited` draft window ended up paying the GPU
-    /// tail of `C` sequential ingest bursts). The per-layer `qknorm_rope`
-    /// launches stay per-sequence (each sequence owns its sliding window and
-    /// slot plane). Every kernel here is row-independent, so the result is
-    /// BIT-identical to calling [`Self::ingest_context_taps`] per sequence.
+    /// Wave 51B — batched context pass over dense slots `0..runners.len()` at
+    /// fixed `block_len = DF_BLOCK`. Delegates to
+    /// [`Self::ingest_context_taps_batch_slots`] so existing callers stay 100%
+    /// compatible.
     pub fn ingest_context_taps_batch(
         runners: &mut [Dflash2Runner<'_>],
         taps_base: u64,
@@ -2938,60 +3189,93 @@ impl<'k> Dflash2Runner<'k> {
                 "batch ingest c = {c} not in 1..={DF_MAX_BATCH_SEQS}"
             )));
         }
-        if n_ctxs.len() != c || start_positions.len() != c {
-            return Err(RuntimeError::Geometry(
-                "batch ingest args: n_ctxs/start_positions length mismatch".into(),
-            ));
-        }
-        // Wave 73B: delegate C == 1 directly to the graphed 2-launch packed
-        // `ingest_tape_c1` path instead of going through the multi-seq
-        // `ingest_tape_batched` path (eliminates redundant taps copy,
-        // per-row `affine_gemm` weight passes, and 5x unmerged `qknorm_rope`).
-        if c == 1 {
-            if n_ctxs[0] == 0 {
-                return Ok(());
+        const ALL_SLOTS: [usize; DF_MAX_BATCH_SEQS] = [0, 1, 2, 3];
+        Self::ingest_context_taps_batch_slots(
+            runners,
+            &ALL_SLOTS[..c],
+            taps_base,
+            DF_BLOCK,
+            start_positions,
+            n_ctxs,
+        )
+    }
+
+    /// Ferrite v0.2 — arbitrary-slot, adaptive-width batched context-tap ingest.
+    ///
+    /// `taps_base` holds `active_slots.len() * block_len` contiguous tap rows
+    /// (`[C, block_len, DF_K_FC]` bf16); batch index `bi` reads its committed
+    /// prefix `0..counts[bi]` from `taps_base + tap_slice_offset(bi, block_len)`
+    /// into hardware slot `runners[active_slots[bi]]`'s circular KV window.
+    ///
+    /// Position convention matches [`Self::ingest_context_taps`] and
+    /// [`Self::ingest_context_taps_batch`]: `pos_starts[bi]` is the exclusive
+    /// end position (`pos_before + counts[bi]`, i.e., the next block's start
+    /// position), so committed row `i` in `0..counts[bi]` receives RoPE
+    /// position `pos_starts[bi] - counts[bi] + i` (requiring
+    /// `pos_starts[bi] >= counts[bi]` whenever `counts[bi] > 0`).
+    ///
+    /// Sequences with `counts[bi] == 0` are skipped. When `active_slots.len() == 1`
+    /// or only a single active sequence has `counts[bi] > 0`, delegates directly
+    /// to single-seq [`Self::ingest_context_taps`] for zero batch overhead.
+    pub fn ingest_context_taps_batch_slots(
+        runners: &mut [Dflash2Runner<'_>],
+        active_slots: &[usize],
+        taps_base: u64,
+        block_len: usize,
+        pos_starts: &[usize],
+        counts: &[usize],
+    ) -> Result<(), RuntimeError> {
+        validate_batch_ingest_args(runners.len(), active_slots, block_len, pos_starts, counts)?;
+        let c = active_slots.len();
+        let mut nonzero_count = 0usize;
+        let mut single_bi = 0usize;
+        for bi in 0..c {
+            if counts[bi] > 0 {
+                nonzero_count += 1;
+                single_bi = bi;
             }
-            return runners[0].ingest_context_taps(taps_base, n_ctxs[0], start_positions[0]);
+        }
+        if nonzero_count == 0 {
+            return Ok(());
+        }
+        // Fast path: when C == 1 or only one sequence has count > 0, delegate
+        // directly to the graphed 2-launch packed `ingest_tape_c1` path on
+        // `runners[active_slots[single_bi]]`.
+        if nonzero_count == 1 {
+            let slot = active_slots[single_bi];
+            let taps_dev = taps_base + tap_slice_offset(single_bi, block_len);
+            return runners[slot].ingest_context_taps(
+                taps_dev,
+                counts[single_bi],
+                pos_starts[single_bi],
+            );
         }
         let bs = runners[0]
             .batch
             .ok_or_else(|| RuntimeError::Bindings("batch scratch not attached".into()))?;
-        // Validation, window management and combined pos/slot staging, in
-        // the same order the per-sequence ingest performs them. Wave 54B:
-        // the taps D2D copies moved INTO the capture-safe tape
-        // (`ingest_tape_batched`); their sizes and pointers depend only on
-        // the key tuple, so the frozen grids stay bit-exact.
-        let mut ps = vec![0u32; DF_MAX_BATCH_SEQS * DF_BLOCK * 2];
+        for &slot in active_slots {
+            if runners[slot].stream != runners[0].stream {
+                return Err(RuntimeError::Geometry("batch runners share one stream".into()));
+            }
+        }
+        let mut ps = [0u32; DF_MAX_BATCH_SEQS * DF_BLOCK * 2];
         let mut offs = [0usize; DF_MAX_BATCH_SEQS];
         let mut cur = 0usize;
-        for s in 0..c {
-            let n = n_ctxs[s];
-            let start = start_positions[s];
-            offs[s] = cur;
+        for (bi, &slot) in active_slots.iter().enumerate() {
+            let n = counts[bi];
+            let start = pos_starts[bi];
+            offs[bi] = cur;
             if n == 0 {
                 continue;
             }
-            if n > DF_BLOCK {
-                return Err(RuntimeError::Geometry(format!(
-                    "ingest n_ctx {n} not in 1..={DF_BLOCK}"
-                )));
-            }
-            if start < n {
-                return Err(RuntimeError::Geometry(format!(
-                    "start_pos {start} < n_ctx {n}"
-                )));
-            }
             for i in 0..n {
-                ps[s * DF_BLOCK + i] = (start - n + i) as u32;
-                ps[DF_MAX_BATCH_SEQS * DF_BLOCK + s * DF_BLOCK + i] =
-                    ((runners[s].kv_cursor + i) % DF_WINDOW) as u32;
+                ps[bi * DF_BLOCK + i] = (start - n + i) as u32;
+                ps[DF_MAX_BATCH_SEQS * DF_BLOCK + bi * DF_BLOCK + i] =
+                    ((runners[slot].kv_cursor + i) % DF_WINDOW) as u32;
             }
             cur += n;
         }
         let m = cur;
-        if m == 0 {
-            return Ok(());
-        }
         // Wave 54B: pack the cross-layer attn weight planes once (20 D2D
         // copies, before any tape captures so the packed pointers are
         // stable). Bit-exact: affine_gemm's output cell (r, c) depends only
@@ -3010,36 +3294,27 @@ impl<'k> Dflash2Runner<'k> {
             }
             runners[0].ing_pack_done = true;
         }
-        // Wave 54B: ONE pinned pos/slot H2D replaces the pageable one (a
-        // pageable H2D behaves as an implicit stream wait in the ROCm
-        // runtime; the bubble it caused fell inside the next draft window).
-        // Kept OUTSIDE the capture: contents vary per call, the plane
-        // pointer is fixed.
+        // Wave 54B: ONE pinned pos/slot H2D OUTSIDE the graph capture.
         let pin_ptr = runners[0].ing_ps_pin_slot()?;
         {
             let (rt, stream) = (runners[0].rt.clone(), runners[0].stream);
-            let dst = unsafe {
-                std::slice::from_raw_parts_mut(pin_ptr, ps.len())
-            };
+            let dst = unsafe { std::slice::from_raw_parts_mut(pin_ptr, ps.len()) };
             dst.copy_from_slice(&ps);
-            rt.memcpy_htod_async(bs.ing_ps as *mut c_void, pin_ptr as *const c_void, ps.len() * 4, stream)?;
+            rt.memcpy_htod_async(
+                bs.ing_ps as *mut c_void,
+                pin_ptr as *const c_void,
+                ps.len() * 4,
+                stream,
+            )?;
         }
-        // Wave 52B: route the fc GEMM through the WMMA twin when the batch
-        // is wide enough (M >= 4 rows share one 16-row weight pass) and the
-        // WMMA trunk is armed (bit W45_FC of the mask). Small batches and
-        // the C = 1 scalar path stay on the per-row scalar GEMM.
         let fc_site = if m >= 4 { W45_FC } else { W45_NONE };
-        // Wave 54B: capture the fixed launch burst in a hipGraph keyed by
-        // the exact geometry (taps_base, n_ctxs, c) — same deferred-capture
-        // contract as the draft tapes (eager on first call per key, capture
-        // on the second, replay after). `FERRITE_NO_INGEST_GRAPH=1` keeps the
-        // eager path for the A/B.
         let graph_ok = std::env::var_os("FERRITE_NO_INGEST_GRAPH").is_none();
         let mut n4 = [0u32; 4];
-        for s in 0..c {
-            n4[s] = n_ctxs[s] as u32;
+        for bi in 0..c {
+            n4[bi] = counts[bi] as u32;
         }
-        let key = (taps_base, n4, c);
+        let slot_key = encode_slot_key(active_slots);
+        let key = (taps_base, n4, c, block_len, slot_key);
         if graph_ok {
             let stream = runners[0].stream;
             let rt = runners[0].rt.clone();
@@ -3048,8 +3323,16 @@ impl<'k> Dflash2Runner<'k> {
                 SlotStep::Replay => slot.replay(stream)?,
                 SlotStep::Capture => {
                     rt.stream_begin_capture_raw(stream, HipStreamCaptureMode::ThreadLocal)?;
-                    let taped = Self::ingest_tape_batched(
-                        &mut *runners, bs, taps_base, n_ctxs, &offs, m, fc_site,
+                    let taped = Self::ingest_tape_batched_slots(
+                        &mut *runners,
+                        active_slots,
+                        bs,
+                        taps_base,
+                        block_len,
+                        counts,
+                        &offs,
+                        m,
+                        fc_site,
                     );
                     let graph = HipRuntime::stream_end_capture_raw(&rt, stream)?;
                     taped?;
@@ -3059,49 +3342,70 @@ impl<'k> Dflash2Runner<'k> {
                     slot.replay(stream)?;
                 }
                 SlotStep::Eager => {
-                    Self::ingest_tape_batched(
-                        &mut *runners, bs, taps_base, n_ctxs, &offs, m, fc_site,
+                    Self::ingest_tape_batched_slots(
+                        &mut *runners,
+                        active_slots,
+                        bs,
+                        taps_base,
+                        block_len,
+                        counts,
+                        &offs,
+                        m,
+                        fc_site,
                     )?;
                 }
             }
             runners[0].graphs_ingest.insert(key, slot);
         } else {
-            Self::ingest_tape_batched(&mut *runners, bs, taps_base, n_ctxs, &offs, m, fc_site)?;
+            Self::ingest_tape_batched_slots(
+                &mut *runners,
+                active_slots,
+                bs,
+                taps_base,
+                block_len,
+                counts,
+                &offs,
+                m,
+                fc_site,
+            )?;
         }
-        for s in 0..c {
-            runners[s].ctx_len = (runners[s].ctx_len + n_ctxs[s]).min(DF_WINDOW);
-            runners[s].kv_cursor = (runners[s].kv_cursor + n_ctxs[s]) % DF_WINDOW;
+        for (bi, &slot) in active_slots.iter().enumerate() {
+            let n = counts[bi];
+            if n == 0 {
+                continue;
+            }
+            runners[slot].ctx_len = (runners[slot].ctx_len + n).min(DF_WINDOW);
+            runners[slot].kv_cursor = (runners[slot].kv_cursor + n) % DF_WINDOW;
         }
         Ok(())
     }
 
-    /// Wave 54B: the capture-safe batched ingest burst (the Wave 51B body,
-    /// verbatim: taps compaction copies + quant + `dflash.fc` + hidden-norm
-    /// + per-layer `attn_k`/`attn_v` + per-seq `qknorm_rope`). Every
-    /// pointer, grid dim and copy size depends only on the tape key
-    /// (taps_base, n_ctxs, c) plus the fixed batch/scratch planes; the
-    /// per-call positions/slots are read from the fixed `bs.ing_ps` plane
-    /// staged by the entry OUTSIDE the capture. Bit-identical to the eager
-    /// sequence by construction (same kernels, same args, same order).
-    fn ingest_tape_batched(
+    /// Wave 54B / Ferrite v0.2: capture-safe batched ingest burst over arbitrary
+    /// `active_slots` and adaptive `block_len`. Every pointer, grid dim, and copy
+    /// size depends only on `(taps_base, counts, c, block_len, slot_key)` plus
+    /// the fixed batch/scratch planes; per-call positions/slots are read from
+    /// `bs.ing_ps` staged OUTSIDE the capture.
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_tape_batched_slots(
         runners: &mut [Dflash2Runner<'_>],
+        active_slots: &[usize],
         bs: Dflash2BatchScratch,
         taps_base: u64,
-        n_ctxs: &[usize],
+        block_len: usize,
+        counts: &[usize],
         offs: &[usize; DF_MAX_BATCH_SEQS],
         m: usize,
         fc_site: u32,
     ) -> Result<(), RuntimeError> {
-        let c = runners.len();
         let row_elems = DF_N_KV * DF_HEAD;
-        for s in 0..c {
-            let n = n_ctxs[s];
+        for bi in 0..active_slots.len() {
+            let n = counts[bi];
             if n == 0 {
                 continue;
             }
             runners[0].copy_bf16(
-                taps_base + (s * DF_BLOCK * DF_K_FC) as u64 * 2,
-                bs.ing_taps + (offs[s] * DF_K_FC) as u64 * 2,
+                taps_base + tap_slice_offset(bi, block_len),
+                bs.ing_taps + (offs[bi] * DF_K_FC) as u64 * 2,
                 n * DF_K_FC,
             )?;
         }
@@ -3128,30 +3432,31 @@ impl<'k> Dflash2Runner<'k> {
         runners[0].gemm(bs.qi8x, bs.qsx, &vp, bs.ing_vv, m, DF_HIDDEN, pk_cols, W45_NONE)?;
         for l in 0..DF_LAYERS {
             let k_norm = runners[0].b.layers[l].attn_k_norm;
-            for s in 0..c {
-                let n = n_ctxs[s];
+            for (bi, &slot) in active_slots.iter().enumerate() {
+                let n = counts[bi];
                 if n == 0 {
                     continue;
                 }
                 // Layer l's column slice in the packed planes: row stride
                 // pk_cols elements, column offset l * row_elems.
-                let kv_off = ((offs[s] * pk_cols + l * row_elems) * 2) as u64;
-                let pos_p = bs.ing_ps + (s * DF_BLOCK * 4) as u64;
+                let kv_off = ((offs[bi] * pk_cols + l * row_elems) * 2) as u64;
+                let pos_p = bs.ing_ps + (bi * DF_BLOCK * 4) as u64;
                 let slot_p =
-                    bs.ing_ps + ((DF_MAX_BATCH_SEQS * DF_BLOCK + s * DF_BLOCK) * 4) as u64;
+                    bs.ing_ps + ((DF_MAX_BATCH_SEQS * DF_BLOCK + bi * DF_BLOCK) * 4) as u64;
+                let r = &runners[slot];
                 let mut a = KernelArgs::new();
-                a.push(runners[s].s.h) // q (unused with n_q = 0)
+                a.push(r.s.h) // q (unused with n_q = 0)
                     .push(bs.ing_kk + kv_off)
                     .push(bs.ing_vv + kv_off)
                     .push(k_norm)
                     .push(k_norm)
-                    .push(runners[s].s.cos)
-                    .push(runners[s].s.sin)
+                    .push(r.s.cos)
+                    .push(r.s.sin)
                     .push(pos_p)
                     .push(slot_p)
-                    .push(runners[s].s.q) // q_out (unused)
-                    .push(runners[s].s.win_k[l])
-                    .push(runners[s].s.win_v[l])
+                    .push(r.s.q) // q_out (unused)
+                    .push(r.s.win_k[l])
+                    .push(r.s.win_v[l])
                     .push(DF_EPS)
                     .push(DF_WADD)
                     .push(0u32) // n_q = 0: context rows are k/v only
@@ -3159,8 +3464,8 @@ impl<'k> Dflash2Runner<'k> {
                     .push(DF_WINDOW as u32)
                     .push((pk_cols / 128) as u32) // Wave 54B packed row strides (head units)
                     .push((pk_cols / 128) as u32);
-                runners[s].launch(
-                    runners[s].k.qknorm_rope,
+                r.launch(
+                    r.k.qknorm_rope,
                     [n as u32, (2 * DF_N_KV) as u32, 1],
                     [32, 1, 1],
                     &mut a,
@@ -3353,8 +3658,10 @@ impl<'k> Dflash2Runner<'k> {
     pub fn set_batch_scratch(&mut self, batch: Dflash2BatchScratch) {
         self.batch = Some(batch);
         // Wave 54B: the packed attn planes live in the batch scratch; a new
-        // batch scratch needs repacking before the next ingest.
+        // batch scratch needs repacking and recapturing before the next batch.
         self.ing_pack_done = false;
+        self.graphs_batch.clear();
+        self.graphs_ingest.clear();
     }
 
     /// Wave 40B: enable per-stage timing probes on this runner's draft
@@ -3399,17 +3706,52 @@ impl<'k> Dflash2Runner<'k> {
                 "batch c = {c} not in 1..={DF_MAX_BATCH_SEQS}"
             )));
         }
-        if block_embs.len() != c || pos_starts.len() != c || anchors.len() != c {
-            return Err(RuntimeError::Geometry(format!(
-                "batch args: {c} runners vs {} embs / {} positions / {} anchors",
-                block_embs.len(),
-                pos_starts.len(),
-                anchors.len()
-            )));
-        }
+        const ALL_SLOTS: [usize; DF_MAX_BATCH_SEQS] = [0, 1, 2, 3];
+        Self::draft_7_tokens_batch_with_anchors_slots(
+            runners,
+            &ALL_SLOTS[..c],
+            block_embs,
+            pos_starts,
+            anchors,
+        )
+    }
+
+    /// Ferrite v0.2 — draft 7 tokens for an arbitrary ordered subset of active
+    /// hardware slots `active_slots` (`1 <= active_slots.len() <= DF_MAX_BATCH_SEQS`,
+    /// distinct, each `< runners.len()`).
+    ///
+    /// - When `active_slots.len() == 1`, delegates directly to
+    ///   `runners[active_slots[0]].draft_7_tokens_with_anchor(...)` with zero
+    ///   batch overhead.
+    /// - When `c >= 2`, runs the batched trunk + head + selector using
+    ///   `runners[0]`'s shared batch scratch and listed draft vocabulary
+    ///   (noting ALL active `anchor_tokens` into `runners[0]`'s `DraftVocab`),
+    ///   while indexing every per-sequence KV window, position/meta buffer,
+    ///   and output hidden buffer from `runners[active_slots[bi]]`.
+    /// - Batched HIP graphs are cached in `runners[0].graphs_batch` keyed by
+    ///   `(c, encode_slot_key(active_slots))` and automatically invalidated if
+    ///   the listed vocabulary table length changes.
+    pub fn draft_7_tokens_batch_with_anchors_slots(
+        runners: &mut [Dflash2Runner<'_>],
+        active_slots: &[usize],
+        ebuf_ptrs: &[u64],
+        pos_starts: &[usize],
+        anchor_tokens: &[u32],
+    ) -> Result<Vec<[u32; 7]>, RuntimeError> {
+        validate_batch_draft_args(
+            runners.len(),
+            active_slots,
+            ebuf_ptrs.len(),
+            pos_starts.len(),
+            anchor_tokens.len(),
+        )?;
+        let c = active_slots.len();
         if c == 1 {
-            return Ok(vec![runners[0]
-                .draft_7_tokens_with_anchor(block_embs[0], pos_starts[0], anchors[0])?]);
+            return Ok(vec![runners[active_slots[0]].draft_7_tokens_with_anchor(
+                ebuf_ptrs[0],
+                pos_starts[0],
+                anchor_tokens[0],
+            )?]);
         }
         // Wave 46A: production default — the first batch draft (c >= 2,
         // T >= 16) routes the trunk through the EXACT INT8 WMMA twin at
@@ -3425,27 +3767,39 @@ impl<'k> Dflash2Runner<'k> {
         let bs = runners[0]
             .batch
             .ok_or_else(|| RuntimeError::Bindings("batch scratch not attached".into()))?;
-        for r in runners[1..].iter() {
-            if r.stream != runners[0].stream {
+        if runners[0].pending_draft.is_some() {
+            return Err(RuntimeError::Geometry(
+                "batch draft called while runners[0] has an async draft in flight".into(),
+            ));
+        }
+        for &slot in active_slots {
+            if runners[slot].stream != runners[0].stream {
                 return Err(RuntimeError::Geometry("batch runners share one stream".into()));
+            }
+            if runners[slot].pending_draft.is_some() {
+                return Err(RuntimeError::Geometry(format!(
+                    "batch draft called while slot {slot} has an async draft in flight"
+                )));
             }
         }
         let n_rows = c * (DF_BLOCK - 1);
-        // Wave 42B: stage every pageable per-call input OUTSIDE the tape
-        // (positions/slots, meta scalars, anchors), then replay the fixed-
-        // pointer launch sequence through a captured hipGraph (same contract
-        // as the C = 1 draft graph; `FERRITE_NO_DRAFT_GRAPH=1` keeps the
-        // uncaptured reference path). Wave 44B: the per-sequence block-emb
-        // gathers moved OUT of the tape into stage_batch too, so the slot is
-        // keyed by c alone and captured at most once per runner pair.
-        Self::stage_batch(runners, block_embs, pos_starts)?;
+        // Stage per-call dynamic inputs OUTSIDE the hipGraph tape.
+        Self::stage_batch_slots(runners, active_slots, ebuf_ptrs, pos_starts)?;
+        for (bi, &slot) in active_slots.iter().enumerate() {
+            if slot != 0 && runners[slot].use_draft_vocab {
+                runners[slot].note_context_token(anchor_tokens[bi]);
+            }
+        }
         if runners[0].use_draft_vocab {
-            for &anch in anchors {
+            for &anch in anchor_tokens {
                 runners[0].note_context_token(anch);
             }
             runners[0].stage_draft_vocab()?;
         }
-        let anchors_i32: Vec<i32> = anchors.iter().map(|a| *a as i32).collect();
+        let mut anchors_i32 = [0i32; DF_MAX_BATCH_SEQS];
+        for bi in 0..c {
+            anchors_i32[bi] = anchor_tokens[bi] as i32;
+        }
         // Wave 57B: pinned anchors H2D (see `draft_pin`, byte offset 96).
         {
             let ptr = runners[0].draft_pin_ptr()? as *mut i32;
@@ -3462,29 +3816,49 @@ impl<'k> Dflash2Runner<'k> {
         if graph_ok {
             let stream = runners[0].stream;
             let rt = runners[0].rt.clone();
-            match runners[0].graphs_batch[c].step() {
-                SlotStep::Replay => runners[0].graphs_batch[c].replay(stream)?,
+            let slot_key = encode_slot_key(active_slots);
+            let graph_key = (c, slot_key);
+            let cur_listed_n = if runners[0].use_draft_vocab {
+                runners[0]
+                    .draft_vocab
+                    .as_ref()
+                    .map_or(28_096, |dv| dv.n_listed())
+            } else {
+                0
+            };
+            let mut slot = runners[0]
+                .graphs_batch
+                .remove(&graph_key)
+                .unwrap_or_default();
+            if slot.graph.is_some() && slot.listed_n != cur_listed_n {
+                slot = DraftGraphSlot::default();
+            }
+            match slot.step() {
+                SlotStep::Replay => slot.replay(stream)?,
                 SlotStep::Capture => {
                     rt.stream_begin_capture_raw(stream, HipStreamCaptureMode::ThreadLocal)?;
                     let mut t0 = Instant::now();
-                    let taped = Self::draft_batch_tape(runners, false, &mut t0);
+                    let taped =
+                        Self::draft_batch_tape_slots(runners, active_slots, false, &mut t0);
                     let graph = HipRuntime::stream_end_capture_raw(&rt, stream)?;
                     taped?;
                     let exec = graph.instantiate()?;
                     runners[0].graph_captures += 1;
-                    runners[0].graphs_batch[c].graph = Some(exec);
-                    runners[0].graphs_batch[c].replay(stream)?;
+                    slot.graph = Some(exec);
+                    slot.listed_n = cur_listed_n;
+                    slot.replay(stream)?;
                 }
                 SlotStep::Eager => {
                     let probe = runners[0].probe;
-                    Self::draft_batch_tape(runners, probe, &mut tprobe)?;
+                    Self::draft_batch_tape_slots(runners, active_slots, probe, &mut tprobe)?;
                 }
             }
+            runners[0].graphs_batch.insert(graph_key, slot);
         } else {
             let probe = runners[0].probe;
-            Self::draft_batch_tape(runners, probe, &mut tprobe)?;
+            Self::draft_batch_tape_slots(runners, active_slots, probe, &mut tprobe)?;
         }
-        let mut out = vec![0i32; n_rows];
+        let mut out = [0i32; DF_BATCH_ROWS];
         // Wave 57B: pinned drafted-id readback (see `draft_pin`).
         {
             let ptr = runners[0].draft_pin_ptr()?;
@@ -3511,28 +3885,24 @@ impl<'k> Dflash2Runner<'k> {
                 runners[0].stage_ms[5] = tprobe.elapsed().as_secs_f64() * 1e3;
             }
         }
-        Ok(out
-            .chunks(7)
-            .map(|ch| {
-                let mut ids = [0u32; 7];
-                ids.copy_from_slice(&ch.iter().map(|t| (*t).max(0) as u32).collect::<Vec<u32>>());
-                ids
-            })
+        Ok(out[..n_rows]
+            .chunks_exact(7)
+            .map(|ch| core::array::from_fn(|i| ch[i].max(0) as u32))
             .collect())
     }
 
-    /// Wave 42B: the capturable batched draft launch sequence (Stage A block
-    /// pass + sel_h gather + Stage B head + merge + rerank + hidden_projection
-    /// + selector walks). Every pointer is fixed; positions/slots/meta/anchors
-    /// are read from device planes staged by the entry OUTSIDE the tape.
-    /// `probe` keeps the Wave 40B per-stage syncs for the reference path
-    /// (capture passes false).
-    fn draft_batch_tape(
+    /// Wave 42B / Ferrite v0.2: capturable batched draft launch sequence over
+    /// `active_slots` (Stage A block pass + `sel_h` gather + Stage B head +
+    /// merge + rerank + `hidden_projection` + selector walks). Every pointer
+    /// is fixed for `(c, slot_key)`; positions/slots/meta/anchors are read from
+    /// device planes staged by the entry OUTSIDE the tape.
+    fn draft_batch_tape_slots(
         runners: &mut [Dflash2Runner<'_>],
+        active_slots: &[usize],
         probe: bool,
         tprobe: &mut Instant,
     ) -> Result<(), RuntimeError> {
-        let c = runners.len();
+        let c = active_slots.len();
         let bs = runners[0]
             .batch
             .ok_or_else(|| RuntimeError::Bindings("batch scratch not attached".into()))?;
@@ -3541,22 +3911,20 @@ impl<'k> Dflash2Runner<'k> {
 
         // Stage A (Wave 40B): ONE batched 5-layer block pass over the
         // contiguous [C * 8, ...] trunk planes + ONE gather of the C * 7
-        // final mask rows into the batch sel_h plane. Wave 44B: the block-emb
-        // rows were already gathered into bs.bx by stage_batch OUTSIDE the
-        // tape, so this launch sequence is fully fixed-pointer.
-        Self::run_block_batched(runners)?;
+        // final mask rows into the batch sel_h plane.
+        Self::run_block_batched_slots(runners, active_slots)?;
         {
-            let mut srcs: Vec<u64> = Vec::with_capacity(c);
-            let mut dsts: Vec<u64> = Vec::with_capacity(c);
-            for s in 0..c {
-                srcs.push(runners[s].s.h + row_bf as u64);
-                dsts.push(bs.sel_h + (s * 7 * row_bf) as u64);
+            let mut srcs = [0u64; DF_MAX_BATCH_SEQS];
+            let mut dsts = [0u64; DF_MAX_BATCH_SEQS];
+            for (bi, &slot) in active_slots.iter().enumerate() {
+                srcs[bi] = runners[slot].s.h + row_bf as u64;
+                dsts[bi] = bs.sel_h + (bi * 7 * row_bf) as u64;
             }
             let stream = runners[0].stream;
             let copy = runners[0].k.copy_bf16;
-            for s in 0..c {
+            for bi in 0..c {
                 let mut a = KernelArgs::new();
-                a.push(srcs[s]).push(dsts[s]).push((7 * DF_HIDDEN) as u32);
+                a.push(srcs[bi]).push(dsts[bi]).push((7 * DF_HIDDEN) as u32);
                 launch_kernel(
                     copy,
                     [(((7 * DF_HIDDEN) / 8 + 255) / 256) as u32, 1, 1],
@@ -3849,13 +4217,12 @@ impl<'k> Dflash2Runner<'k> {
         Ok(())
     }
 
-    /// Wave 42B: batch staging OUTSIDE the hipGraph tape — bounds checks,
-    /// window compaction, the per-sequence block-emb gathers into the fixed
-    /// `bs.bx` plane (Wave 44B), and the pageable H2Ds (block positions/slots
-    /// and the device-read meta scalars). The captured tape only replays the
-    /// fixed-pointer launches that read these planes.
-    fn stage_batch(
+    /// Wave 42B / Ferrite v0.2: batch staging OUTSIDE the hipGraph tape —
+    /// per-sequence block positions/slots, meta scalars (`ctx_len`, `ring_start`),
+    /// and block-emb gathers into the fixed `bs.bx` plane for `active_slots`.
+    fn stage_batch_slots(
         runners: &mut [Dflash2Runner<'_>],
+        active_slots: &[usize],
         block_embs: &[u64],
         pos_starts: &[usize],
     ) -> Result<(), RuntimeError> {
@@ -3863,32 +4230,29 @@ impl<'k> Dflash2Runner<'k> {
         let bs = runners[0]
             .batch
             .ok_or_else(|| RuntimeError::Bindings("batch scratch not attached".into()))?;
-        for (s, r) in runners.iter_mut().enumerate() {
-            r.stage_positions(pos_starts[s])?;
+        for (bi, &slot) in active_slots.iter().enumerate() {
+            let r = &mut runners[slot];
+            r.stage_positions(pos_starts[bi])?;
             r.stage_meta(r.ctx_len as u32, 0)?;
-            r.copy_bf16(block_embs[s], bs.bx + s as u64 * row_bf, DF_BLOCK * DF_HIDDEN)?;
+            r.copy_bf16(block_embs[bi], bs.bx + bi as u64 * row_bf, DF_BLOCK * DF_HIDDEN)?;
         }
         Ok(())
     }
 
-    /// Wave 40B — the 5 drafter layers + `dflash.norm` over ALL C sequences
-    /// in one batched pipeline. Every row-local kernel (norms, quants, the
-    /// affine/bf16 GEMMs, the conv halves) runs once over the contiguous
-    /// [C * 8, ...] planes in `bs`, so every weight matrix streams from
-    /// VRAM ONCE for all sequences instead of once per sequence; only the
-    /// per-sequence qknorm+RoPE and causal attention (own sliding window,
-    /// own positions) run per sequence. Every output row is BIT-identical
-    /// to the matching [`Self::run_block`] call: the batched GEMMs replay
-    /// the identical per-(row, token) step order.
-    fn run_block_batched(runners: &mut [Dflash2Runner<'_>]) -> Result<(), RuntimeError> {
-        let c = runners.len();
+    /// Wave 40B / Ferrite v0.2 — the 5 drafter layers + `dflash.norm` over the
+    /// active hardware slots `active_slots` in one batched pipeline.
+    fn run_block_batched_slots(
+        runners: &mut [Dflash2Runner<'_>],
+        active_slots: &[usize],
+    ) -> Result<(), RuntimeError> {
+        let c = active_slots.len();
         let bs = runners[0]
             .batch
             .ok_or_else(|| RuntimeError::Bindings("batch scratch not attached".into()))?;
         let row_kv = (DF_BLOCK * DF_N_KV * DF_HEAD * 2) as u64;
         let row_bf = (DF_BLOCK * DF_HIDDEN * 2) as u64;
         // Wave 44B: window compaction, positions, meta AND the per-sequence
-        // block-emb gathers into bs.bx were staged by `stage_batch` OUTSIDE
+        // block-emb gathers into bs.bx were staged by `stage_batch_slots` OUTSIDE
         // the graph tape; only fixed-pointer launches remain here.
         let rows = c * DF_BLOCK;
         let stream = runners[0].stream;
@@ -3962,14 +4326,14 @@ impl<'k> Dflash2Runner<'k> {
                 }
             }
             // Per-sequence q/k norm + RoPE + window store, then causal
-            // attention over each sequence's own window (own positions and
+            // attention over each active slot's own window (own positions and
             // ctx_len).
-            for s in 0..c {
-                let r = &runners[s];
+            for (bi, &slot) in active_slots.iter().enumerate() {
+                let r = &runners[slot];
                 let (qs, ks, vs) = (
-                    bs.qx + s as u64 * row_bf,
-                    bs.kx + s as u64 * row_kv,
-                    bs.vx + s as u64 * row_kv,
+                    bs.qx + bi as u64 * row_bf,
+                    bs.kx + bi as u64 * row_kv,
+                    bs.vx + bi as u64 * row_kv,
                 );
                 let mut a = KernelArgs::new();
                 a.push(qs).push(ks).push(vs)
@@ -3990,8 +4354,8 @@ impl<'k> Dflash2Runner<'k> {
                         r.s.win_k[l],
                         r.s.win_v[l],
                         r.s.meta,
-                        bs.ai8x + s as u64 * (DF_BLOCK * DF_HIDDEN) as u64,
-                        bs.asx + s as u64 * (DF_BLOCK * (DF_HIDDEN / 128) * 4) as u64,
+                        bs.ai8x + bi as u64 * (DF_BLOCK * DF_HIDDEN) as u64,
+                        bs.asx + bi as u64 * (DF_BLOCK * (DF_HIDDEN / 128) * 4) as u64,
                         0u64,
                         DF_BLOCK,
                         3,
@@ -3999,15 +4363,15 @@ impl<'k> Dflash2Runner<'k> {
                 } else {
                     let (attn_fn, attn_grid, attn_block) = runners[0].attn_launch();
                     let mut a = KernelArgs::new();
-                    a.push(qs).push(r.s.win_k[l]).push(r.s.win_v[l]).push(bs.attnx + s as u64 * row_bf)
+                    a.push(qs).push(r.s.win_k[l]).push(r.s.win_v[l]).push(bs.attnx + bi as u64 * row_bf)
                         .push(DF_ATTN_SCALE).push(r.s.meta).push((DF_BLOCK as u32) | 0x4000_0000u32)
                         .push(DF_N_Q as u32).push(DF_N_KV as u32);
                     launch_kernel(attn_fn, attn_grid, attn_block, 0, stream, &mut a)?;
                     // Per-sequence quant of the attention output into the
                     // contiguous ai8x slice (fwht_quant is row-local).
                     let mut a = KernelArgs::new();
-                    a.push(bs.attnx + s as u64 * row_bf).push(bs.ai8x + s as u64 * (DF_BLOCK * DF_HIDDEN) as u64)
-                        .push(bs.asx + s as u64 * (DF_BLOCK * (DF_HIDDEN / 128) * 4) as u64)
+                    a.push(bs.attnx + bi as u64 * row_bf).push(bs.ai8x + bi as u64 * (DF_BLOCK * DF_HIDDEN) as u64)
+                        .push(bs.asx + bi as u64 * (DF_BLOCK * (DF_HIDDEN / 128) * 4) as u64)
                         .push(DF_HIDDEN as u32);
                     launch_kernel(k.fwht_quant, [DF_BLOCK as u32, (DF_HIDDEN / 128 / 16) as u32, 1], [512, 1, 1], 0, stream, &mut a)?;
                 }
@@ -4093,12 +4457,12 @@ impl<'k> Dflash2Runner<'k> {
             }
         }
 
-        // final norm into each runner's own s.h (rows 1..7 are the
-        // selector's sel_h; the gather above reads them per sequence).
-        for s in 0..c {
-            let r = &runners[s];
+        // final norm into each active slot's own s.h (rows 1..7 are the
+        // selector's sel_h; the gather above reads them per active slot).
+        for (bi, &slot) in active_slots.iter().enumerate() {
+            let r = &runners[slot];
             let mut a = KernelArgs::new();
-            a.push(x_src + s as u64 * row_bf).push(r.b.norm).push(r.s.h).push(DF_EPS).push(DF_WADD).push(DF_HIDDEN as u32);
+            a.push(x_src + bi as u64 * row_bf).push(r.b.norm).push(r.s.h).push(DF_EPS).push(DF_WADD).push(DF_HIDDEN as u32);
             launch_kernel(k.rmsnorm, [DF_BLOCK as u32, 1, 1], [256, 1, 1], 0, stream, &mut a)?;
         }
         Ok(())
@@ -4949,5 +5313,152 @@ mod tests {
         let mut bp = VramArenaPlanner::new(DF_BATCH_SCRATCH_CAP);
         let _bs = Dflash2BatchScratch::carve(0x2000_0000, &mut bp).expect("Dflash2BatchScratch::carve");
         assert!(bp.used_bytes() <= DF_BATCH_SCRATCH_CAP);
+    }
+
+    #[test]
+    fn encode_slot_key_order_and_all_subsets_distinct() {
+        use std::collections::HashSet;
+
+        assert_ne!(encode_slot_key(&[0, 2]), encode_slot_key(&[2, 0]));
+        assert_ne!(encode_slot_key(&[0, 1]), encode_slot_key(&[0, 2]));
+        assert_ne!(encode_slot_key(&[2]), encode_slot_key(&[2, 0]));
+        assert_ne!(encode_slot_key(&[1, 2]), encode_slot_key(&[1, 2, 0]));
+        assert_ne!(encode_slot_key(&[0, 14]), encode_slot_key(&[14, 0]));
+
+        // Enumerate every ordered tuple of distinct slots drawn from 0..4
+        // (lengths 0, 1, 2, 3, 4 -> 1 + 4 + 12 + 24 + 24 = 65 ordered subsets).
+        let mut seen: HashSet<u16> = HashSet::new();
+        assert!(seen.insert(encode_slot_key(&[])));
+        for a in 0..4usize {
+            assert!(seen.insert(encode_slot_key(&[a])));
+            for b in 0..4usize {
+                if b == a {
+                    continue;
+                }
+                assert!(seen.insert(encode_slot_key(&[a, b])));
+                for c in 0..4usize {
+                    if c == a || c == b {
+                        continue;
+                    }
+                    assert!(seen.insert(encode_slot_key(&[a, b, c])));
+                    for d in 0..4usize {
+                        if d == a || d == b || d == c {
+                            continue;
+                        }
+                        assert!(seen.insert(encode_slot_key(&[a, b, c, d])));
+                    }
+                }
+            }
+        }
+        assert_eq!(seen.len(), 65);
+    }
+
+    #[test]
+    fn tap_slice_offset_adaptive_block_lens() {
+        let row_bytes = (DF_K_FC * 2) as u64;
+        for block_len in 4..=DF_BLOCK {
+            let seq_bytes = block_len as u64 * row_bytes;
+            for bi in 0..DF_MAX_BATCH_SEQS {
+                assert_eq!(
+                    tap_slice_offset(bi, block_len),
+                    bi as u64 * seq_bytes,
+                    "bi={bi} block_len={block_len}"
+                );
+            }
+            // Adjacent batch indices are strictly contiguous with zero overlap/gap.
+            for bi in 1..DF_MAX_BATCH_SEQS {
+                assert_eq!(
+                    tap_slice_offset(bi, block_len) - tap_slice_offset(bi - 1, block_len),
+                    seq_bytes
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn batch_draft_and_ingest_validation_rejects_invalid_inputs() {
+        // Empty active_slots
+        assert!(validate_batch_draft_args(4, &[], 0, 0, 0).is_err());
+        assert!(validate_batch_ingest_args(4, &[], 8, &[], &[]).is_err());
+
+        // Exceeding DF_MAX_BATCH_SEQS
+        assert!(validate_batch_draft_args(8, &[0, 1, 2, 3, 4], 5, 5, 5).is_err());
+        assert!(validate_batch_ingest_args(8, &[0, 1, 2, 3, 4], 8, &[8; 5], &[1; 5]).is_err());
+
+        // Duplicate slots
+        assert!(validate_batch_draft_args(4, &[0, 0], 2, 2, 2).is_err());
+        assert!(validate_batch_draft_args(4, &[1, 2, 1], 3, 3, 3).is_err());
+        assert!(validate_batch_ingest_args(4, &[2, 2], 6, &[10, 10], &[3, 3]).is_err());
+
+        // Out-of-range slot
+        assert!(validate_batch_draft_args(4, &[4], 1, 1, 1).is_err());
+        assert!(validate_batch_draft_args(4, &[0, 5], 2, 2, 2).is_err());
+        assert!(validate_batch_ingest_args(4, &[0, 4], 6, &[10, 10], &[2, 2]).is_err());
+        assert!(validate_batch_draft_args(16, &[15], 1, 1, 1).is_err());
+
+        // Mismatched slice lengths
+        assert!(validate_batch_draft_args(4, &[0, 2], 1, 2, 2).is_err());
+        assert!(validate_batch_draft_args(4, &[0, 2], 2, 1, 2).is_err());
+        assert!(validate_batch_draft_args(4, &[0, 2], 2, 2, 3).is_err());
+        assert!(validate_batch_ingest_args(4, &[0, 2], 6, &[10], &[2, 2]).is_err());
+        assert!(validate_batch_ingest_args(4, &[0, 2], 6, &[10, 10], &[2]).is_err());
+
+        // Invalid block_len (0 or > DF_BLOCK)
+        assert!(validate_batch_ingest_args(4, &[0, 2], 0, &[10, 10], &[0, 0]).is_err());
+        assert!(validate_batch_ingest_args(4, &[0, 2], DF_BLOCK + 1, &[10, 10], &[1, 1]).is_err());
+
+        // count > block_len
+        assert!(validate_batch_ingest_args(4, &[0, 2], 4, &[10, 10], &[4, 5]).is_err());
+        assert!(validate_batch_ingest_args(4, &[0, 2], 6, &[10, 10], &[7, 1]).is_err());
+
+        // start_pos < count when count > 0
+        assert!(validate_batch_ingest_args(4, &[0, 2], 6, &[3, 10], &[4, 2]).is_err());
+
+        // Valid cases: arbitrary slot order, adaptive block_len, zero-count sequence with pos_start = 0
+        assert!(validate_batch_draft_args(4, &[2, 0], 2, 2, 2).is_ok());
+        assert!(validate_batch_draft_args(4, &[3, 1, 0], 3, 3, 3).is_ok());
+        assert!(validate_batch_ingest_args(4, &[2, 0], 4, &[0, 12], &[0, 4]).is_ok());
+        assert!(validate_batch_ingest_args(4, &[3, 1, 0], 6, &[6, 10, 20], &[6, 5, 0]).is_ok());
+
+        // Direct API calls on empty runner slice fail closed cleanly (no GPU needed).
+        let mut empty: [Dflash2Runner<'_>; 0] = [];
+        assert!(Dflash2Runner::draft_7_tokens_batch_with_anchors_slots(
+            &mut empty,
+            &[],
+            &[],
+            &[],
+            &[],
+        )
+        .is_err());
+        assert!(Dflash2Runner::draft_7_tokens_batch_with_anchors_slots(
+            &mut empty,
+            &[0],
+            &[0x1000],
+            &[10],
+            &[42],
+        )
+        .is_err());
+        assert!(Dflash2Runner::ingest_context_taps_batch_slots(
+            &mut empty,
+            &[0],
+            0x2000,
+            6,
+            &[10],
+            &[4],
+        )
+        .is_err());
+        assert!(Dflash2Runner::ingest_context_taps_batch_slots(
+            &mut empty,
+            &[0],
+            0x2000,
+            0,
+            &[10],
+            &[0],
+        )
+        .is_err());
+        assert!(Dflash2Runner::reset_slot_context_state(&mut empty, 0, false).is_err());
+        assert!(Dflash2Runner::note_prompt_tokens_slot(&mut empty, 0, &[1, 2, 3]).is_err());
+        assert!(Dflash2Runner::note_context_token_slot(&mut empty, 0, 1).is_err());
+        assert!(Dflash2Runner::note_context_tokens_slot(&mut empty, 0, &[1, 2]).is_err());
     }
 }
