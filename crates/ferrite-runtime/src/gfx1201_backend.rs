@@ -112,9 +112,9 @@ use crate::forward_plan::{
 use crate::layer_bindings::{
     ActivationScratchLayout, ExactScratchLayout, EXACT_HC_LOW_RANK,
     EXACT_QSA_PAGE_SLOTS, EXACT_QSA_SELECTED_STRIDE, GDN_CONV_CHANNELS, GDN_CONV_MAX_SPEC,
-    GDN_STATE_MIN_HEADS, ModelWeightBindings, QSA_NORM_KV_HEADS, QSA_NORM_Q_HEADS,
-    QSA_NORM_TASKS, QSA_ROPE_ROWS, compute_device_layout, qsa_fill_selected_pages,
-    qsa_page_mapping, qsa_pages_from_env, rope_cos_at, rope_sin_at,
+    GDN_STATE_MIN_HEADS, LORA_DESC_SLOT_BYTES, ModelWeightBindings, QSA_NORM_KV_HEADS,
+    QSA_NORM_Q_HEADS, QSA_NORM_TASKS, QSA_ROPE_ROWS, compute_device_layout,
+    qsa_fill_selected_pages, qsa_page_mapping, qsa_pages_from_env, rope_cos_at, rope_sin_at,
 };
 #[cfg(test)]
 use crate::layer_bindings::EXACT_QSA_MAX_PAGES;
@@ -1044,6 +1044,10 @@ fn phase_grid_dims(
     match step.phase {
         // ssm_inz [6144, 2048] -> ceil(6144 / 8) = 768 row blocks.
         PlanPhase::GdnInProj => [GDN_CONV_CHANNELS as c_uint / 8, slots, 1],
+        // Ferrite v0.3 Tier 2: one 256-thread workgroup per token — the
+        // kernel tiles the rank dimension through its 256-float LDS and
+        // strides the output rows internally (ferrite_lora_side_branch.hip).
+        PlanPhase::LoraSideBranch => [slots, 1, 1],
         // Wave 20: one Wave32 per (v_row 0..127, v_head 0..n_v) — grid_y
         // equals the V-head count the state planes were carved for, never
         // a hardcoded constant (the 16-carve / 32-launch mismatch
@@ -1072,6 +1076,10 @@ fn grouped_m16_groups(t_tokens: usize) -> c_uint {
 /// remaining manifest kernel (the Wave32 pair set) is `__launch_bounds__(32)`.
 fn kernel_block_threads(kernel: &str) -> c_uint {
     match kernel {
+        // Ferrite v0.3 Tier 2: the LoRA side branch runs 8 waves (256
+        // threads) — the rank tiling and the output-row stride are
+        // blockDim-dynamic (ferrite_lora_side_branch.hip).
+        "ferrite_lora_side_branch_v1" => 256,
         // Wave 11: the fused router runs 16 waves per token (512 threads;
         // dynamically compatible with 256-thread callers via blockDim.x).
         "ferrite_hc_read_rmsnorm_had_i8" => 512,
@@ -1847,6 +1855,19 @@ pub(crate) fn pack_phase_args(
             args.push(base + 512); // target_tokens
             args.push(base + 1792); // committed_tokens
             args.push(0u32); // seq_idx
+        }
+        PlanPhase::LoraSideBranch => {
+            // ferrite_lora_side_branch_v1 (ferrite_lora_side_branch.hip):
+            // desc, side_base, n_tokens — 3 args. The descriptor slot at
+            // step.ordinal carries the per-module plane offsets + the
+            // rank/alpha geometry; the startup zero-fill reads rank == 0,
+            // so the kernel stays inert until the adapter upload path
+            // fills the slot (the idle path never dispatches it at all).
+            let lora = &scratch.lora_side_branch;
+            let base = ptr(lora);
+            args.push(base + (step.ordinal * LORA_DESC_SLOT_BYTES) as u64);
+            args.push(base);
+            args.push(t as u32);
         }
         // The host/H2D phases keep the Slice-A placeholder quad.
         // Wave 16 Slice A wired every trunk phase above with real bound
@@ -15009,11 +15030,12 @@ long fake_get(const char* name) {{
         let cfg = crate::model::Qwen4ModelConfig::qwen4_35b_a3b();
         let plan_weights = synthetic_w5_plan();
         // The fake arena's capacity only bounds the startup carves; the
-        // scratch planes plus the control/PLE/samples slices fit 8 MiB.
+        // scratch planes (incl. the Tier 2 lora_side_branch working set)
+        // plus the control/PLE/samples slices fit 16 MiB.
         let mut backend = Gfx1201LiveBackend::new_with_bindings(
             rt.clone(),
             kernels,
-            8 * 1024 * 1024,
+            16 * 1024 * 1024,
             &cfg,
             2,
             &plan_weights,
@@ -15025,7 +15047,7 @@ long fake_get(const char* name) {{
         // carved, and the bindings resolve every trunk layer + expert.
         assert!(backend.arena().is_frozen());
         let scratch = backend.scratch().as_ref().expect("scratch carved at startup");
-        assert_eq!(scratch.slices().len(), 36);
+        assert_eq!(scratch.slices().len(), 37);
         for s in scratch.slices() {
             assert_eq!(s.byte_offset % 256, 0, "scratch slice at {} misaligned", s.byte_offset);
         }
@@ -15045,6 +15067,106 @@ long fake_get(const char* name) {{
         assert_eq!(tokens.len(), 2);
         assert_eq!(fake_get(&rt, "malloc"), 0, "steady state does 0 hipMalloc");
         assert_eq!(fake_get(&rt, "launch"), 208, "all GPU steps dispatch");
+        drop(backend);
+    }
+
+    /// Write one q_proj adapter (rank 4, alpha 8) for the dispatch test.
+    fn write_dispatch_adapter(path: &std::path::Path) {
+        let seq = |n: usize, seed: u32| -> Vec<f32> {
+            let mut s = seed;
+            (0..n)
+                .map(|_| {
+                    s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    ((s >> 8) as f32) / 8_388_608.0 - 0.5
+                })
+                .collect()
+        };
+        let a = seq(4 * 128, 7);
+        let b = seq(128 * 4, 8);
+        let mut data = Vec::new();
+        data.extend_from_slice(&a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        data.extend_from_slice(&b.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+        let header = format!(
+            "{{\"model.layers.0.self_attn.q_proj.lora_A.weight\":{{\"dtype\":\"F32\",\"shape\":[4,128],\"data_offsets\":[0,{}]}},\
+             \"model.layers.0.self_attn.q_proj.lora_B.weight\":{{\"dtype\":\"F32\",\"shape\":[128,4],\"data_offsets\":[{},{}]}},\
+             \"metadata\":{{\"rank\":\"4\",\"alpha\":\"8\"}}}}",
+            a.len() * 4,
+            a.len() * 4,
+            data.len()
+        );
+        let mut out = Vec::new();
+        out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+        out.extend_from_slice(header.as_bytes());
+        out.extend_from_slice(&data);
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn active_adapter_routes_side_branch_steps_through_the_kernel() {
+        let _guard = FAKE_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = fake_live();
+        fake_reset(&rt);
+        let kernels = LoadedKernelTable::load_from_paths(
+            &rt,
+            &fake_module_specs()
+                .iter()
+                .map(|(p, k)| (*p, k.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .expect("fake kernel table must load");
+        let cfg = crate::model::Qwen4ModelConfig::qwen4_35b_a3b();
+        let plan_weights = synthetic_w5_plan();
+        let mut backend = Gfx1201LiveBackend::new_with_bindings(
+            rt.clone(),
+            kernels,
+            16 * 1024 * 1024,
+            &cfg,
+            2,
+            &plan_weights,
+            None,
+        )
+        .expect("backend with bindings must build");
+
+        // Idle: the pinned tape dispatches with zero side-branch steps.
+        let plan = pinned_plan();
+        let baseline = plan.steps.len();
+        let batch = decode_batch(2);
+        let ple = vec![0.01f32; PLE_INJECT_WORDS];
+        fake_reset(&rt);
+        backend.execute_step(&batch, &plan, &ple).unwrap();
+        let idle_launches = fake_get(&rt, "launch");
+        assert_eq!(idle_launches, 208);
+
+        // Active adapter: the runtime extends the tape with one
+        // LoraSideBranch step per mapped module; every step routes
+        // through ferrite_lora_side_branch_v1 (the fake shim counts the
+        // launches; the descriptor slot stays zero-filled -> inert).
+        let path = std::env::temp_dir().join("ferrite_lora_dispatch_test.safetensors");
+        write_dispatch_adapter(&path);
+        let mut lora = crate::lora_runtime::LoraRuntime::new();
+        lora.load_adapter("dpo", &path).unwrap();
+        lora.activate("dpo").unwrap();
+        let mut extended = plan.clone();
+        lora.extend_plan(&mut extended);
+        let added = extended.steps.len() - baseline;
+        assert_eq!(added, 1, "one q_proj module -> one side-branch step");
+        assert!(extended.steps[baseline..]
+            .iter()
+            .all(|s| s.phase == PlanPhase::LoraSideBranch
+                && s.kernel == crate::lora_runtime::LORA_SIDE_BRANCH_KERNEL));
+        fake_reset(&rt);
+        backend.execute_step(&batch, &extended, &ple).unwrap();
+        assert_eq!(
+            fake_get(&rt, "launch"),
+            idle_launches + added as i64,
+            "the active adapter routes one side-branch launch per module"
+        );
+
+        // Deactivate: the idle tape is zero-overhead again.
+        lora.deactivate();
+        fake_reset(&rt);
+        backend.execute_step(&batch, &plan, &ple).unwrap();
+        assert_eq!(fake_get(&rt, "launch"), idle_launches);
         drop(backend);
     }
 
@@ -15101,7 +15223,9 @@ long fake_get(const char* name) {{
         // + Wave 92   (+11: 4 qsa indexer + 3 usel prefill + 4 pk_moe_lowt / moe_prefetch)
         // + Wave 97   (+13: shared dynamic paged QSA KV + compacted-slot PLE continuous batching)
         // -> 277 entry points.
-        assert_eq!(names.len(), 277, "the manifest carries 277 entry points");
+        // Ferrite v0.3 Tier 2 (+1: ferrite_lora_side_branch_v1).
+        // -> 278 entry points.
+        assert_eq!(names.len(), 278, "the manifest carries 278 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -15110,7 +15234,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 277);
+        assert_eq!(table.len(), 278);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -15250,7 +15374,7 @@ long fake_get(const char* name) {{
         let mut backend = Gfx1201LiveBackend::new_with_bindings(
             rt.clone(),
             kernels,
-            8 * 1024 * 1024,
+            16 * 1024 * 1024,
             &cfg,
             t,
             &plan_weights,
@@ -15517,7 +15641,7 @@ long fake_get(const char* name) {{
         // pair over a standalone planner (the GDN state planes alone are
         // 2 x 1 MiB; the Wave 9 LM head partials add ~1 MiB at T = 16).
         let cfg = crate::model::Qwen4ModelConfig::qwen4_35b_a3b();
-        let mut planner = ferrite_hal::arena::VramArenaPlanner::new(8 << 20);
+        let mut planner = ferrite_hal::arena::VramArenaPlanner::new(16 << 20);
         let scratch = ActivationScratchLayout::carve(&mut planner, &cfg, 16).unwrap();
         let bindings = ModelWeightBindings {
             vram_base: 0x7F00_0000_0000,
@@ -15722,7 +15846,7 @@ long fake_get(const char* name) {{
         let mut backend = Gfx1201LiveBackend::new_with_bindings(
             rt.clone(),
             kernels,
-            8 * 1024 * 1024,
+            16 * 1024 * 1024,
             &cfg,
             4,
             &plan_weights,
@@ -15768,7 +15892,7 @@ long fake_get(const char* name) {{
         let mut backend = Gfx1201LiveBackend::new_with_bindings(
             rt.clone(),
             kernels,
-            8 * 1024 * 1024,
+            16 * 1024 * 1024,
             &cfg,
             4,
             &plan_weights,
@@ -16822,7 +16946,7 @@ long fake_get(const char* name) {{
         let mut backend = Gfx1201LiveBackend::new_with_bindings(
             rt.clone(),
             kernels,
-            8 * 1024 * 1024,
+            16 * 1024 * 1024,
             &cfg,
             t,
             &plan_weights,
@@ -16943,7 +17067,7 @@ long fake_get(const char* name) {{
         let mut backend = Gfx1201LiveBackend::new_with_bindings(
             rt.clone(),
             kernels,
-            8 * 1024 * 1024,
+            16 * 1024 * 1024,
             &cfg,
             2,
             &plan_weights,

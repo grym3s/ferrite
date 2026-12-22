@@ -18,8 +18,12 @@ use crate::lora_safetensors::SafetensorsFile;
 #[path = "lora_runtime_tests.rs"]
 mod tests;
 
-/// Manifest kernel name the side-branch steps dispatch (the live GPU
-/// kernel is a follow-up; the plan tape carries the name today).
+/// Manifest kernel name the side-branch steps dispatch: the live GPU
+/// kernel `ferrite_lora_side_branch_v1` (`kernels/hip/gfx1201/
+/// ferrite_lora_side_branch.hip`, registered in the `ferrite_lora_side_branch`
+/// bundle). The plan tape carries the name; the gfx1201 backend resolves it
+/// through [`crate::gfx1201_backend::LoadedKernelTable`] and packs the
+/// descriptor-slot args (see `pack_phase_args`).
 pub const LORA_SIDE_BRANCH_KERNEL: &str = "ferrite_lora_side_branch_v1";
 
 /// Runtime LoRA state: a parsed-adapter cache + the active-adapter slot.
