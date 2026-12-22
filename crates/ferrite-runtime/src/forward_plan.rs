@@ -230,6 +230,11 @@ pub enum PlanPhase {
     ExactFinalNorm,
     /// Exact LM head (i8 GEMV + on-card argmax partials).
     ExactLmHead,
+    /// Ferrite v0.3 Tier 2 — LoRA side branch: one
+    /// `ferrite_lora_side_branch_v1` dispatch per active adapter module
+    /// over the frozen base (VRAM delta). Appended by
+    /// `LoraRuntime::extend_plan`; zero steps when idle.
+    LoraSideBranch,
 }
 
 /// Exact dispatch counts for one compiled plan.
@@ -330,6 +335,12 @@ pub struct ForwardPlanOptions {
     /// Route non-persistent `T < 64` MoE dotrun kernels through
     /// `ferrite_w92_moe_dotrun_gate_up` and `ferrite_w92_moe_dotrun_down`.
     pub use_w92_moe_prefetch: bool,
+    /// Dispatch `PlanPhase::ExactGdnInProj` (`blk.*.ssm_inz.weight`) through
+    /// dense `AffineI8Bf16` kernels instead of `TrellisU5`.
+    pub gdn_in_proj_affine_i8: bool,
+    /// Dispatch `PlanPhase::ExactQsaQgProj` (`blk.*.attn_qg.weight`) through
+    /// dense `AffineI8Bf16` kernels instead of `TrellisU5`.
+    pub qsa_qg_proj_affine_i8: bool,
 }
 
 impl DecodeGraphPlan {
@@ -899,6 +910,7 @@ impl DecodeGraphPlan {
             ForwardPlanOptions {
                 use_w92_pk_moe_lowt: w92_pk_moe_lowt_default(),
                 use_w92_moe_prefetch: w92_moe_prefetch_default(),
+                ..ForwardPlanOptions::default()
             },
         )
     }
@@ -1385,7 +1397,14 @@ impl DecodeGraphPlan {
             }
             match cfg.layer_kind(layer) {
                 LayerKind::Gdn => {
-                    if use_iqr_pre {
+                    if w92_opts.gdn_in_proj_affine_i8 {
+                        push_step(
+                            &mut steps,
+                            k_dense_i8_bf16,
+                            PlanPhase::ExactGdnInProj,
+                            Some(layer),
+                        );
+                    } else if use_iqr_pre {
                         push_step(
                             &mut steps,
                             "ferrite_w83_trellis_u5_decode_i8",
@@ -1562,7 +1581,14 @@ impl DecodeGraphPlan {
                         );
                         continue;
                     }
-                    if use_iqr_pre {
+                    if w92_opts.qsa_qg_proj_affine_i8 {
+                        push_step(
+                            &mut steps,
+                            k_dense_i8_bf16,
+                            PlanPhase::ExactQsaQgProj,
+                            Some(layer),
+                        );
+                    } else if use_iqr_pre {
                         push_step(
                             &mut steps,
                             "ferrite_w83_trellis_u5_decode_i8",
@@ -4297,6 +4323,7 @@ mod tests {
                 ForwardPlanOptions {
                     use_w92_pk_moe_lowt: true,
                     use_w92_moe_prefetch: true,
+                    ..ForwardPlanOptions::default()
                 },
             );
             assert_eq!(
@@ -4337,6 +4364,7 @@ mod tests {
             ForwardPlanOptions {
                 use_w92_pk_moe_lowt: true,
                 use_w92_moe_prefetch: true,
+                ..ForwardPlanOptions::default()
             },
         );
         assert!(!p17_lowt.steps.iter().any(|s| s.kernel == "ferrite_w92_pk_moe_u4_lowt"));
@@ -4367,6 +4395,7 @@ mod tests {
             ForwardPlanOptions {
                 use_w92_pk_moe_lowt: false,
                 use_w92_moe_prefetch: true,
+                ..ForwardPlanOptions::default()
             },
         );
         assert_eq!(

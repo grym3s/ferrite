@@ -1122,6 +1122,13 @@ fn kernel_spans(
         "ferrite_qknorm_rope_kv_store_i8" | "ferrite_qknorm_rope_kv_store_i4r" if a.count() == 17 => {
             let nq = a.at_u32(15) as u64;
             let nkv = a.at_u32(16) as u64;
+            // Tier 3A: the i4r variant writes 128 B code rows (half the i8
+            // 256 B rows) but 2 f32 scales per slot (double the i8 1 f32).
+            let (page_row, scale_row) = if kernel.ends_with("_i4r") {
+                (t64 * nkv * 4 * (HEAD_DIM / 2), t64 * nkv * 4 * 8)
+            } else {
+                (t64 * nkv * 4 * HEAD_DIM, t64 * nkv * 4 * 4)
+            };
             vec![
                 span("q_bf16", u(0), t64 * nq * HEAD_DIM * 2),
                 span("k_bf16", u(1), t64 * nkv * HEAD_DIM * 2),
@@ -1132,10 +1139,10 @@ fn kernel_spans(
                 span("sin_plane", u(6), QSA_ROPE_ROWS as u64 * 32 * 4),
                 span("positions", u(7), t64 * 4),
                 span("q_out_bf16", u(8), t64 * nq * HEAD_DIM * 2),
-                span("k_pages", u(9), t64 * nkv * 4 * HEAD_DIM),
-                span("k_scales", u(10), t64 * nkv * 4 * 4),
-                span("v_pages", u(11), t64 * nkv * 4 * HEAD_DIM),
-                span("v_scales", u(12), t64 * nkv * 4 * 4),
+                span("k_pages", u(9), page_row),
+                span("k_scales", u(10), scale_row),
+                span("v_pages", u(11), page_row),
+                span("v_scales", u(12), scale_row),
                 span("slot_to_page", u(13), t64 * 4),
             ]
         }
@@ -2477,9 +2484,29 @@ fn kernel_spans(
                 span("positions", u(8), t64 * 4),
                 span("out_i8", u(9), t64 * 16 * HEAD_DIM),
                 span("out_scales", u(10), t64 * 16 * 2 * 4),
-            ]
-        }
-        // Wave 84: ferrite_w84_qsa_select_top512_1024(scores_f32, positions,
+                ]
+                }
+                // Tier 3A: ferrite_attn_qsa_exact_i4r / ferrite_w79c_attn_qsa_exact_
+                // i4r_splitkv4 (12 args) — i4r code rows are HEAD_DIM/2 bytes per
+                // slot and the scale planes carry 2 f32 per slot.
+                "ferrite_attn_qsa_exact_i4r" | "ferrite_w79c_attn_qsa_exact_i4r_splitkv4"
+                if a.count() == 12 => {
+                let pages = exact_qsa_pages_audit();
+                vec![
+                    span("q_bf16", u(0), t64 * 16 * HEAD_DIM * 2),
+                    span("qg_bf16", u(1), t64 * 16 * 512 * 2),
+                    span("k_pages", u(2), pages * 2 * 4 * (HEAD_DIM / 2)),
+                    span("k_scales", u(3), pages * 2 * 4 * 8),
+                    span("v_pages", u(4), pages * 2 * 4 * (HEAD_DIM / 2)),
+                    span("v_scales", u(5), pages * 2 * 4 * 8),
+                    span("selected_pages", u(6), t64 * 512 * 4),
+                    span("num_sel_pages", u(7), t64 * 4),
+                    span("positions", u(8), t64 * 4),
+                    span("out_i8", u(9), t64 * 16 * HEAD_DIM),
+                    span("out_scales", u(10), t64 * 16 * 2 * 4),
+                ]
+                }
+                // Wave 84: ferrite_w84_qsa_select_top512_1024(scores_f32, positions,
         // selected_pages, num_sel_pages, max_pages) -> 5 args (same ABI
         // as ferrite_qsa_select_top512).
         "ferrite_w84_qsa_select_top512_1024" if a.count() == 5 => {
@@ -3141,6 +3168,31 @@ fn kernel_spans(
         // Wave 40A: grid (16, DF_BLOCK, n_seqs) in the multi-seq spec
         // verify (tok_row = DF_BLOCK); lockstep batched keeps grid.y = 1.
         "ferrite_attn_qsa_exact_i8_multiseq" if a.count() == 21 => {
+            let qn_row = a.at_u64(12);
+            let qg_row = a.at_u64(13);
+            let sel_row = a.at_u64(14);
+            let pool_row = a.at_u64(16);
+            let scale_row = a.at_u64(17);
+            let norm_row = a.at_u64(18);
+            let scales_row = a.at_u64(19);
+            vec![
+                span("q_bf16", u(0), t64 * qn_row * 2),
+                span("qg_bf16", u(1), t64 * qg_row * 2),
+                span("k_pages", u(2), t64 * pool_row),
+                span("k_scales", u(3), t64 * scale_row * 4),
+                span("v_pages", u(4), t64 * pool_row),
+                span("v_scales", u(5), t64 * scale_row * 4),
+                span("selected_pages", u(6), t64 * sel_row * 4),
+                span("num_sel_pages", u(7), t64 * 4),
+                span("positions", u(8), t64 * 4),
+                span("out_i8", u(9), t64 * norm_row),
+                span("out_scales", u(10), t64 * scales_row * 4),
+            ]
+        }
+        // Tier 3A: ferrite_attn_qsa_exact_i4r_multiseq (21 args) — same
+        // contract; pool_row is BYTES of the i4r page pool (128 B code rows)
+        // and scale_row counts 2 f32 per slot.
+        "ferrite_attn_qsa_exact_i4r_multiseq" if a.count() == 21 => {
             let qn_row = a.at_u64(12);
             let qg_row = a.at_u64(13);
             let sel_row = a.at_u64(14);
@@ -3931,7 +3983,8 @@ mod tests {
         use ferrite_weights::rad::{RAD_ENC_MAX_PLANES, RAD_ENC_STR};
         use ferrite_weights::{RadEncPlane, RadEncoding, RadFileEntry, RadFilePlane};
 
-        // --- synthetic container: 26 plain entries, one GDN layer. ---
+        // --- synthetic container: 26 entries with per-family encodings
+        // (plain, trellis u5/u4, affine i8+bf16), one GDN layer. ---
         let blk: [&str; 21] = [
             "attn_hc_inject.weight",
             "attn_hc_norm.weight",
@@ -3980,13 +4033,47 @@ mod tests {
         let key_nl = blob.len() as u64;
         blob.extend_from_slice(b"n_layers\0");
 
+        // Per-entry encoding family the fail-closed bindings validation
+        // checks: trellis u5 (ssm_inz), trellis u4 (routed experts),
+        // affine i8 codes + bf16 scale plane (ssm_out, shared experts,
+        // output.weight). Every other entry stays plain bf16.
+        fn enc_family(name: &str) -> (&'static str, u32, u32) {
+            // (scheme, codes dtype raw, scale dtype raw; scale 0 = none)
+            if name.ends_with("ssm_inz.weight") {
+                ("trellis", 26, 0) // u5 codes
+            } else if name.contains("ffn_gate_up_exps.") || name.contains("ffn_down_exps.") {
+                ("trellis", 19, 0) // u4 codes
+            } else if name.ends_with("ssm_out.weight")
+                || name.ends_with("ffn_gate_up_shexp.weight")
+                || name.ends_with("ffn_down_shexp.weight")
+                || name == "output.weight"
+            {
+                ("affine", 8, 3) // i8 codes + bf16 scales
+            } else {
+                ("plain", 3, 0) // bf16
+            }
+        }
+        let has_scale_plane = |name: &str| enc_family(name).2 != 0;
+        let n_planes_total: u64 = names
+            .iter()
+            .map(|n| if has_scale_plane(n) { 2 } else { 1 })
+            .sum();
+        let mut plane_firsts = Vec::with_capacity(names.len());
+        {
+            let mut cursor = 0u64;
+            for n in &names {
+                plane_firsts.push(cursor);
+                cursor += if has_scale_plane(n) { 2 } else { 1 };
+            }
+        }
+
         let header_size = std::mem::size_of::<ferrite_weights::RadFileHeader>() as u64;
         let str_off = header_size;
         let meta_off = str_off + blob.len() as u64;
         let dir_off = meta_off + 24;
         let plane_off = dir_off + names.len() as u64 * 136;
-        let enc_off = plane_off + names.len() as u64 * 16;
-        let data_off = (enc_off + 568 + 7) / 8 * 8;
+        let enc_off = plane_off + n_planes_total * 16;
+        let data_off = (enc_off + names.len() as u64 * 568 + 7) / 8 * 8;
         let file_bytes = data_off + names.len() as u64 * ENTRY_BYTES;
 
         fn bytes_of<T>(v: &T) -> &[u8] {
@@ -4014,9 +4101,9 @@ mod tests {
             dir_off,
             dir_count: names.len() as u64,
             plane_off,
-            plane_count: names.len() as u64,
+            plane_count: n_planes_total,
             enc_off,
-            enc_count: 1,
+            enc_count: names.len() as u64,
             vocab_off: 0,
             vocab_bytes: 0,
             prof_off: 0,
@@ -4042,43 +4129,67 @@ mod tests {
                 name: *name_off,
                 quantizer: 0,
                 options: 0,
-                enc: 0,
+                enc: i as u32,
                 rank: 2,
                 shape: [2048, 2, 0, 0, 0, 0],
                 layer: if names[i].starts_with("blk.") { 0 } else { -1 },
                 expert: if names[i].contains("exps.0") { 0 } else { -1 },
                 slot: 0,
-                n_planes: 1,
-                plane_first: i as u64,
+                n_planes: if has_scale_plane(&names[i]) { 2 } else { 1 },
+                plane_first: plane_firsts[i],
                 offset: data_off + i as u64 * ENTRY_BYTES,
                 bytes: ENTRY_BYTES,
                 reserved: [0; 2],
             };
             file.extend_from_slice(bytes_of(&entry));
         }
-        for i in 0..names.len() {
-            let plane = RadFilePlane {
-                offset: data_off + i as u64 * ENTRY_BYTES,
-                bytes: ENTRY_BYTES,
+        // Plane table: plain/trellis entries keep one ENTRY_BYTES codes
+        // plane; affine entries split the same ENTRY_BYTES into
+        // [3072 B i8 codes][1024 B bf16 scales] so the scale plane stays
+        // inside the entry span (the raw-kind device-bytes invariant).
+        for (i, name) in names.iter().enumerate() {
+            let base = data_off + i as u64 * ENTRY_BYTES;
+            let (_, _, scale_dtype) = enc_family(name);
+            let codes_bytes = if scale_dtype != 0 {
+                ENTRY_BYTES - 1024
+            } else {
+                ENTRY_BYTES
             };
-            file.extend_from_slice(bytes_of(&plane));
+            file.extend_from_slice(bytes_of(&RadFilePlane {
+                offset: base,
+                bytes: codes_bytes,
+            }));
+            if scale_dtype != 0 {
+                file.extend_from_slice(bytes_of(&RadFilePlane {
+                    offset: base + codes_bytes,
+                    bytes: 1024,
+                }));
+            }
         }
-        let mut enc = RadEncoding {
-            scheme: [0; RAD_ENC_STR],
-            transform: [0; RAD_ENC_STR],
-            n_planes: 1,
-            reserved: 0,
-            plane: [RadEncPlane {
-                role: [0; RAD_ENC_STR],
-                dtype: 3, // Bf16
-                kind: 0,
-                block: [0, 0],
-                extent: [0, 0],
-            }; RAD_ENC_MAX_PLANES],
-        };
-        enc.scheme[..5].copy_from_slice(b"plain");
-        enc.plane[0].role[..5].copy_from_slice(b"codes");
-        file.extend_from_slice(bytes_of(&enc));
+        // Per-entry encoding records (the directory `enc` field indexes these).
+        for name in &names {
+            let (scheme, codes_dtype, scale_dtype) = enc_family(name);
+            let mut enc = RadEncoding {
+                scheme: [0; RAD_ENC_STR],
+                transform: [0; RAD_ENC_STR],
+                n_planes: if scale_dtype != 0 { 2 } else { 1 },
+                reserved: 0,
+                plane: [RadEncPlane {
+                    role: [0; RAD_ENC_STR],
+                    dtype: codes_dtype,
+                    kind: 0,
+                    block: [0, 0],
+                    extent: [0, 0],
+                }; RAD_ENC_MAX_PLANES],
+            };
+            enc.scheme[..scheme.len()].copy_from_slice(scheme.as_bytes());
+            enc.plane[0].role[..5].copy_from_slice(b"codes");
+            if scale_dtype != 0 {
+                enc.plane[1].role[..5].copy_from_slice(b"scale");
+                enc.plane[1].dtype = scale_dtype;
+            }
+            file.extend_from_slice(bytes_of(&enc));
+        }
         file.resize(file_bytes as usize, 0x5A);
         let path = std::env::temp_dir().join("ferrite_bounds_audit_synth_plain.rad");
         std::fs::write(&path, &file).unwrap();

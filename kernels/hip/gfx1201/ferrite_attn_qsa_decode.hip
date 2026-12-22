@@ -401,6 +401,148 @@ __device__ __forceinline__ void qsa_compute_page(
     if (j0 + 2u <= pos_q) qsa_update_slot(s2, b.vsc.z, b.vw[4u], b.vw[5u], m_run, l_run, o0, o1, o2, o3, o4, o5, o6, o7);
     if (j0 + 3u <= pos_q) qsa_update_slot(s3, b.vsc.w, b.vw[6u], b.vw[7u], m_run, l_run, o0, o1, o2, o3, o4, o5, o6, o7);
 }
+
+// ---------------------------------------------------------------------------
+// Tier 3A — i4r (rotated 4-bit) page decode. The store kernel
+// (`ferrite_qknorm_rope_kv.hip::ferrite_qknorm_rope_kv_store_i4r`) rotates
+// each 128-half with the register-only FWHT-128 and packs symmetric 4-bit
+// codes (2 per byte, [-8, 7]) with one f32 scale per 128-half. The Sylvester
+// FWHT is symmetric with H * H = 128 * I, so the read path rotates Q ONCE
+// (folding attn_scale / 128 into q) and dots in the code domain exactly like
+// the i8 path; the V accumulator lands in the rotated domain and is
+// un-rotated once (FWHT + 1/128) before the shared i8 epilogue.
+//
+// Page layout per token slot per KV head per tensor (K or V):
+//   codes:  128 B at row ((page * 2 + kvh) * 4 + slot); byte b holds rotated
+//           dims 2b (low nibble) and 2b + 1 (high nibble), two's complement.
+//   scales: 2 f32 at ((page * 2 + kvh) * 4 + slot) * 2: [lo half, hi half],
+//           each amax / 7 of the rotated 128-half.
+// ---------------------------------------------------------------------------
+struct QsaPageBuf4r {
+    uint32_t page;
+    float2 ksc[4];  // per slot: (lo-half scale, hi-half scale)
+    float2 vsc[4];
+    uint32_t kw[8]; // per slot s: kw[2s] = lo-half codes, kw[2s+1] = hi-half
+    uint32_t vw[8];
+};
+
+// Sign-extended 4-bit code `nib` (0..7) of `u` as an int8 byte value.
+__device__ __forceinline__ uint32_t qsa4_sext(uint32_t u, uint32_t nib) {
+    return static_cast<uint32_t>(static_cast<int32_t>(u << (28u - 4u * nib)) >> 28) & 0xFFu;
+}
+
+// Unpack the 8 nibbles one lane owns (rotated dims lane*4..lane*4+3 and
+// 128+lane*4..128+lane*4+3) from `u` (bytes 2*lane, 2*lane+1, 64+2*lane,
+// 64+2*lane+1 of the 128 B code row) into two words of four int8 codes.
+__device__ __forceinline__ void qsa4_unpack8(
+    uint32_t u, uint32_t& lo_codes, uint32_t& hi_codes)
+{
+    lo_codes = qsa4_sext(u, 0u) | (qsa4_sext(u, 1u) << 8u)
+             | (qsa4_sext(u, 2u) << 16u) | (qsa4_sext(u, 3u) << 24u);
+    hi_codes = qsa4_sext(u, 4u) | (qsa4_sext(u, 5u) << 8u)
+             | (qsa4_sext(u, 6u) << 16u) | (qsa4_sext(u, 7u) << 24u);
+}
+
+// Load page `pi` (4 K + V i4r slot rows + both 2-f32-per-slot scale planes)
+// into `b`; zero-fill when pi >= n_pages (same contract as qsa_load_page).
+__device__ __forceinline__ void qsa4_load_page(
+    QsaPageBuf4r& b, uint32_t pi, uint32_t n_pages, const int32_t* pages,
+    uint32_t kv_head, const uint8_t* krows, const uint8_t* vrows,
+    const float* ks, const float* vs, uint32_t lane)
+{
+    if (pi < n_pages) {
+        b.page = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(pages[pi]));
+        const uint32_t scp = (b.page * 2u + kv_head) * 4u;
+        const uint32_t uoff = 2u * lane;
+        #pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            const uint32_t rb = (scp + s) * 128u + uoff;
+            const uint32_t ku = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(krows + rb))
+                            | (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(krows + rb + 64u)) << 16u);
+            const uint32_t vu = static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(vrows + rb))
+                            | (static_cast<uint32_t>(*reinterpret_cast<const uint16_t*>(vrows + rb + 64u)) << 16u);
+            qsa4_unpack8(ku, b.kw[s * 2u + 0u], b.kw[s * 2u + 1u]);
+            qsa4_unpack8(vu, b.vw[s * 2u + 0u], b.vw[s * 2u + 1u]);
+            b.ksc[s] = *reinterpret_cast<const float2*>(ks + (scp + s) * 2u);
+            b.vsc[s] = *reinterpret_cast<const float2*>(vs + (scp + s) * 2u);
+        }
+    } else {
+        b.page = 0u;
+        #pragma unroll
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            b.ksc[s] = make_float2(0.0f, 0.0f);
+            b.vsc[s] = make_float2(0.0f, 0.0f);
+        }
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) { b.kw[j] = 0u; b.vw[j] = 0u; }
+    }
+}
+
+// Online-softmax update for one i4r slot: V scales differ per half, so the
+// rotated-domain accumulator takes pv_lo / pv_hi on the lo / hi code words.
+__device__ __forceinline__ void qsa4_update_slot(
+    float score, float vsc_lo, float vsc_hi,
+    uint32_t vw_lo, uint32_t vw_hi,
+    float &m_run, float &l_run,
+    float &o0, float &o1, float &o2, float &o3,
+    float &o4, float &o5, float &o6, float &o7
+) {
+    const float m_new = fmaxf(m_run, score);
+    const float alpha = __expf(m_run - m_new);
+    const float p = __expf(score - m_new);
+    l_run = l_run * alpha + p;
+    const float pl = p * vsc_lo;
+    const float ph = p * vsc_hi;
+
+    o0 = fmaf(pl, static_cast<float>(static_cast<int8_t>((vw_lo >> 0u) & 0xFFu)), o0 * alpha);
+    o1 = fmaf(pl, static_cast<float>(static_cast<int8_t>((vw_lo >> 8u) & 0xFFu)), o1 * alpha);
+    o2 = fmaf(pl, static_cast<float>(static_cast<int8_t>((vw_lo >> 16u) & 0xFFu)), o2 * alpha);
+    o3 = fmaf(pl, static_cast<float>(static_cast<int8_t>((vw_lo >> 24u) & 0xFFu)), o3 * alpha);
+    o4 = fmaf(ph, static_cast<float>(static_cast<int8_t>((vw_hi >> 0u) & 0xFFu)), o4 * alpha);
+    o5 = fmaf(ph, static_cast<float>(static_cast<int8_t>((vw_hi >> 8u) & 0xFFu)), o5 * alpha);
+    o6 = fmaf(ph, static_cast<float>(static_cast<int8_t>((vw_hi >> 16u) & 0xFFu)), o6 * alpha);
+    o7 = fmaf(ph, static_cast<float>(static_cast<int8_t>((vw_hi >> 24u) & 0xFFu)), o7 * alpha);
+    m_run = m_new;
+}
+
+// Online-softmax pass over one loaded i4r page: per-half dots + DPP reduces
+// (K scale applied per half after each reduce), causal-masked updates in the
+// same (page, slot) order as the i8 path.
+__device__ __forceinline__ void qsa4_compute_page(
+    const QsaPageBuf4r& b, uint32_t pos_q,
+    float q0, float q1, float q2, float q3, float q4, float q5, float q6, float q7,
+    float& m_run, float& l_run,
+    float& o0, float& o1, float& o2, float& o3,
+    float& o4, float& o5, float& o6, float& o7)
+{
+    const float s0 = qsa_dpp_reduce_sum(qsa_dot8(q0, q1, q2, q3, 0, 0, 0, 0, b.kw[0u], 0u)) * b.ksc[0u].x
+                   + qsa_dpp_reduce_sum(qsa_dot8(0, 0, 0, 0, q4, q5, q6, q7, 0u, b.kw[1u])) * b.ksc[0u].y;
+    const float s1 = qsa_dpp_reduce_sum(qsa_dot8(q0, q1, q2, q3, 0, 0, 0, 0, b.kw[2u], 0u)) * b.ksc[1u].x
+                   + qsa_dpp_reduce_sum(qsa_dot8(0, 0, 0, 0, q4, q5, q6, q7, 0u, b.kw[3u])) * b.ksc[1u].y;
+    const float s2 = qsa_dpp_reduce_sum(qsa_dot8(q0, q1, q2, q3, 0, 0, 0, 0, b.kw[4u], 0u)) * b.ksc[2u].x
+                   + qsa_dpp_reduce_sum(qsa_dot8(0, 0, 0, 0, q4, q5, q6, q7, 0u, b.kw[5u])) * b.ksc[2u].y;
+    const float s3 = qsa_dpp_reduce_sum(qsa_dot8(q0, q1, q2, q3, 0, 0, 0, 0, b.kw[6u], 0u)) * b.ksc[3u].x
+                   + qsa_dpp_reduce_sum(qsa_dot8(0, 0, 0, 0, q4, q5, q6, q7, 0u, b.kw[7u])) * b.ksc[3u].y;
+
+    const uint32_t j0 = b.page * 4u;
+    if (j0 + 0u <= pos_q) qsa4_update_slot(s0, b.vsc[0u].x, b.vsc[0u].y, b.vw[0u], b.vw[1u], m_run, l_run, o0, o1, o2, o3, o4, o5, o6, o7);
+    if (j0 + 1u <= pos_q) qsa4_update_slot(s1, b.vsc[1u].x, b.vsc[1u].y, b.vw[2u], b.vw[3u], m_run, l_run, o0, o1, o2, o3, o4, o5, o6, o7);
+    if (j0 + 2u <= pos_q) qsa4_update_slot(s2, b.vsc[2u].x, b.vsc[2u].y, b.vw[4u], b.vw[5u], m_run, l_run, o0, o1, o2, o3, o4, o5, o6, o7);
+    if (j0 + 3u <= pos_q) qsa4_update_slot(s3, b.vsc[3u].x, b.vsc[3u].y, b.vw[6u], b.vw[7u], m_run, l_run, o0, o1, o2, o3, o4, o5, o6, o7);
+}
+
+// Un-rotate the accumulated rotated-domain output into the true domain:
+// o_true_unnormalized = H(acc_rot) / 128 per 128-half (H * H = 128 * I).
+__device__ __forceinline__ void qsa4_unrotate(
+    uint32_t lane,
+    float& o0, float& o1, float& o2, float& o3,
+    float& o4, float& o5, float& o6, float& o7)
+{
+    qsa_fwht128_dpp(o0, o1, o2, o3, lane);
+    qsa_fwht128_dpp(o4, o5, o6, o7, lane);
+    o0 *= 0.0078125f; o1 *= 0.0078125f; o2 *= 0.0078125f; o3 *= 0.0078125f;
+    o4 *= 0.0078125f; o5 *= 0.0078125f; o6 *= 0.0078125f; o7 *= 0.0078125f;
+}
 } // namespace
 
 __device__ __forceinline__ void qsa_epilogue_dpp_store(
@@ -1003,6 +1145,293 @@ void ferrite_w79c_attn_qsa_exact_i8_splitkv4(
         qsa_epilogue_dpp_store(qg_bf16, g_base, q_base, sc_base, lane, l_all,
                                a0, a1, a2, a3, a4, a5, a6, a7, out_i8, out_scales);
     }
+}
+
+// ============================================================================
+// Tier 3A — EXACT causal paged QSA attention over i4r (rotated 4-bit) pages.
+//
+// Same math contract as `ferrite_attn_qsa_exact_i8` (online softmax in
+// (page, slot) order, causal mask `page * 4 + slot <= positions[tok]`,
+// sigmoid gate from the interleaved qg plane, FWHT-128 + symmetric i8
+// epilogue), reading the rotated 4-bit page format written by
+// `ferrite_qknorm_rope_kv_store_i4r`. The FWHT rotation is cancelled by
+// rotating Q once (see qsa4_load_page / qsa4_compute_page above); the
+// accumulator is un-rotated once (FWHT + 1/128) before the shared epilogue.
+//
+// Tolerance vs the i8 path is the 4-bit midrise error itself (per-row scale
+// = rotated amax / 7); this kernel is bit-exact against the CPU i4r
+// reference in `crates/ferrite-kv/src/i4r.rs`.
+//
+// Geometry: grid (n_q_heads, T), block 32 (Wave32). Register-only:
+// 0 B private segment, 0 spills.
+// ============================================================================
+extern "C" __global__ __launch_bounds__(32)
+void ferrite_attn_qsa_exact_i4r(
+    const uint16_t* __restrict__ q_bf16,       // [T, 16, 256] normed + rotated queries
+    const uint16_t* __restrict__ qg_bf16,      // [T, 16, 512] interleaved q|gate
+    const uint8_t* __restrict__ k_pages_i4r,   // [n_pages, 2, 4, 128] packed u4 codes
+    const float* __restrict__ k_scales,        // [n_pages, 2, 4, 2]
+    const uint8_t* __restrict__ v_pages_i4r,   // [n_pages, 2, 4, 128]
+    const float* __restrict__ v_scales,        // [n_pages, 2, 4, 2]
+    const int32_t* __restrict__ selected_pages,// [T, 512] (kernel stride 512/token)
+    const uint32_t* __restrict__ num_sel_pages,// [T]
+    const uint32_t* __restrict__ positions,    // [T] query positions
+    int8_t* __restrict__ out_i8,               // [T, 16, 256] rotated i8 for o_proj
+    float* __restrict__ out_scales,            // [T, 16, 2] per-128-K scales
+    float attn_scale                           // 1/sqrt(256) = 0.0625
+) {
+    const uint32_t q_head = blockIdx.x;        // 0..15
+    const uint32_t tok = blockIdx.y;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t kv_head = q_head >> 3;      // GQA = 8 (16 Q heads / 2 KV heads)
+    const uint32_t pos_q = __builtin_amdgcn_readfirstlane(positions[tok]);
+
+    // Fold attn_scale / 128 into q, then rotate: the score is
+    // dot(H(q * attn_scale / 128), codes) * k_scale per half (H symmetric,
+    // H * H = 128 I).
+    const uint64_t q_base = (static_cast<uint64_t>(tok) * 16u + q_head) * 256u + lane * 4u;
+    const uint2 ql = *reinterpret_cast<const uint2*>(q_bf16 + q_base);
+    const uint2 qh = *reinterpret_cast<const uint2*>(q_bf16 + q_base + 128u);
+    const float qs = attn_scale * 0.0078125f;
+    float q0 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.x & 0xFFFFu)) * qs;
+    float q1 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.x >> 16u)) * qs;
+    float q2 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.y & 0xFFFFu)) * qs;
+    float q3 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.y >> 16u)) * qs;
+    float q4 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.x & 0xFFFFu)) * qs;
+    float q5 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.x >> 16u)) * qs;
+    float q6 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.y & 0xFFFFu)) * qs;
+    float q7 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.y >> 16u)) * qs;
+    qsa_fwht128_dpp(q0, q1, q2, q3, lane);
+    qsa_fwht128_dpp(q4, q5, q6, q7, lane);
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+
+    const uint32_t n_pages = __builtin_amdgcn_readfirstlane(num_sel_pages[tok]);
+    const int32_t* pages = selected_pages + static_cast<uint64_t>(tok) * 512u;
+
+    if (n_pages > 0u) {
+        // Depth-1 prefetch: the depth-2 i8 schedule spills SGPRs here (the
+        // i4r load carries four plane pointers plus per-half scale rows);
+        // one page in flight still covers the load latency at 4-warp issue.
+        QsaPageBuf4r cur, nxt;
+        qsa4_load_page(cur, 0u, n_pages, pages, kv_head, k_pages_i4r, v_pages_i4r, k_scales, v_scales, lane);
+        for (uint32_t pi = 0u; pi < n_pages; ++pi) {
+            qsa4_load_page(nxt, pi + 1u, n_pages, pages, kv_head, k_pages_i4r, v_pages_i4r, k_scales, v_scales, lane);
+            qsa4_compute_page(cur, pos_q, q0, q1, q2, q3, q4, q5, q6, q7,
+                              m_run, l_run, o0, o1, o2, o3, o4, o5, o6, o7);
+            cur = nxt;
+        }
+    }
+
+    qsa4_unrotate(lane, o0, o1, o2, o3, o4, o5, o6, o7);
+    const uint64_t g_base = (static_cast<uint64_t>(tok) * 16u + q_head) * 512u + 256u + lane * 4u;
+    const uint64_t sc_base = (static_cast<uint64_t>(tok) * 16u + q_head) * 2u;
+    qsa_epilogue_dpp_store(qg_bf16, g_base, q_base, sc_base, lane, l_run,
+                           o0, o1, o2, o3, o4, o5, o6, o7, out_i8, out_scales);
+}
+
+// ============================================================================
+// Tier 3A — 4-wave split-KV i4r twin (`FERRITE_QSA_SPLITKV4=1` long-context
+// path over i4r pages). Same launch contract as
+// `ferrite_w79c_attn_qsa_exact_i8_splitkv4`: block 128 (4 waves), grid
+// (n_q_heads, T); wave w owns pages {w, w+4, ...}, partials merge through LDS
+// with the exact log-sum-exp combine (linear, so it runs in the rotated
+// domain), wave 0 un-rotates + epilogues.
+// ============================================================================
+extern "C" __global__ __launch_bounds__(128)
+void ferrite_w79c_attn_qsa_exact_i4r_splitkv4(
+    const uint16_t* __restrict__ q_bf16,       // [T, 16, 256]
+    const uint16_t* __restrict__ qg_bf16,      // [T, 16, 512] interleaved q|gate
+    const uint8_t* __restrict__ k_pages_i4r,   // [n_pages, 2, 4, 128]
+    const float* __restrict__ k_scales,        // [n_pages, 2, 4, 2]
+    const uint8_t* __restrict__ v_pages_i4r,   // [n_pages, 2, 4, 128]
+    const float* __restrict__ v_scales,        // [n_pages, 2, 4, 2]
+    const int32_t* __restrict__ selected_pages,// [T, 512]
+    const uint32_t* __restrict__ num_sel_pages,// [T]
+    const uint32_t* __restrict__ positions,    // [T]
+    int8_t* __restrict__ out_i8,               // [T, 16, 256]
+    float* __restrict__ out_scales,            // [T, 16, 2]
+    float attn_scale
+) {
+    const uint32_t q_head = blockIdx.x;
+    const uint32_t tok = blockIdx.y;
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
+    const uint32_t kv_head = q_head >> 3;
+    const uint32_t pos_q = __builtin_amdgcn_readfirstlane(positions[tok]);
+
+    const uint64_t q_base = (static_cast<uint64_t>(tok) * 16u + q_head) * 256u + lane * 4u;
+    const uint2 ql = *reinterpret_cast<const uint2*>(q_bf16 + q_base);
+    const uint2 qh = *reinterpret_cast<const uint2*>(q_bf16 + q_base + 128u);
+    const float qs = attn_scale * 0.0078125f;
+    float q0 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.x & 0xFFFFu)) * qs;
+    float q1 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.x >> 16u)) * qs;
+    float q2 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.y & 0xFFFFu)) * qs;
+    float q3 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.y >> 16u)) * qs;
+    float q4 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.x & 0xFFFFu)) * qs;
+    float q5 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.x >> 16u)) * qs;
+    float q6 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.y & 0xFFFFu)) * qs;
+    float q7 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.y >> 16u)) * qs;
+    qsa_fwht128_dpp(q0, q1, q2, q3, lane);
+    qsa_fwht128_dpp(q4, q5, q6, q7, lane);
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+
+    const uint32_t n_pages = __builtin_amdgcn_readfirstlane(num_sel_pages[tok]);
+    const int32_t* pages = selected_pages + static_cast<uint64_t>(tok) * 512u;
+
+    if (n_pages > wave) {
+        QsaPageBuf4r cur, nxt;
+        qsa4_load_page(cur, wave, n_pages, pages, kv_head, k_pages_i4r, v_pages_i4r, k_scales, v_scales, lane);
+        for (uint32_t pi = wave; pi < n_pages; pi += 4u) {
+            qsa4_load_page(nxt, pi + 4u, n_pages, pages, kv_head, k_pages_i4r, v_pages_i4r, k_scales, v_scales, lane);
+            qsa4_compute_page(cur, pos_q, q0, q1, q2, q3, q4, q5, q6, q7,
+                              m_run, l_run, o0, o1, o2, o3, o4, o5, o6, o7);
+            cur = nxt;
+        }
+    }
+
+    __shared__ float s_m[4];
+    __shared__ float s_l[4];
+    __shared__ float s_o[4][256];
+    if (lane == 0u) {
+        s_m[wave] = m_run;
+        s_l[wave] = l_run;
+    }
+    s_o[wave][lane * 4u + 0u] = o0;
+    s_o[wave][lane * 4u + 1u] = o1;
+    s_o[wave][lane * 4u + 2u] = o2;
+    s_o[wave][lane * 4u + 3u] = o3;
+    s_o[wave][128u + lane * 4u + 0u] = o4;
+    s_o[wave][128u + lane * 4u + 1u] = o5;
+    s_o[wave][128u + lane * 4u + 2u] = o6;
+    s_o[wave][128u + lane * 4u + 3u] = o7;
+    __syncthreads();
+
+    if (wave == 0u) {
+        float m_all = -1e30f;
+        for (uint32_t w = 0u; w < 4u; ++w) m_all = fmaxf(m_all, s_m[w]);
+        float l_all = 0.0f;
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            if (s_l[w] > 0.0f) l_all += s_l[w] * __expf(s_m[w] - m_all);
+        }
+        float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+        float a4 = 0.0f, a5 = 0.0f, a6 = 0.0f, a7 = 0.0f;
+        for (uint32_t w = 0u; w < 4u; ++w) {
+            if (s_l[w] > 0.0f) {
+                const float alpha_w = __expf(s_m[w] - m_all);
+                a0 += s_o[w][lane * 4u + 0u] * alpha_w;
+                a1 += s_o[w][lane * 4u + 1u] * alpha_w;
+                a2 += s_o[w][lane * 4u + 2u] * alpha_w;
+                a3 += s_o[w][lane * 4u + 3u] * alpha_w;
+                a4 += s_o[w][128u + lane * 4u + 0u] * alpha_w;
+                a5 += s_o[w][128u + lane * 4u + 1u] * alpha_w;
+                a6 += s_o[w][128u + lane * 4u + 2u] * alpha_w;
+                a7 += s_o[w][128u + lane * 4u + 3u] * alpha_w;
+            }
+        }
+        qsa4_unrotate(lane, a0, a1, a2, a3, a4, a5, a6, a7);
+        const uint64_t g_base = (static_cast<uint64_t>(tok) * 16u + q_head) * 512u + 256u + lane * 4u;
+        const uint64_t sc_base = (static_cast<uint64_t>(tok) * 16u + q_head) * 2u;
+        qsa_epilogue_dpp_store(qg_bf16, g_base, q_base, sc_base, lane, l_all,
+                               a0, a1, a2, a3, a4, a5, a6, a7, out_i8, out_scales);
+    }
+}
+
+// ============================================================================
+// Tier 3A — grid.z multiseq companion for LOCKSTEP BATCHED DECODE over i4r
+// pages (same 21-arg contract as `ferrite_attn_qsa_exact_i8_multiseq`;
+// `pool_row` is BYTES per (layer, seq) i4r page pool = pages * n_kv * 4 * 128,
+// `scale_row` is f32 ELEMENTS per pool = pages * n_kv * 4 * 2).
+// ============================================================================
+extern "C" __global__ __launch_bounds__(32)
+void ferrite_attn_qsa_exact_i4r_multiseq(
+    const uint16_t* __restrict__ q_bf16,       // normed + rotated queries; row pitch qn_row
+    const uint16_t* __restrict__ qg_bf16,      // interleaved q|gate; row pitch qg_row
+    const uint8_t* __restrict__ k_pages_i4r,   // LAYER base; seq slot += seq * pool_row BYTES
+    const float* __restrict__ k_scales,        // LAYER base; seq slot += seq * scale_row f32
+    const uint8_t* __restrict__ v_pages_i4r,   // LAYER base; seq slot += seq * pool_row BYTES
+    const float* __restrict__ v_scales,        // LAYER base; seq slot += seq * scale_row f32
+    const int32_t* __restrict__ selected_pages,// base; seq row pitch sel_row
+    const uint32_t* __restrict__ num_sel_pages,// base; seq index seq * perseq_row
+    const uint32_t* __restrict__ positions,    // base; seq index seq * perseq_row
+    int8_t* __restrict__ out_i8,               // norm_i8 base; row pitch norm_row
+    float* __restrict__ out_scales,            // norm_scales base; row pitch scales_row
+    float attn_scale,
+    uint64_t qn_row,                           // elements per seq row (n_q * 256)
+    uint64_t qg_row,                           // elements per seq row (n_q * 512)
+    uint64_t sel_row,                          // i32 elements per seq (512)
+    uint64_t perseq_row,                       // u32 elements per seq (1)
+    uint64_t pool_row,                         // BYTES per (layer, seq) i4r page pool
+    uint64_t scale_row,                        // f32 ELEMENTS per (layer, seq) scale pool
+    uint64_t norm_row,                         // BYTES per seq row of out_i8
+    uint64_t scales_row,                       // f32 ELEMENTS per seq row of out_scales
+    uint64_t tok_row                           // row-plane rows per seq
+) {
+    const uint32_t q_head = blockIdx.x;        // 0..15
+    const uint32_t seq = blockIdx.z;           // lockstep sequence
+    const uint32_t tok = blockIdx.y;
+    const uint32_t row = seq * tok_row + tok;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t kv_head = q_head >> 3;
+    const uint32_t pos_q = __builtin_amdgcn_readfirstlane(positions[row * perseq_row]);
+
+    const uint64_t q_base = static_cast<uint64_t>(row) * qn_row
+        + static_cast<uint64_t>(q_head) * 256u + lane * 4u;
+    const uint64_t oi8_base = static_cast<uint64_t>(row) * norm_row
+        + static_cast<uint64_t>(q_head) * 256u + lane * 4u;
+    const uint2 ql = *reinterpret_cast<const uint2*>(q_bf16 + q_base);
+    const uint2 qh = *reinterpret_cast<const uint2*>(q_bf16 + q_base + 128u);
+    const float qs = attn_scale * 0.0078125f;
+    float q0 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.x & 0xFFFFu)) * qs;
+    float q1 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.x >> 16u)) * qs;
+    float q2 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.y & 0xFFFFu)) * qs;
+    float q3 = ferrite_bf16_to_f32(static_cast<uint16_t>(ql.y >> 16u)) * qs;
+    float q4 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.x & 0xFFFFu)) * qs;
+    float q5 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.x >> 16u)) * qs;
+    float q6 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.y & 0xFFFFu)) * qs;
+    float q7 = ferrite_bf16_to_f32(static_cast<uint16_t>(qh.y >> 16u)) * qs;
+    qsa_fwht128_dpp(q0, q1, q2, q3, lane);
+    qsa_fwht128_dpp(q4, q5, q6, q7, lane);
+
+    float o0 = 0.0f, o1 = 0.0f, o2 = 0.0f, o3 = 0.0f;
+    float o4 = 0.0f, o5 = 0.0f, o6 = 0.0f, o7 = 0.0f;
+    float m_run = -1e30f;
+    float l_run = 0.0f;
+
+    const uint32_t n_pages = __builtin_amdgcn_readfirstlane(num_sel_pages[row * perseq_row]);
+    const int32_t* pages = selected_pages + static_cast<uint64_t>(row) * sel_row;
+    const uint8_t* krows = k_pages_i4r + seq * pool_row;
+    const uint8_t* vrows = v_pages_i4r + seq * pool_row;
+    const float* ks_base = k_scales + seq * scale_row;
+    const float* vs_base = v_scales + seq * scale_row;
+
+    if (n_pages > 0u) {
+        // Depth-1 prefetch (see ferrite_attn_qsa_exact_i4r).
+        QsaPageBuf4r cur, nxt;
+        qsa4_load_page(cur, 0u, n_pages, pages, kv_head, krows, vrows, ks_base, vs_base, lane);
+        for (uint32_t pi = 0u; pi < n_pages; ++pi) {
+            qsa4_load_page(nxt, pi + 1u, n_pages, pages, kv_head, krows, vrows, ks_base, vs_base, lane);
+            qsa4_compute_page(cur, pos_q, q0, q1, q2, q3, q4, q5, q6, q7,
+                              m_run, l_run, o0, o1, o2, o3, o4, o5, o6, o7);
+            cur = nxt;
+        }
+    }
+
+    qsa4_unrotate(lane, o0, o1, o2, o3, o4, o5, o6, o7);
+    const uint64_t g_base = static_cast<uint64_t>(row) * qg_row
+        + static_cast<uint64_t>(q_head) * 512u + 256u + lane * 4u;
+    const uint64_t sc_base = static_cast<uint64_t>(row) * scales_row
+        + static_cast<uint64_t>(q_head) * 2u;
+    qsa_epilogue_dpp_store(qg_bf16, g_base, oi8_base, sc_base, lane, l_run,
+                           o0, o1, o2, o3, o4, o5, o6, o7, out_i8, out_scales);
 }
 
 // ============================================================================

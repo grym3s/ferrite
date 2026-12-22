@@ -14,6 +14,7 @@ ferrite-kernels = { path = "../ferrite-kernels" }
 ferrite-kv = { path = "../ferrite-kv" }
 ferrite-weights = { path = "../ferrite-weights" }
 serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]

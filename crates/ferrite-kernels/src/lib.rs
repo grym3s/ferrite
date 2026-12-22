@@ -95,6 +95,11 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_attn_qsa_decode_h256_gqa8_bs4_i8",
             "ferrite_attn_qsa_exact_i8",
             "ferrite_attn_qsa_exact_i8_multiseq",
+            // Tier 3A — i4r (rotated 4-bit) exact QSA attention read path:
+            // serial, 4-wave split-KV (FERRITE_QSA_SPLITKV4=1), and multiseq.
+            "ferrite_attn_qsa_exact_i4r",
+            "ferrite_w79c_attn_qsa_exact_i4r_splitkv4",
+            "ferrite_attn_qsa_exact_i4r_multiseq",
             // Wave 79C — 4-wave split-KV exact QSA attention (`FERRITE_QSA_SPLITKV4=1`,
             // block 128, ~4.1 KiB static LDS, 0 spills): parallelizes the 512-page
             // inner loop across 4 Wave32 warps for long-context (35K-640K) decode.

@@ -87,6 +87,7 @@ mod tests {
 // Wave 2 Slice C: paged KV pool + hybrid prefix cache. Declared after the
 // geometry section on purpose — `map/objects/kv-geometry.md` cites the line
 // numbers above, and the crate boundary rules forbid editing `map/` here.
+pub mod i4r;
 pub mod pool;
 pub mod prefix_cache;
 

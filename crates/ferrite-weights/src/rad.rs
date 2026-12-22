@@ -44,6 +44,8 @@ pub enum RadError {
 pub enum MappingTier {
     /// Stays in host RAM / mmap (never consumes R9700 VRAM), e.g., 19.07 GiB PLE n-gram table.
     CpuMmapOnly,
+    /// Vision tower tensors (`v.*`), kept in host mmap unless vision serving is enabled.
+    VisionMmap,
     /// Skipped at load time (e.g., MTP block 40 when DFlash2 drafter is present).
     SkippedMtpUnderDflash2,
     /// Loaded and relaid out into R9700 32 GiB GDDR6 VRAM.
@@ -487,12 +489,16 @@ impl RadContainer {
         out
     }
 
-    /// Classify a weight entry into `CpuMmapOnly`, `SkippedMtpUnderDflash2`, or `VramResident`.
-    /// Enforces our R9700 OCuLink invariant: PLE stays in host RAM/mmap; all trunk MoE experts
-    /// stay 100% resident in 32 GiB VRAM.
+    /// Classify a weight entry into `CpuMmapOnly`, `VisionMmap`, `SkippedMtpUnderDflash2`, or `VramResident`.
+    /// Enforces our R9700 OCuLink invariant: PLE stays in host RAM/mmap; vision tower tensors stay in
+    /// host mmap rather than wasting VRAM during text-only serving; all trunk MoE experts stay 100%
+    /// resident in 32 GiB VRAM.
     pub fn classify_tier(&self, name: &str, layer: i32, n_trunk_layers: i32) -> MappingTier {
         if name.contains("ple_ngram") || name.contains("ngram_embd") {
             return MappingTier::CpuMmapOnly;
+        }
+        if name.starts_with("v.") || name.contains("vision") || name.contains("visual") {
+            return MappingTier::VisionMmap;
         }
         if self.has_dflash2
             && n_trunk_layers > 0
@@ -581,6 +587,7 @@ impl RadContainer {
             let tier = self.classify_tier(name, e.layer, n_trunk_layers);
             match tier {
                 MappingTier::CpuMmapOnly => cpu_mmap_bytes += e.bytes,
+                MappingTier::VisionMmap => vision_bytes += e.bytes,
                 MappingTier::SkippedMtpUnderDflash2 => skipped_mtp_bytes += e.bytes,
                 MappingTier::VramResident => {
                     vram_resident_bytes += e.bytes;
