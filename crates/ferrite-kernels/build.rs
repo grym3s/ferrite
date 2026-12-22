@@ -1,6 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
-const KERNELS: [(&str, &str); 22] = [
+const KERNELS: [(&str, &str); 23] = [
     (
         "../../kernels/hip/gfx1201/ferrite_step_advance.hip",
         "ferrite_step_advance.hsaco|FERRITE_STEP_ADVANCE_HSACO",
@@ -88,6 +88,12 @@ const KERNELS: [(&str, &str); 22] = [
     (
         "../../kernels/hip/gfx1201/ferrite_gdn_chunk_wy.hip",
         "ferrite_gdn_chunk_wy.hsaco|FERRITE_GDN_CHUNK_WY_HSACO",
+    ),
+    // Ferrite v0.3 Tier 2 — the on-device LoRA side branch (two-GEMV
+    // apply over the FWHT-128-precomputed A_rot / B_rot planes).
+    (
+        "../../kernels/hip/gfx1201/ferrite_lora_side_branch.hip",
+        "ferrite_lora_side_branch.hsaco|FERRITE_LORA_SIDE_BRANCH_HSACO",
     ),
 ];
 

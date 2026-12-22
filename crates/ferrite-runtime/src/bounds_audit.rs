@@ -2,7 +2,7 @@
 //!
 //! Replicates the EXACT `ferrited --live-gpu` arena geometry on the CPU (no
 //! GPU, no `hipMalloc`): the startup carves (control / PLE / samples), the
-//! 36-plane [`ActivationScratchLayout`], the repacked weight region
+//! 37-plane [`ActivationScratchLayout`], the repacked weight region
 //! ([`compute_device_layout`]) and the ferrited capacity formula
 //! (`weight_span + weight_reserve + LIVE_ARENA_SLACK`). Then, for every
 //! GPU launch of ALL THREE compiled tapes —
@@ -256,9 +256,9 @@ struct ArenaGeometry {
     bindings: ModelWeightBindings,
 }
 
-/// Wave 20: the 36 scratch plane names, in [`ActivationScratchLayout::slices`]
+/// Wave 20: the 37 scratch plane names, in [`ActivationScratchLayout::slices`]
 /// order (the classifier reports which plane a span belongs to).
-const SCRATCH_NAMES: [&str; 36] = [
+const SCRATCH_NAMES: [&str; 37] = [
     "hc_stream_4x2048",
     "norm_i8",
     "norm_scales",
@@ -295,6 +295,7 @@ const SCRATCH_NAMES: [&str; 36] = [
     "qsa_selected_pages",
     "qsa_num_sel_pages",
     "dflash_scratch",
+    "lora_side_branch",
 ];
 
 /// Wave 20: span names that are kernel WRITE (or read-write) targets. A

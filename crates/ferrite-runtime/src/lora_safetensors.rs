@@ -139,7 +139,10 @@ impl SafetensorsFile {
         let mut metadata = BTreeMap::new();
 
         for (key, val) in obj {
-            if key == "metadata" {
+            // The canonical safetensors metadata key is `__metadata__`
+            // (the HF/PEFT convention the real dpo-v3-med adapter uses);
+            // the bare `metadata` key stays accepted for the fixtures.
+            if key == "metadata" || key == "__metadata__" {
                 let mobj = val
                     .as_object()
                     .ok_or_else(|| bad("metadata is not an object".into()))?;

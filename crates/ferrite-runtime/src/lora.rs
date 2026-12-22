@@ -107,7 +107,8 @@ enum TargetMap {
 ///
 /// Accepts `model.layers.N.<rest>` and `blk.N.<rest>` prefixes. The DPO
 /// target regex covers the language-model attention and MLP projections
-/// (q/k/v/o, in_proj_qkv/z, gate/up/down) and excludes routed experts.
+/// (q/k/v/o, in_proj_qkv/z, out_proj, gate/up/down — bare and under
+/// `mlp.shared_expert.*`) and excludes routed experts.
 fn map_target_to_trunk(target: &str) -> TargetMap {
     let (layered, rest) = match target.split_once(".layers.") {
         Some((_, r)) => (true, r),
@@ -135,6 +136,16 @@ fn map_target_to_trunk(target: &str) -> TargetMap {
         // GDN input projections: qkv + z share ssm_inz.
         "linear_attn.in_proj_qkv" => "ssm_inz",
         "linear_attn.in_proj_z" => "ssm_inz",
+        // GDN output projection: the linear-attention block's out_proj is
+        // the trunk's ssm_out plane (the real dpo-v3-med adapter targets
+        // it explicitly; same trunk tensor class as self_attn.o_proj).
+        "linear_attn.out_proj" => "ssm_out",
+        // Shared-expert MLP projections (the real dpo-v3-med adapter
+        // targets the shared expert explicitly; the fused gate_up plane
+        // takes both gate and up, exactly like the bare mlp.* targets).
+        "mlp.shared_expert.gate_proj" => "ffn_gate_up_shexp",
+        "mlp.shared_expert.up_proj" => "ffn_gate_up_shexp",
+        "mlp.shared_expert.down_proj" => "ffn_down_shexp",
         // Shared-expert MLP projections (routed experts excluded).
         "mlp.gate_proj" => "ffn_gate_up_shexp",
         "mlp.up_proj" => "ffn_gate_up_shexp",

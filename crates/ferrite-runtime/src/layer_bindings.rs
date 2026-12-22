@@ -152,6 +152,28 @@ pub const QSA_NORM_KV_HEADS: usize = 2;
 /// on the fly, so the context limit is the page pool, not the table.
 pub const QSA_ROPE_ROWS: usize = 4096;
 
+/// Ferrite v0.3 Tier 2 — the LoRA side-branch working-set geometry pins.
+/// The `lora_side_branch` scratch plane carries one 8-word descriptor
+/// slot per plan-tape step ordinal (zero-filled -> `rank == 0` -> the
+/// kernel is inert) plus the pre-rotated A_rot / B_rot / x_rot /
+/// out_delta working set the upload path fills for the ACTIVE adapter.
+/// Sized for the pinned dpo-v3-med class (rank 64; the widest mapped
+/// trunk projection is `attn_qg` at 8192 output rows over the 2048
+/// hidden input). A larger adapter needs a re-carve (documented).
+pub const LORA_MAX_STEPS: usize = 1024;
+pub const LORA_MAX_RANK: usize = 64;
+pub const LORA_MAX_IN: usize = 2048;
+pub const LORA_MAX_OUT: usize = 8192;
+/// Descriptor slot size in bytes (8 x u32: a/b/x/out offsets in f32
+/// elements, scaling bit pattern, rank, in_features, out_features).
+pub const LORA_DESC_SLOT_BYTES: usize = 32;
+/// Bytes of the descriptor region (one slot per plan-tape step ordinal).
+pub const LORA_DESC_BYTES: usize = LORA_MAX_STEPS * LORA_DESC_SLOT_BYTES;
+/// Bytes of the A_rot region ([LORA_MAX_RANK, LORA_MAX_IN] f32).
+pub const LORA_A_BYTES: usize = LORA_MAX_RANK * LORA_MAX_IN * 4;
+/// Bytes of the B_rot region ([LORA_MAX_OUT, LORA_MAX_RANK] f32).
+pub const LORA_B_BYTES: usize = LORA_MAX_OUT * LORA_MAX_RANK * 4;
+
 /// Wave 24B — exact-trunk geometry pins (the live Qwen4-35B-A3B
 /// container; cited from `ferrite_gdn_qsa_parity.rs` and `ferrite_parity.rs`
 /// T22-T27). The exact trunk's per-layer GDN state, conv history and
@@ -1337,7 +1359,7 @@ impl ScratchCarver for VramArena {
     }
 }
 
-/// The 36 transient activation planes, carved in fixed order before the
+/// The 37 transient activation planes, carved in fixed order before the
 /// arena freeze. Sizes follow the pinned Qwen4-35B-A3B kernel signatures
 /// (`kernels/hip/gfx1201/*.hip`) with `T = max_t` scheduled rows:
 ///
@@ -1387,6 +1409,7 @@ impl ScratchCarver for VramArena {
 /// | `qsa_selected_pages` | u32 | `[T, 512]` QSA page selection (zeroed -> page 0) |
 /// | `qsa_num_sel_pages`  | u32 | `[T]` selected-page count (initialized to 1) |
 /// | `dflash_scratch`     | u8  | `4096` B — 16 x 256 B lanes for DFlash2 verify + step advance |
+/// | `lora_side_branch`   | u32/f32 | Tier 2 LoRA working set: `[LORA_MAX_STEPS, 8]` descriptor slots + A_rot / B_rot / x_rot / out_delta regions |
 ///
 /// The six `grp_*` planes (Wave 14 Slice C) are the zero-alloc grouped
 /// M=16 MoE descriptors (`ferrite_wmma_moe_grouped.hip` grouping contract),
@@ -1489,10 +1512,16 @@ pub struct ActivationScratchLayout {
     /// `4096` B DFlash2 verify / `ferrite_step_advance_v1` lane scratch
     /// (Wave 18; 16 x 256 B sub-lanes).
     pub dflash_scratch: VramSlice,
+    /// Ferrite v0.3 Tier 2 — the LoRA side-branch working set: one
+    /// 8-word descriptor slot per plan-tape step ordinal (zero-filled
+    /// -> `rank == 0` -> `ferrite_lora_side_branch_v1` is inert) plus
+    /// the pre-rotated A_rot / B_rot / x_rot / out_delta regions the
+    /// adapter upload path fills for the ACTIVE adapter.
+    pub lora_side_branch: VramSlice,
 }
 
 impl ActivationScratchLayout {
-    /// Carve all 36 transient planes from `carver` in the fixed order of
+    /// Carve all 37 transient planes from `carver` in the fixed order of
     /// the table above. Every carve goes through [`ScratchCarver`], so the
     /// 256 B floor and the freeze contract are the carver's, not this
     /// module's. Call before [`VramArena::freeze`]: steady state then
@@ -1585,6 +1614,18 @@ impl ActivationScratchLayout {
             qsa_selected_pages: carver.carve_scratch_bytes(t * 512 * 4, 256)?,
             qsa_num_sel_pages: carver.carve_scratch_bytes(t * 4, 256)?,
             dflash_scratch: carver.carve_scratch_bytes(4096, 256)?,
+            // Ferrite v0.3 Tier 2: the LoRA side-branch working set —
+            // descriptor region (one 8-word slot per plan-tape step
+            // ordinal) + the A_rot / B_rot / x_rot / out_delta regions.
+            // Zero-filled at startup (the backend wipes the whole
+            // scratch), so an unfilled descriptor reads rank == 0 and
+            // the kernel is inert.
+            lora_side_branch: carver.carve_scratch_bytes(
+                LORA_DESC_BYTES + LORA_A_BYTES + LORA_B_BYTES
+                    + t * LORA_MAX_IN * 4
+                    + t * LORA_MAX_OUT * 4,
+                256,
+            )?,
         })
     }
 
@@ -1627,6 +1668,7 @@ impl ActivationScratchLayout {
             &self.qsa_selected_pages,
             &self.qsa_num_sel_pages,
             &self.dflash_scratch,
+            &self.lora_side_branch,
         ]
         .iter()
         .map(|s| s.byte_offset + s.byte_len)
@@ -1634,8 +1676,8 @@ impl ActivationScratchLayout {
         .unwrap_or(0)
     }
 
-    /// All 36 slices in carve order (overlap / alignment tests).
-    pub fn slices(&self) -> [&VramSlice; 36] {
+    /// All 37 slices in carve order (overlap / alignment tests).
+    pub fn slices(&self) -> [&VramSlice; 37] {
         [
             &self.hc_stream_4x2048,
             &self.norm_i8,
@@ -1673,6 +1715,7 @@ impl ActivationScratchLayout {
             &self.qsa_selected_pages,
             &self.qsa_num_sel_pages,
             &self.dflash_scratch,
+            &self.lora_side_branch,
         ]
     }
 }
@@ -2571,9 +2614,9 @@ mod tests {
         let mut planner = VramArenaPlanner::new(256 * 1024 * 1024);
         let layout = ActivationScratchLayout::carve(&mut planner, &cfg, max_t).expect("carve fits");
 
-        // 36 planes, every slice 256 B aligned, zero overlap, inside 256 MiB.
+        // 37 planes, every slice 256 B aligned, zero overlap, inside 256 MiB.
         let slices = layout.slices();
-        assert_eq!(slices.len(), 36, "36 transient planes");
+        assert_eq!(slices.len(), 37, "37 transient planes");
         let mut spans: Vec<(usize, usize)> = slices
             .iter()
             .map(|s| (s.byte_offset, s.byte_offset + s.byte_len))
