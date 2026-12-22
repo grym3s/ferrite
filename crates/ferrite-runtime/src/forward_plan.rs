@@ -230,6 +230,11 @@ pub enum PlanPhase {
     ExactFinalNorm,
     /// Exact LM head (i8 GEMV + on-card argmax partials).
     ExactLmHead,
+    /// Ferrite v0.3 Tier 2 — LoRA side branch: one
+    /// `ferrite_lora_side_branch_v1` dispatch per active adapter module
+    /// over the frozen base (VRAM delta). Appended by
+    /// `LoraRuntime::extend_plan`; zero steps when idle.
+    LoraSideBranch,
 }
 
 /// Exact dispatch counts for one compiled plan.
