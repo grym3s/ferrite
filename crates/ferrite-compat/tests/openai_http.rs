@@ -136,6 +136,48 @@ fn chat_completions_non_streaming() {
 }
 
 #[test]
+fn chat_json_schema_masks_scripted_tokens_into_valid_json() {
+    let h = Harness::new();
+    let req = serde_json::json!({
+        "messages": [{"role": "user", "content": "emit json"}],
+        "response_format": {"type": "json_schema", "json_schema": {
+            "name": "status", "schema": {"enum": ["ok", "no"]}
+        }}
+    });
+    let resp = http_post(h.addr(), "/v1/chat/completions", &req.to_string());
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], r#""ok""#);
+    h.shutdown();
+}
+
+#[test]
+fn constrained_json_stream_uses_chat_content_deltas() {
+    let h = Harness::new();
+    let req = serde_json::json!({
+        "messages": [{"role": "user", "content": "json"}], "stream": true,
+        "response_format": {"type": "json_schema", "json_schema": {"schema": {"const": 4}}}
+    });
+    let resp = http_post(h.addr(), "/v1/chat/completions", &req.to_string());
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body = body_of(&resp);
+    assert!(body.ends_with("data: [DONE]\n\n"));
+    let first = body.lines().find_map(|line| line.strip_prefix("data: ")).unwrap();
+    let chunk: serde_json::Value = serde_json::from_str(first).unwrap();
+    assert_eq!(chunk["choices"][0]["delta"]["content"], "4");
+    h.shutdown();
+}
+
+#[test]
+fn unsupported_json_schema_returns_bad_request() {
+    let h = Harness::new();
+    let req = r#"{"messages":[],"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"string"}}}}"#;
+    let resp = http_post(h.addr(), "/v1/chat/completions", req);
+    assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
+    h.shutdown();
+}
+
+#[test]
 fn chat_completions_stream_sse() {
     let h = Harness::new();
     let resp = http_post(h.addr(), "/v1/chat/completions", r#"{"prompt":"hi","messages":[{"role":"user","content":"abc"}],"stream":true,"stream_options":{"include_usage":true}}"#);

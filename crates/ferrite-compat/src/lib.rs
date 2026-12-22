@@ -6,6 +6,8 @@
 //! daemon via `FerriteClient`.
 
 #[cfg(feature = "http-compat")]
+pub mod constraint;
+#[cfg(feature = "http-compat")]
 pub mod openai;
 
 #[cfg(all(test, not(feature = "http-compat")))]
