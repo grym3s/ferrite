@@ -74,7 +74,7 @@ FERRITE_MODEL_PATH=/path/to/qwen4-35b-a3b-iq4r-v4-df2.rad ./scripts/serve.sh
 # 3. Query the OpenAI-compatible chat completions endpoint
 curl -s http://127.0.0.1:8012/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -d '{"model":"qwen4-35b-a3b","messages":[{"role":"user","content":"Summarize RDNA 4 Wave32 execution in 3 bullets."}],"max_tokens":256}'
+  -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"Summarize RDNA 4 Wave32 execution in 3 bullets."}],"max_tokens":256}'
 ```
 
 ---
@@ -94,9 +94,10 @@ curl -s http://127.0.0.1:8012/v1/chat/completions \
    ```bash
    ROCM_PATH=/opt/rocm/core-10.1 cargo run --release -p ferrite-bench --bin ferrite-hsaco-gate
    ```
-3. **`.rad` v2 Container Inspection & CPU Reference Tests**:
+3. **`.rad` v2 Container Inspection, Offline CLI & CPU Reference Tests**:
    ```bash
    cargo run --release -p ferrite-bench --bin ferrite-inspect -- /path/to/model.rad
+   cargo run --release -p ferrite-bench --bin ferrite-cli -- --inspect --model /path/to/model.rad
    FERRITE_MODEL_PATH=/path/to/model.rad cargo test -p ferrite-weights
    ```
 4. **Live `gfx1201` Parity, Speculative Verification & Profiling** *(fail-closed: requires `FERRITE_REQUIRE_GPU=1` and exclusive `flock /tmp/ferrite-gfx1201.lock`)*:
@@ -106,7 +107,6 @@ curl -s http://127.0.0.1:8012/v1/chat/completions \
    FERRITE_REQUIRE_GPU=1 ROCM_PATH=/opt/rocm/core-10.1 cargo run --release -p ferrite-bench --bin ferrite-spec-parity -- --live-gpu --model /path/to/model.rad
    FERRITE_REQUIRE_GPU=1 ROCM_PATH=/opt/rocm/core-10.1 cargo run --release -p ferrite-bench --bin ferrite-profile -- --model /path/to/model.rad --live-gpu
    FERRITE_REQUIRE_GPU=1 ROCM_PATH=/opt/rocm/core-10.1 cargo run --release -p ferrite-bench --bin ferrite-gpu-bench -- --live-gpu
-   FERRITE_REQUIRE_GPU=1 ROCM_PATH=/opt/rocm/core-10.1 cargo run --release -p ferrite-bench --bin ferrite-cli -- --live-gpu --model /path/to/model.rad
    ```
 
 ---
@@ -120,7 +120,7 @@ curl -s http://127.0.0.1:8012/v1/chat/completions \
 | `FERRITE_HOST` | `127.0.0.1` (`serve.sh`) | HTTP bind host passed by `scripts/serve.sh` to `ferrite-http --listen`. |
 | `FERRITE_PORT` | `8012` (`serve.sh`) | HTTP listen port passed by `scripts/serve.sh` to `ferrite-http --listen`. |
 | `FERRITE_SOCKET` | `/tmp/ferrited.sock` | Unix Domain Socket path shared between `ferrited` and `ferrite-http`. |
-| `FERRITE_MAX_CONTEXT` | `655360` | QSA KV pool & max context tokens (up to `163,840` 4-token pages = 640K). |
+| `FERRITE_MAX_CONTEXT` | `1024` (`655360` in `serve.sh`) | QSA KV pool capacity in tokens (`256` pages unset; up to `163,840` pages = `655,360` tokens). |
 | `FERRITE_AQL_TAPE` | `1` (enabled) | Direct HSA AQL `OwnedAqlPassTape` dispatch (`0` falls back to HIP graphs). |
 | `FERRITE_AQL_CONCURRENT` | `1` (enabled) | Buffer-disjoint barrier clearing inside AQL `PassTape` (`0` serializes barriers). |
 | `FERRITE_AQL_TIMEOUT_SECS` | `30` (`5..=300`) | Direct AQL `PassTape` completion timeout in seconds (logs kernel stall after 5s). |
@@ -134,7 +134,7 @@ curl -s http://127.0.0.1:8012/v1/chat/completions \
 | `FERRITE_BG_PREFAULT` | `0` (`1` in `serve.sh`) | Warm `token_embd` / host mmap pages at startup to avoid decode-time page faults. |
 | `FERRITE_MID_CKPT_STEP` | `65536` | Mid-prefill checkpoint interval in tokens (`0` disables mid-prefill checkpoints). |
 | `FERRITE_PREFILL_CHUNK` | `1024` (`1..=2048`) | Live-serve prefill chunk width in `ferrited`. |
-| `FERRITE_SERVE_MAX_TOKENS` | `2048` (`32768` in `serve.sh`) | Default per-request decode token budget when a client omits `max_tokens`. |
+| `FERRITE_SERVE_MAX_TOKENS` | `2048` (`32768` in `serve.sh`) | Per-request decode token ceiling and fallback when `max_tokens` is omitted (`ferrited` clamps client `max_tokens` to this cap). |
 | `FERRITE_PREWARM_SPEC` | `1` (enabled) | Prewarm speculative verify `PassTape`s / graphs at startup for `Short`/`30K`/`50K`/`180K`. |
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the 8-crate dependency structure, AQL `PassTape` execution model, `PrefixCheckpointCache` host-RAM swap, and DFlash2 speculative decoding internals.

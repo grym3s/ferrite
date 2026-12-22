@@ -18,7 +18,7 @@
 //! advertises extra model ids on `/v1/models` and accepts them in
 //! `/v1/chat/completions` (Wave 78C; OpenAI-compatible serving).
 //!
-//! Default listen port 8014 — never the production 8012/8731 model ports.
+//! Default listen address `127.0.0.1:8014` (`scripts/serve.sh` passes `--listen 127.0.0.1:8012` via `FERRITE_PORT`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -28,7 +28,7 @@ use ferrite_weights::{RadContainer, RadTokenizer};
 
 /// Default daemon UDS path (matches `ferrited`'s default).
 const DEFAULT_SOCKET: &str = "/tmp/ferrited.sock";
-/// Default HTTP listen address (never 8012/8731 — those are production).
+/// Default HTTP listen address (`scripts/serve.sh` overrides via `--listen`).
 const DEFAULT_LISTEN: &str = "127.0.0.1:8014";
 /// Default model id advertised on `/v1/models`.
 const DEFAULT_MODEL_NAME: &str = "qwen4-35b-a3b-uncensored";

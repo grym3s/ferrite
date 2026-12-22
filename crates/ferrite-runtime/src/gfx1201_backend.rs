@@ -16214,6 +16214,7 @@ long fake_get(const char* name) {{
     /// unnoticed.
     #[test]
     fn w76c_verify_tape_selection_uniform_across_widths() {
+        let _env_guard = crate::forward_plan::env_gate_lock();
         let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
         let tape = |t: usize| -> Vec<String> {
             let s0 = DecodeGraphPlan::build_exact_trunk_spec(&cfg, t, 0, 1, false);

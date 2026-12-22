@@ -413,6 +413,61 @@ fn is_stop_token_id(
         || matches!(text, Some("<|im_end|>") | Some("<|endoftext|>"))
 }
 
+/// Returns `true` when `tok_text` ends at a natural sentence or line boundary
+/// (newline or sentence punctuation after optional trailing spaces), where
+/// closing `</think>` avoids mid-word truncation.
+fn is_think_boundary_token(tok_text: Option<&str>) -> bool {
+    let Some(text) = tok_text else {
+        return false;
+    };
+    if text.contains('\n') {
+        return true;
+    }
+    let trimmed = text.trim_end_matches([' ', '\t', '\r']);
+    trimmed
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?' | ':' | ';' | ')'))
+}
+
+/// Smooth think-exit logit bias ramp over the final 25% of
+/// `thinking_token_budget`, with an extra boost at sentence/newline boundaries
+/// so reasoning models wrap up cleanly instead of getting hard-chopped mid-word.
+fn apply_think_exit_bias(
+    cands: &mut Vec<(u32, f32)>,
+    close_id: u32,
+    think_tokens: u32,
+    budget: u32,
+    at_boundary: bool,
+) {
+    if budget == 0 || cands.is_empty() {
+        return;
+    }
+    let soft_start = budget.saturating_mul(3) / 4;
+    if think_tokens < soft_start {
+        return;
+    }
+    let span = budget.saturating_sub(soft_start).max(1) as f32;
+    let frac = ((think_tokens - soft_start) as f32 / span).clamp(0.0, 1.0);
+    let boundary_boost = if at_boundary {
+        4.5 * (0.35 + 0.65 * frac)
+    } else {
+        0.0
+    };
+    if let Some((_, logit)) = cands.iter_mut().find(|(id, _)| *id == close_id) {
+        *logit += 2.0 + 18.0 * frac * frac + boundary_boost;
+    } else if frac >= 0.25 || (at_boundary && frac >= 0.10) {
+        let top_logit = cands
+            .iter()
+            .map(|&(_, l)| l)
+            .fold(f32::NEG_INFINITY, f32::max);
+        if top_logit.is_finite() {
+            let injected = top_logit - 5.5 * (1.0 - frac) + boundary_boost;
+            cands.push((close_id, injected));
+        }
+    }
+}
+
 /// Wave 87: update `(in_think, think_tokens)` for one emitted token. Returns
 /// `true` when `tok` counts toward `thinking_token_budget` (inside `<think>`
 /// and neither `<think>` nor `</think>` itself).
@@ -2093,25 +2148,65 @@ fn serve_one_request(
     let ple_emb = ferrite_runtime::ple_exact::PLE_EMBED_DIM;
     let ple_prefaulted = st.backend.ple_prefaulted();
     let ple_gatherer = &st.ple_gatherer;
+    let mut prefill_ple_cold = !ple_prefaulted;
     let mut cur_ple: Vec<u16> = Vec::new();
     let mut next_ple: Vec<u16> = Vec::new();
     let mut ple_ids_buf: Vec<i64> = Vec::with_capacity(prefill_chunk.min(prompt_ids.len() - hit_len));
     let mut prefill_ids: Vec<i64> = Vec::with_capacity(prefill_chunk.min(prompt_ids.len() - hit_len));
+    // Adaptive prefill PLE eviction guard: even when `ple_prefaulted` was true
+    // at startup, concurrent host memory pressure can evict parts of the 19 GiB
+    // PLE table from page cache. Measure gather latency and switch immediately
+    // to `MADV_WILLNEED` + 16-thread parallel gather for chunk 0's remainder
+    // and all subsequent chunks.
     let gather_chunk_ple = |ple_st: &mut PleState,
                             ch: &[u32],
                             ids_buf: &mut Vec<i64>,
                             dst: &mut Vec<u16>,
-                            parallel_warm: bool| {
+                            parallel_warm: bool,
+                            cold: &mut bool| {
         ids_buf.clear();
         ids_buf.extend(ch.iter().map(|&t| t as i64));
-        if !ple_prefaulted {
+        dst.resize(ch.len() * ple_emb, 0u16);
+        if !*cold && ch.len() >= 128 {
+            const PROBE_N: usize = 16;
+            let t_probe = std::time::Instant::now();
+            ple_gatherer.gather_tokens_bf16_serial(
+                ple_st,
+                &ids_buf[..PROBE_N],
+                &mut dst[..PROBE_N * ple_emb],
+            );
+            let rem_ids = &ids_buf[PROBE_N..];
+            let rem_dst = &mut dst[PROBE_N * ple_emb..];
+            if t_probe.elapsed().as_micros() > 1_500 {
+                *cold = true;
+                ple_gatherer.prefetch_tokens(ple_st, rem_ids);
+                ple_gatherer.gather_tokens_bf16_bounded(ple_st, rem_ids, rem_dst, 16);
+            } else if parallel_warm && rem_ids.len() >= 256 {
+                let t_rem = std::time::Instant::now();
+                ple_gatherer.gather_tokens_bf16_bounded(ple_st, rem_ids, rem_dst, 16);
+                if t_rem.elapsed().as_millis() > 40 {
+                    *cold = true;
+                }
+            } else {
+                let t_rem = std::time::Instant::now();
+                ple_gatherer.gather_tokens_bf16_serial(ple_st, rem_ids, rem_dst);
+                if t_rem.elapsed().as_millis() > 40 {
+                    *cold = true;
+                }
+            }
+            return;
+        }
+        if *cold {
             ple_gatherer.prefetch_tokens(ple_st, ids_buf);
         }
-        dst.resize(ch.len() * ple_emb, 0u16);
-        if (!ple_prefaulted && ch.len() >= 8) || (parallel_warm && ch.len() >= 256) {
+        let t_g = std::time::Instant::now();
+        if (*cold && ch.len() >= 8) || (parallel_warm && ch.len() >= 256) {
             ple_gatherer.gather_tokens_bf16_bounded(ple_st, ids_buf, dst, 16);
         } else {
             ple_gatherer.gather_tokens_bf16_serial(ple_st, ids_buf, dst);
+        }
+        if !*cold && ch.len() >= 32 && t_g.elapsed().as_millis() > 40 {
+            *cold = true;
         }
     };
     let mut cur_ple_ids = ple_states[0].ids;
@@ -2123,8 +2218,14 @@ fn serve_one_request(
             &mut ple_ids_buf,
             &mut cur_ple,
             true,
+            &mut prefill_ple_cold,
         );
         cur_ple_ids = ple_states[0].ids;
+        if prefill_ple_cold && chunks.len() >= 2 {
+            ple_ids_buf.clear();
+            ple_ids_buf.extend(chunks[1].iter().map(|&t| t as i64));
+            st.ple_gatherer.prefetch_tokens(&ple_states[0], &ple_ids_buf);
+        }
     }
     for (ci, &chunk) in chunks.iter().enumerate() {
         let hi = pos + chunk.len();
@@ -2187,9 +2288,10 @@ fn serve_one_request(
                 &mut ple_ids_buf,
                 &mut next_ple,
                 false,
+                &mut prefill_ple_cold,
             );
             next_ple_ids = ple_states[0].ids;
-            if !st.backend.ple_prefaulted() && ci + 2 < chunks.len() {
+            if prefill_ple_cold && ci + 2 < chunks.len() {
                 ple_ids_buf.clear();
                 ple_ids_buf.extend(chunks[ci + 2].iter().map(|&t| t as i64));
                 st.ple_gatherer.prefetch_tokens(&ple_states[0], &ple_ids_buf);
@@ -2596,20 +2698,73 @@ fn serve_one_request(
         let drafts = &block[1..];
         step_emitted.clear();
         let mut k = 0usize;
+        // Track `(sim_in_think, sim_think_tokens)` inside the verify loop
+        // BEFORE `n_commit` and `restore_spec_state_seqs`:
+        // 1. Over the final 25% of `thinking_token_budget`, apply a smooth
+        //    `</think>` logit-bias ramp (with extra sentence/newline boundary
+        //    preference) so reasoning models wrap up cleanly instead of getting
+        //    hard-chopped mid-word.
+        // 2. If the hard cap is still reached at slot `k`, force `</think>` at
+        //    slot `k` (either accepting a drafted `</think>` or ending the
+        //    block at `n_commit = k + 1` with `last_tok = </think>`) so GPU
+        //    KV/GDN/PLE/DFlash2 state stays 100% bit-exact with streamed tokens.
+        let think_budget = params.thinking_token_budget;
+        let mut sim_in_think = in_think;
+        let mut sim_think_tokens = think_tokens;
         if use_sampling {
+            let mut broke = false;
             while k < drafts.len() {
+                if sim_in_think
+                    && think_budget > 0
+                    && sim_think_tokens >= think_budget
+                    && let Some(close_id) = think_close_id
+                {
+                    sim_in_think = false;
+                    step_emitted.push(close_id);
+                    if track_seen {
+                        seen_tokens.insert(close_id);
+                    }
+                    if drafts[k] == close_id {
+                        k += 1;
+                        continue;
+                    } else {
+                        broke = true;
+                        break;
+                    }
+                }
                 st.backend
                     .lm_head_topk_from_last_step_into(k, 64, &mut cands_buf);
+                if sim_in_think
+                    && think_budget > 0
+                    && let Some(close_id) = think_close_id
+                {
+                    let at_boundary = is_think_boundary_token(st.tok.token_text(block[k]));
+                    apply_think_exit_bias(
+                        &mut cands_buf,
+                        close_id,
+                        sim_think_tokens,
+                        think_budget,
+                        at_boundary,
+                    );
+                }
                 build_target_dist_into(&cands_buf, &params, &seen_tokens, None, &mut dist_buf);
                 let p_draft = dist_buf
                     .iter()
                     .find(|&&(id, _)| id == drafts[k])
                     .map_or(0.0, |&(_, p)| p);
                 if rand_f32(&mut rng_state) < p_draft {
-                    step_emitted.push(drafts[k]);
+                    let tok_k = drafts[k];
+                    step_emitted.push(tok_k);
                     if track_seen {
-                        seen_tokens.insert(drafts[k]);
+                        seen_tokens.insert(tok_k);
                     }
+                    advance_think_state(
+                        tok_k,
+                        think_open_id,
+                        think_close_id,
+                        &mut sim_in_think,
+                        &mut sim_think_tokens,
+                    );
                     k += 1;
                 } else {
                     let repl = sample_from_topk_with_buf(
@@ -2625,32 +2780,103 @@ fn serve_one_request(
                     if track_seen {
                         seen_tokens.insert(repl);
                     }
+                    advance_think_state(
+                        repl,
+                        think_open_id,
+                        think_close_id,
+                        &mut sim_in_think,
+                        &mut sim_think_tokens,
+                    );
+                    broke = true;
                     break;
                 }
             }
-            if k == drafts.len() {
-                st.backend
-                    .lm_head_topk_from_last_step_into(k, 64, &mut cands_buf);
-                let bonus = sample_from_topk_with_buf(
-                    &cands_buf,
-                    &params,
-                    &seen_tokens,
-                    None,
-                    &mut rng_state,
-                    out[k].0,
-                    &mut dist_buf,
-                );
-                step_emitted.push(bonus);
-                if track_seen {
-                    seen_tokens.insert(bonus);
+            if !broke && k == drafts.len() {
+                if sim_in_think
+                    && think_budget > 0
+                    && sim_think_tokens >= think_budget
+                    && let Some(close_id) = think_close_id
+                {
+                    step_emitted.push(close_id);
+                    if track_seen {
+                        seen_tokens.insert(close_id);
+                    }
+                } else {
+                    st.backend
+                        .lm_head_topk_from_last_step_into(k, 64, &mut cands_buf);
+                    if sim_in_think
+                        && think_budget > 0
+                        && let Some(close_id) = think_close_id
+                    {
+                        let at_boundary = is_think_boundary_token(st.tok.token_text(block[k]));
+                        apply_think_exit_bias(
+                            &mut cands_buf,
+                            close_id,
+                            sim_think_tokens,
+                            think_budget,
+                            at_boundary,
+                        );
+                    }
+                    let bonus = sample_from_topk_with_buf(
+                        &cands_buf,
+                        &params,
+                        &seen_tokens,
+                        None,
+                        &mut rng_state,
+                        out[k].0,
+                        &mut dist_buf,
+                    );
+                    step_emitted.push(bonus);
+                    if track_seen {
+                        seen_tokens.insert(bonus);
+                    }
                 }
             }
         } else {
-            while k < drafts.len() && drafts[k] == out[k].0 {
-                step_emitted.push(out[k].0);
-                k += 1;
+            let mut broke = false;
+            while k < drafts.len() {
+                if sim_in_think
+                    && think_budget > 0
+                    && sim_think_tokens >= think_budget
+                    && let Some(close_id) = think_close_id
+                {
+                    sim_in_think = false;
+                    step_emitted.push(close_id);
+                    if drafts[k] == close_id {
+                        k += 1;
+                        continue;
+                    } else {
+                        broke = true;
+                        break;
+                    }
+                }
+                let t_out = out[k].0;
+                step_emitted.push(t_out);
+                advance_think_state(
+                    t_out,
+                    think_open_id,
+                    think_close_id,
+                    &mut sim_in_think,
+                    &mut sim_think_tokens,
+                );
+                if drafts[k] == t_out {
+                    k += 1;
+                } else {
+                    broke = true;
+                    break;
+                }
             }
-            step_emitted.push(out[k].0);
+            if !broke && k == drafts.len() {
+                if sim_in_think
+                    && think_budget > 0
+                    && sim_think_tokens >= think_budget
+                    && let Some(close_id) = think_close_id
+                {
+                    step_emitted.push(close_id);
+                } else {
+                    step_emitted.push(out[k].0);
+                }
+            }
         }
         let budget = serve_max - generated;
         let n_commit = (k + 1).min(budget);
@@ -2707,34 +2933,13 @@ fn serve_one_request(
                 eos = true;
                 break;
             }
-            if advance_think_state(
+            advance_think_state(
                 tok,
                 think_open_id,
                 think_close_id,
                 &mut in_think,
                 &mut think_tokens,
-            ) && params.thinking_token_budget > 0
-                && think_tokens >= params.thinking_token_budget
-            {
-                if let Some(close_id) = think_close_id {
-                    in_think = false;
-                    // Force-close thinking block cleanly so the model answers/calls tools.
-                    if generated < serve_max {
-                        generated += 1;
-                        last_tok = close_id;
-                        committed.push(close_id);
-                        if track_seen {
-                            seen_tokens.insert(close_id);
-                        }
-                        st.runner.note_context_token(close_id);
-                        if let Some(sd) = st.suffix_drafter.as_mut() {
-                            sd.append(&[close_id]);
-                        }
-                        to_send.push(close_id);
-                    }
-                    break;
-                }
-            }
+            );
         }
         pos += n_commit;
         if let (Some(pol), Some(t0)) = (policy.as_mut(), step_t0) {
@@ -5564,6 +5769,35 @@ mod tests {
         assert!(!advance_think_state(151668, open, close, &mut in_think_empty, &mut think_empty));
         assert!(!in_think_empty);
         assert_eq!(think_empty, 0);
+    }
+
+    #[test]
+    fn think_exit_bias_ramps_smoothly_and_prefers_boundaries() {
+        let close = 151668u32;
+        assert!(is_think_boundary_token(Some("done.\n")));
+        assert!(is_think_boundary_token(Some("summary:")));
+        assert!(is_think_boundary_token(Some("sentence.  ")));
+        assert!(!is_think_boundary_token(Some("middle_word")));
+        assert!(!is_think_boundary_token(None));
+
+        // Below 75% of budget: zero bias, candidate list untouched.
+        let mut cands = vec![(10u32, 12.0f32), (close, 4.0f32)];
+        apply_think_exit_bias(&mut cands, close, 1535, 2048, true);
+        assert_eq!(cands[1].1, 4.0);
+
+        // At 75% (soft_start): mild boost, stronger on sentence boundary.
+        let mut c_mid = vec![(10u32, 12.0f32), (close, 4.0f32)];
+        let mut c_bnd = vec![(10u32, 12.0f32), (close, 4.0f32)];
+        apply_think_exit_bias(&mut c_mid, close, 1536, 2048, false);
+        apply_think_exit_bias(&mut c_bnd, close, 1536, 2048, true);
+        assert!(c_mid[1].1 > 4.0 && c_mid[1].1 < 12.0);
+        assert!(c_bnd[1].1 > c_mid[1].1);
+
+        // At 100% of budget: strongly favors `</think>` even when not in top-64.
+        let mut c_absent = vec![(10u32, 15.0f32), (11u32, 14.0f32)];
+        apply_think_exit_bias(&mut c_absent, close, 2048, 2048, true);
+        let injected = c_absent.iter().find(|&&(id, _)| id == close).unwrap().1;
+        assert!(injected > 15.0, "expected injected close_id > top_logit, got {injected}");
     }
 
     #[test]

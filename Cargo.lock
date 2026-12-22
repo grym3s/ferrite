@@ -10,7 +10,7 @@ checksum = "4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600"
 
 [[package]]
 name = "ferrite-api"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ferrite-hal",
  "ferrite-runtime",
@@ -21,7 +21,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-bench"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ferrite-hal",
  "ferrite-kernels",
@@ -33,7 +33,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-compat"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ferrite-api",
  "ferrite-weights",
@@ -43,7 +43,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-hal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libloading",
  "serde",
@@ -52,11 +52,11 @@ dependencies = [
 
 [[package]]
 name = "ferrite-kernels"
-version = "0.1.0"
+version = "0.1.1"
 
 [[package]]
 name = "ferrite-kv"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "serde",
  "thiserror",
@@ -64,7 +64,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-runtime"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "ferrite-hal",
  "ferrite-kernels",
@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-weights"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
  "memmap2",

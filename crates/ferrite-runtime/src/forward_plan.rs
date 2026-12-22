@@ -2160,18 +2160,18 @@ fn compile_counts(cfg: &Qwen4ModelConfig, total: usize) -> DispatchCounts {
     }
 }
 
+/// Serializes process-global routing env-gate mutations across unit tests
+/// (two parallel test threads otherwise race `set_var` into a plan build).
+/// Poison-tolerant so a failed assertion in one holder never cascades.
+#[cfg(test)]
+pub(crate) fn env_gate_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Serializes the FERRITE_LM_HEAD_SCREENED env-gate mutation against the
-    /// routing-table builds (the env var is process-global; two parallel
-    /// test threads otherwise race a set_var into a build). Poison-tolerant:
-    /// a failed assertion in one holder must not cascade.
-    fn env_gate_lock() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        LOCK.lock().unwrap_or_else(|e| e.into_inner())
-    }
 
     #[test]
     fn schedule_covers_40_layers_with_gdn_qsa_kinds() {
