@@ -2027,6 +2027,9 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_shexp_gate_sigmoid_bf16"
         | "ferrite_shexp_i8_gate_up_silu_had"
         | "ferrite_qknorm_rope_kv_store_exact_i8"
+        // Tier 3A completion: the exact i4r store twin shares the 256-thread
+        // launch contract (one Wave32 per head task).
+        | "ferrite_qknorm_rope_kv_store_exact_i4r"
         | "ferrite_ple_gate_bf16"
         | "ferrite_ple_conv_inject_bf16"
         | "ferrite_lm_head_i8_argmax"
@@ -2219,6 +2222,7 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         // Block 256: the Wave 30B multiseq companions (the QK-norm/KV
         // store and the PLE conv inject keep their single twins' block).
         "ferrite_qknorm_rope_kv_store_exact_i8_multiseq"
+        | "ferrite_qknorm_rope_kv_store_exact_i4r_multiseq"
         | "ferrite_ple_conv_inject_bf16_multiseq" => 256,
         "ferrite_w83_attn_qsa_pair_splitkv_combine" => 64,
         "ferrite_w86_hc_enter_broadcast_bf16"
@@ -2274,13 +2278,24 @@ pub(crate) fn is_exact_multiseq_phase(phase: PlanPhase) -> bool {
 /// dispatch them untouched); the dispatch swaps in these names when
 /// `batch_seqs > 1` (the five `grid.z` companions) or when the tape emits
 /// `ferrite_gdn_norm_gate_had_i8_batched` (identity, already the plan name).
-pub(crate) fn exact_multiseq_kernel(phase: PlanPhase) -> Option<&'static str> {
+pub(crate) fn exact_multiseq_kernel(phase: PlanPhase, base_kernel: &str) -> Option<&'static str> {
+    // Tier 3A completion: an i4r plan (step kernel carries `_i4r`) maps to
+    // the i4r multiseq twins; the i8 default maps exactly as before.
+    let i4r = base_kernel.contains("_i4r");
     match phase {
         PlanPhase::ExactGdnConv => Some("ferrite_gdn_conv1d_silu_exact_multiseq"),
         PlanPhase::ExactGdnRecurrent => Some("ferrite_gdn_recurrent_exact_multiseq"),
         PlanPhase::ExactGdnNormGate => Some("ferrite_gdn_norm_gate_had_i8_batched"),
-        PlanPhase::ExactQsaQkNormRopeKv => Some("ferrite_qknorm_rope_kv_store_exact_i8_multiseq"),
-        PlanPhase::ExactQsaAttn => Some("ferrite_attn_qsa_exact_i8_multiseq"),
+        PlanPhase::ExactQsaQkNormRopeKv => Some(if i4r {
+            "ferrite_qknorm_rope_kv_store_exact_i4r_multiseq"
+        } else {
+            "ferrite_qknorm_rope_kv_store_exact_i8_multiseq"
+        }),
+        PlanPhase::ExactQsaAttn => Some(if i4r {
+            "ferrite_attn_qsa_exact_i4r_multiseq"
+        } else {
+            "ferrite_attn_qsa_exact_i8_multiseq"
+        }),
         PlanPhase::ExactPleConvInject => Some("ferrite_ple_conv_inject_bf16_multiseq"),
         _ => None,
     }
@@ -2762,7 +2777,10 @@ pub(crate) fn exact_dispatch_geometry(
             }
         }
         PlanPhase::ExactQsaQkNormRopeKv => {
-            if per_seq && step.kernel == "ferrite_qknorm_rope_kv_store_exact_i8_multiseq" {
+            if per_seq
+                && (step.kernel == "ferrite_qknorm_rope_kv_store_exact_i8_multiseq"
+                    || step.kernel == "ferrite_qknorm_rope_kv_store_exact_i4r_multiseq")
+            {
                 [1, QSA_NORM_TASKS as c_uint, n_seqs as c_uint]
             } else {
                 [slots, QSA_NORM_TASKS as c_uint, 1]
@@ -4055,8 +4073,13 @@ pub(crate) fn pack_exact_args(
             // Wave 78A: the stride follows the CARVED page capacity
             // (`FERRITE_MAX_CONTEXT`), never the 256-page placeholder.
             let pages = scratch.qsa_pages.max(1) as u64;
-            let page_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
-            let scale_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
+            // Tier 3A completion: i4r pages carry hd/2-byte code rows and
+            // two f32 scales per slot; i8 keeps hd-byte rows and one f32.
+            let i4r = step.kernel.contains("_i4r");
+            let page_layer =
+                pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * if i4r { hd / 2 } else { hd };
+            let scale_layer =
+                pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * if i4r { 8 } else { 4 };
             if ctx.n_seqs > 1 && !scratch.shared_qsa_pool {
                 // Wave 30B: ONE multiseq launch (grid.z = n_seqs). UNOFFSET
                 // row planes + the LAYER pool base (the kernel adds
@@ -4127,8 +4150,13 @@ pub(crate) fn pack_exact_args(
             let heads = ctx.cfg.n_kv_heads as u64;
             let hd = ctx.cfg.head_dim as u64;
             let pages = scratch.qsa_pages.max(1) as u64;
-            let page_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
-            let scale_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
+            // Tier 3A completion: i4r code rows are hd/2 bytes with two f32
+            // scales per slot (see the ExactQsaQkNormRopeKv branch).
+            let i4r = step.kernel.contains("_i4r");
+            let page_layer =
+                pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * if i4r { hd / 2 } else { hd };
+            let scale_layer =
+                pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * if i4r { 8 } else { 4 };
             let pool = if scratch.shared_qsa_pool {
                 qsa_idx as u64
             } else {
@@ -11165,7 +11193,7 @@ impl Gfx1201LiveBackend {
                     ctx_seq.state_seq = if parallel { 0 } else { s as u32 };
                     let wave48a_e32 = step.kernel == "ferrite_gdn_recurrent_exact_spec";
                     let kernel = if qsa_parallel {
-                        exact_multiseq_kernel(step.phase).expect("QSA multiseq companion")
+                        exact_multiseq_kernel(step.phase, step.kernel).expect("QSA multiseq companion")
                     } else if wave48a_e32 {
                         "ferrite_gdn_recurrent_exact_spec_e32"
                     } else {
@@ -11736,7 +11764,7 @@ impl Gfx1201LiveBackend {
                 }
             }
             let base_kernel = if ms {
-                exact_multiseq_kernel(step.phase).expect("multiseq companion")
+                exact_multiseq_kernel(step.phase, step.kernel).expect("multiseq companion")
             } else {
                 manifest_kernel_name(step.kernel)
             };
@@ -15120,8 +15148,9 @@ long fake_get(const char* name) {{
         // + Wave 92   (+11: 4 qsa indexer + 3 usel prefill + 4 pk_moe_lowt / moe_prefetch)
         // + Wave 97   (+13: shared dynamic paged QSA KV + compacted-slot PLE continuous batching)
         // + Tier 3A   (+3: i4r exact attention serial / split-KV / multiseq)
-        // -> 280 entry points.
-        assert_eq!(names.len(), 280, "the manifest carries 280 entry points");
+        // + Tier 3A completion (+2: i4r exact KV store single / multiseq)
+        // -> 282 entry points.
+        assert_eq!(names.len(), 282, "the manifest carries 282 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -15130,7 +15159,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 280);
+        assert_eq!(table.len(), 282);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -20484,5 +20513,94 @@ long fake_get(const char* name) {{
         assert_eq!(backend.active_slots(), &[2]);
         assert_eq!(backend.host_page_tables[2][0], 10);
         assert_eq!(backend.host_page_tables[0][0], u32::MAX);
+    }
+
+    /// Tier 3A completion — the exact i4r store twins share the i8 launch
+    /// contract, the multiseq companion map is dtype-aware, and the real
+    /// exact packer emits the i4r page/scale strides (128 B code rows, two
+    /// f32 scales per slot) while the i8 pack stays bit-identical.
+    #[test]
+    fn exact_i4r_store_dispatch_and_pack_contract() {
+        assert_eq!(exact_kernel_block_threads("ferrite_qknorm_rope_kv_store_exact_i4r"), 256);
+        assert_eq!(
+            exact_kernel_block_threads("ferrite_qknorm_rope_kv_store_exact_i4r_multiseq"),
+            256
+        );
+        assert_eq!(
+            exact_multiseq_kernel(
+                PlanPhase::ExactQsaQkNormRopeKv,
+                "ferrite_qknorm_rope_kv_store_exact_i4r"
+            ),
+            Some("ferrite_qknorm_rope_kv_store_exact_i4r_multiseq")
+        );
+        assert_eq!(
+            exact_multiseq_kernel(PlanPhase::ExactQsaAttn, "ferrite_attn_qsa_exact_i4r"),
+            Some("ferrite_attn_qsa_exact_i4r_multiseq")
+        );
+        // The i8 default maps exactly as before the dtype switch.
+        assert_eq!(
+            exact_multiseq_kernel(
+                PlanPhase::ExactQsaQkNormRopeKv,
+                "ferrite_qknorm_rope_kv_store_exact_i8"
+            ),
+            Some("ferrite_qknorm_rope_kv_store_exact_i8_multiseq")
+        );
+        assert_eq!(
+            exact_multiseq_kernel(PlanPhase::ExactQsaAttn, "ferrite_attn_qsa_exact_i8"),
+            Some("ferrite_attn_qsa_exact_i8_multiseq")
+        );
+
+        let cfg = crate::model::Qwen4ModelConfig::qwen4_35b_a3b();
+        let c = 4usize;
+        let (_scratch, bindings) = wave16_scratch_bindings(c);
+        let mut planner = ferrite_hal::arena::VramArenaPlanner::new(1 << 31);
+        let exact = ExactScratchLayout::carve_exact_batched(&mut planner, &cfg, c, c, EXACT_QSA_MAX_PAGES)
+            .expect("batched exact carve");
+        let off = exact_offsets(&cfg, 32);
+        let ctx = ExactStepCtx {
+            control_dev: 0x1000,
+            arena_base: 0,
+            batch_t: c,
+            cfg: &cfg,
+            gdn_n_v_heads: 32,
+            n_seqs: c,
+            seq: 0,
+            state_seq: 0,
+            spec: None,
+            spec_block: 0,
+            pk_moe: false,
+        };
+        let pack = |kernel: &'static str| -> Vec<u64> {
+            let step = KernelStep {
+                ordinal: 0,
+                kernel,
+                phase: PlanPhase::ExactQsaQkNormRopeKv,
+                layer: Some(3),
+            };
+            let mut args = KernelArgs::new();
+            pack_exact_args(&mut args, &step, &ctx, &exact, &bindings, &off, 0);
+            let n = args.count();
+            let raw = args.as_param_ptrs();
+            (0..n).map(|i| unsafe { raw[i].cast::<u64>().read_unaligned() }).collect()
+        };
+        let i8 = pack("ferrite_qknorm_rope_kv_store_exact_i8_multiseq");
+        let i4r = pack("ferrite_qknorm_rope_kv_store_exact_i4r_multiseq");
+        assert_eq!(i8.len(), 27, "27 args per the multiseq .hip signature");
+        assert_eq!(i4r.len(), 27);
+        let pages = exact.qsa_pages.max(1) as u64;
+        let nkv = cfg.n_kv_heads as u64;
+        let slots = EXACT_QSA_PAGE_SLOTS as u64;
+        let hd = cfg.head_dim as u64;
+        assert_eq!(i8[23], pages * nkv * slots * hd, "i8 pool_row (bytes)");
+        assert_eq!(i8[24], pages * nkv * slots, "i8 scale_row (f32)");
+        assert_eq!(i4r[23], pages * nkv * slots * (hd / 2), "i4r pool_row (bytes)");
+        assert_eq!(i4r[24], pages * nkv * slots * 2, "i4r scale_row (f32)");
+        // The layer pool base follows the dtype stride (arg 9 = k_pages);
+        // layer 3 -> qsa_idx 0 keeps the plane base itself.
+        assert_eq!(
+            i4r[9],
+            exact.qsa_k_pages_all.byte_offset as u64,
+            "qsa_idx 0 layer base = plane base (arena_base = 0)"
+        );
     }
 }

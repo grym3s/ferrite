@@ -1442,9 +1442,12 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     )
     .map_err(|e| format!("live backend: {e}"))?;
     let pool_pages = backend.qsa_pool_pages();
+    // Tier 3A completion: `FERRITE_QSA_KV_DTYPE=i4r` doubles the serving
+    // pool capacity (the exact tapes switch via rewrite_for_paged_qsa).
+    let kv_dtype = ferrite_kv::KvDtype::from_env();
     let mut kv_pool = ferrite_kv::PagedKvPool::new(
-        ferrite_kv::QsaKvGeometry::qwen4_35b_a3b(ferrite_kv::KvDtype::I8),
-        ferrite_kv::KvDtype::I8,
+        ferrite_kv::QsaKvGeometry::qwen4_35b_a3b(kv_dtype),
+        kv_dtype,
         pool_pages,
         64,
     );

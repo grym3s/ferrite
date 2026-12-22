@@ -773,7 +773,7 @@ fn audit_tape_with_options(
         }
         gpu_launches += 1;
         let base_kernel = if ms {
-            exact_multiseq_kernel(step.phase).expect("multiseq companion")
+            exact_multiseq_kernel(step.phase, step.kernel).expect("multiseq companion")
         } else {
             manifest_kernel_name(step.kernel)
         };
@@ -2439,12 +2439,20 @@ fn kernel_spans(
                 span("out_scales", u(4), n_v * 4),
             ]
         }
-        // ferrite_qknorm_rope_kv_store_exact_i8 (19 args — Wave 78A appended
-        // rope_theta) grid (T, 18).
-        "ferrite_qknorm_rope_kv_store_exact_i8" if a.count() == 19 => {
+        // ferrite_qknorm_rope_kv_store_exact_i8 / _i4r (19 args — Wave 78A
+        // appended rope_theta) grid (T, 18). Tier 3A completion: the i4r
+        // twin writes 128 B code rows (HEAD_DIM/2) and two f32 scales per slot.
+        "ferrite_qknorm_rope_kv_store_exact_i8" | "ferrite_qknorm_rope_kv_store_exact_i4r"
+            if a.count() == 19 =>
+        {
             let nq = a.at_u32(16) as u64;
             let nkv = a.at_u32(17) as u64;
             let pages = exact_qsa_pages_audit();
+            let (page_row, scale_row) = if kernel.ends_with("_i4r") {
+                (HEAD_DIM / 2, 8)
+            } else {
+                (HEAD_DIM, 4)
+            };
             vec![
                 span("qg_bf16", u(0), t64 * nq * 512 * 2),
                 span("k_bf16", u(1), t64 * nkv * HEAD_DIM * 2),
@@ -2455,10 +2463,10 @@ fn kernel_spans(
                 span("sin_plane", u(6), QSA_ROPE_ROWS as u64 * 32 * 4),
                 span("positions", u(7), t64 * 4),
                 span("q_out_bf16", u(8), t64 * nq * HEAD_DIM * 2),
-                span("k_pages", u(9), pages * nkv * 4 * HEAD_DIM),
-                span("k_scales", u(10), pages * nkv * 4 * 4),
-                span("v_pages", u(11), pages * nkv * 4 * HEAD_DIM),
-                span("v_scales", u(12), pages * nkv * 4 * 4),
+                span("k_pages", u(9), pages * nkv * 4 * page_row),
+                span("k_scales", u(10), pages * nkv * 4 * scale_row),
+                span("v_pages", u(11), pages * nkv * 4 * page_row),
+                span("v_scales", u(12), pages * nkv * 4 * scale_row),
                 span("slot_to_page", u(13), t64 * 4),
             ]
         }
@@ -3141,7 +3149,10 @@ fn kernel_spans(
         // (1, n_q + n_kv, n_seqs) — Wave 40A: grid (DF_BLOCK, n_q + n_kv,
         // n_seqs) in the multi-seq spec verify (tok_row = DF_BLOCK); the
         // lockstep batched decode keeps grid.x = 1 / tok_row = 1.
-        "ferrite_qknorm_rope_kv_store_exact_i8_multiseq" if a.count() == 27 => {
+        "ferrite_qknorm_rope_kv_store_exact_i8_multiseq"
+        | "ferrite_qknorm_rope_kv_store_exact_i4r_multiseq"
+            if a.count() == 27 =>
+        {
             let qg_row = a.at_u64(18);
             let kv_row = a.at_u64(19);
             let qn_row = a.at_u64(20);
