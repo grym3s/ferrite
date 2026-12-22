@@ -179,3 +179,19 @@ pub mod suffix_drafter;
 
 pub use draft_policy::{DraftPolicy, Pick as DraftPick};
 pub use suffix_drafter::SuffixDrafter;
+
+// Ferrite v0.3 Tier 2: runtime LoRA loading + hot-swap over the frozen
+// base weights — safetensors adapter parse/validate, the FWHT-128
+// side-branch math, and the hot-swap state machine + plan extension.
+pub mod lora;
+pub mod lora_apply;
+pub mod lora_runtime;
+pub mod lora_safetensors;
+
+pub use lora::{LoraAdapter, LoraError, LoraMatrix, LoraModule};
+pub use lora_apply::{
+    LoraVramFootprint, RotatedSideBranch, apply_reference, apply_side_branch,
+    precompute_side_branch, rotate_128_groups,
+};
+pub use lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
+pub use lora_safetensors::{SafetensorsFile, SafetensorsTensor, StDtype, StError};
