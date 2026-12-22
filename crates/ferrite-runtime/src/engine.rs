@@ -420,16 +420,21 @@ impl<B: ExecutionBackend> FerriteEngine<B> {
         backend: B,
     ) -> Self {
         let scheduler = ContinuousBatchScheduler::new(scheduler_config);
+        // Tier 3A completion: `FERRITE_QSA_KV_DTYPE=i4r` selects the rotated
+        // 4-bit page layout end to end (pool geometry + exact store/attn
+        // kernels); the default stays `i8`, bit-identical to before.
+        let kv_dtype = ferrite_kv::KvDtype::from_env();
         let pool = PagedKvPool::new(
-            ferrite_kv::QsaKvGeometry::qwen4_35b_a3b(ferrite_kv::KvDtype::I8),
-            ferrite_kv::KvDtype::I8,
+            ferrite_kv::QsaKvGeometry::qwen4_35b_a3b(kv_dtype),
+            kv_dtype,
             config.kv_pages,
             config.ring_capacity,
         );
         let prefix_cache = HybridPrefixCache::new(config.prefix_cache_nodes);
         let max_draft = cfg.dflash2_layers.max(1);
         let window = DFlash2AdaptiveWindow::new(max_draft);
-        let plan = DecodeGraphPlan::compile(&cfg, 1, false);
+        let mut plan = DecodeGraphPlan::compile(&cfg, 1, false);
+        plan.apply_kv_dtype(kv_dtype);
         let mask = GrammarMask::new(cfg.vocab_size);
         let ple_vec = vec![0.0f32; 320];
         Self {

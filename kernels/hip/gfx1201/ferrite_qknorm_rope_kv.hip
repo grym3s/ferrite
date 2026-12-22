@@ -704,3 +704,259 @@ void ferrite_qknorm_rope_kv_store_exact_i8_multiseq(
         if (lane == 0u) v_scales[scale_off + kv_base] = scale;
     }
 }
+
+// ============================================================================
+// Tier 3A completion — EXACT fused QK-norm + partial NeoX RoPE + paged i4r
+// (rotated 4-bit) KV store, single (19 args) and grid.z multiseq (27 args).
+//
+// Identical argument contract to ferrite_qknorm_rope_kv_store_exact_i8 /
+// ..._exact_i8_multiseq (the page pointers carry u8 codes, the scale planes
+// carry two f32 per slot), so the exact packer dispatches both dtypes from
+// the same branch. The Q path and the K norm+RoPE chain are the exact i8
+// twins VERBATIM; only the quantize+store step changes to the legacy
+// ferrite_qknorm_rope_kv_store_i4r recipe (FWHT-128 per 128-half, per-half
+// amax midrise codes at amax/14, nibble-packed 128-B code rows, two f32
+// scales per slot) — bit-identical to the legacy i4r store so the Tier 3A
+// i4r attention read kernels decode exactly these pages.
+// ============================================================================
+namespace {
+
+// FWHT-128 + per-half amax midrise 4-bit pack of one 256-dim row into a
+// 128-B paged code row; writes the two half scales when lane == 0.
+__device__ __forceinline__ void ferrite_kv_i4r_quant_store(
+    uint8_t* __restrict__ dst,             // one 128-B packed code row
+    float* __restrict__ scales,            // [2] f32 (low half, high half)
+    float& x0, float& x1, float& x2, float& x3,
+    float& x4, float& x5, float& x6, float& x7,
+    uint32_t lane
+) {
+    ferrite_fwht128_wave32(x0, x1, x2, x3);
+    ferrite_fwht128_wave32(x4, x5, x6, x7);
+    const float amax_lo = wave32_reduce_max(
+        fmaxf(fmaxf(fabsf(x0), fabsf(x1)), fmaxf(fabsf(x2), fabsf(x3))));
+    const float amax_hi = wave32_reduce_max(
+        fmaxf(fmaxf(fabsf(x4), fabsf(x5)), fmaxf(fabsf(x6), fabsf(x7))));
+    const float inv_lo = 7.0f / fmaxf(amax_lo, 1e-12f);
+    const float inv_hi = 7.0f / fmaxf(amax_hi, 1e-12f);
+    const int32_t c0 = __float2int_rn(x0 * inv_lo), c1 = __float2int_rn(x1 * inv_lo);
+    const int32_t c2 = __float2int_rn(x2 * inv_lo), c3 = __float2int_rn(x3 * inv_lo);
+    const int32_t c4 = __float2int_rn(x4 * inv_hi), c5 = __float2int_rn(x5 * inv_hi);
+    const int32_t c6 = __float2int_rn(x6 * inv_hi), c7 = __float2int_rn(x7 * inv_hi);
+    dst[lane * 2u + 0u] = static_cast<uint8_t>((static_cast<uint32_t>(c0) & 0xFu) | ((static_cast<uint32_t>(c1) & 0xFu) << 4));
+    dst[lane * 2u + 1u] = static_cast<uint8_t>((static_cast<uint32_t>(c2) & 0xFu) | ((static_cast<uint32_t>(c3) & 0xFu) << 4));
+    dst[64u + lane * 2u + 0u] = static_cast<uint8_t>((static_cast<uint32_t>(c4) & 0xFu) | ((static_cast<uint32_t>(c5) & 0xFu) << 4));
+    dst[64u + lane * 2u + 1u] = static_cast<uint8_t>((static_cast<uint32_t>(c6) & 0xFu) | ((static_cast<uint32_t>(c7) & 0xFu) << 4));
+    if (lane == 0u) {
+        scales[0u] = fmaxf(amax_lo, 1e-12f) / 7.0f;
+        scales[1u] = fmaxf(amax_hi, 1e-12f) / 7.0f;
+    }
+}
+
+} // namespace
+
+extern "C" __global__ __launch_bounds__(256)
+void ferrite_qknorm_rope_kv_store_exact_i4r(
+    const uint16_t* __restrict__ qg_bf16,     // [T, n_q_heads, 512] interleaved q|gate
+    const uint16_t* __restrict__ k_bf16,      // [T, n_kv_heads, 256]
+    const uint16_t* __restrict__ v_bf16,      // [T, n_kv_heads, 256]
+    const float* __restrict__ q_w_f32,        // [256] Q gain (bf16 decoded)
+    const float* __restrict__ k_w_f32,        // [256] K gain (bf16 decoded)
+    const float* __restrict__ cos_plane,      // [n_positions, 32]
+    const float* __restrict__ sin_plane,      // [n_positions, 32]
+    const uint32_t* __restrict__ positions,   // [T]
+    uint16_t* __restrict__ q_out_bf16,        // [T, n_q_heads, 256] normed + rotated
+    uint8_t* __restrict__ k_pages_i4r,        // [n_pages, n_kv_heads, 4, 128] packed u4 codes
+    float* __restrict__ k_scales,             // [n_pages, n_kv_heads, 4, 2] one f32 per 128 half
+    uint8_t* __restrict__ v_pages_i4r,        // [n_pages, n_kv_heads, 4, 128]
+    float* __restrict__ v_scales,             // [n_pages, n_kv_heads, 4, 2]
+    const uint32_t* __restrict__ slot_to_page,// [T] token -> page id
+    float wadd,
+    float eps,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    float rope_theta
+) {
+    const uint32_t tok = blockIdx.x;
+    const uint32_t task = blockIdx.y;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t page = __builtin_amdgcn_readfirstlane(slot_to_page[tok]);
+    // The page slot follows the POSITION, not the launch row (as the i8 twin).
+    const uint32_t pos = __builtin_amdgcn_readfirstlane(positions[tok]);
+    const uint32_t slot = pos & 3u;
+
+    if (task < n_q_heads) {
+        // Interleaved q|gate: q is the FIRST half of each head's 512 columns.
+        const uint64_t base = (static_cast<uint64_t>(tok) * n_q_heads + task) * 512u + lane * 4u;
+        float x0 = ferrite_bf16_to_f32(qg_bf16[base + 0u]);
+        float x1 = ferrite_bf16_to_f32(qg_bf16[base + 1u]);
+        float x2 = ferrite_bf16_to_f32(qg_bf16[base + 2u]);
+        float x3 = ferrite_bf16_to_f32(qg_bf16[base + 3u]);
+        float x4 = ferrite_bf16_to_f32(qg_bf16[base + 128u + 0u]);
+        float x5 = ferrite_bf16_to_f32(qg_bf16[base + 128u + 1u]);
+        float x6 = ferrite_bf16_to_f32(qg_bf16[base + 128u + 2u]);
+        float x7 = ferrite_bf16_to_f32(qg_bf16[base + 128u + 3u]);
+
+        ferrite_qk_norm_rope_exact(x0, x1, x2, x3, x4, x5, x6, x7, q_w_f32, wadd,
+                               cos_plane, sin_plane, rope_theta, pos, eps);
+
+        const uint64_t ob = (static_cast<uint64_t>(tok) * n_q_heads + task) * 256u + lane * 4u;
+        q_out_bf16[ob + 0u] = ferrite_f32_to_bf16(x0);
+        q_out_bf16[ob + 1u] = ferrite_f32_to_bf16(x1);
+        q_out_bf16[ob + 2u] = ferrite_f32_to_bf16(x2);
+        q_out_bf16[ob + 3u] = ferrite_f32_to_bf16(x3);
+        q_out_bf16[ob + 128u + 0u] = ferrite_f32_to_bf16(x4);
+        q_out_bf16[ob + 128u + 1u] = ferrite_f32_to_bf16(x5);
+        q_out_bf16[ob + 128u + 2u] = ferrite_f32_to_bf16(x6);
+        q_out_bf16[ob + 128u + 3u] = ferrite_f32_to_bf16(x7);
+        return;
+    }
+
+    const uint32_t kvh = task - n_q_heads;
+    const uint64_t kv_base = (static_cast<uint64_t>(page) * n_kv_heads + kvh) * 4u + slot;
+    const uint64_t src_base = (static_cast<uint64_t>(tok) * n_kv_heads + kvh) * 256u + lane * 4u;
+
+    // K: norm + rope (exact i8 twin verbatim), then FWHT-128 + 4-bit pack.
+    {
+        float x0 = ferrite_bf16_to_f32(k_bf16[src_base + 0u]);
+        float x1 = ferrite_bf16_to_f32(k_bf16[src_base + 1u]);
+        float x2 = ferrite_bf16_to_f32(k_bf16[src_base + 2u]);
+        float x3 = ferrite_bf16_to_f32(k_bf16[src_base + 3u]);
+        float x4 = ferrite_bf16_to_f32(k_bf16[src_base + 128u + 0u]);
+        float x5 = ferrite_bf16_to_f32(k_bf16[src_base + 128u + 1u]);
+        float x6 = ferrite_bf16_to_f32(k_bf16[src_base + 128u + 2u]);
+        float x7 = ferrite_bf16_to_f32(k_bf16[src_base + 128u + 3u]);
+
+        ferrite_qk_norm_rope_exact(x0, x1, x2, x3, x4, x5, x6, x7, k_w_f32, wadd,
+                               cos_plane, sin_plane, rope_theta, pos, eps);
+
+        ferrite_kv_i4r_quant_store(k_pages_i4r + kv_base * 128u, k_scales + kv_base * 2u,
+                                   x0, x1, x2, x3, x4, x5, x6, x7, lane);
+    }
+
+    // V: no norm, no rope (the model rotates K only) -- FWHT-128 + 4-bit pack.
+    {
+        float x0 = ferrite_bf16_to_f32(v_bf16[src_base + 0u]);
+        float x1 = ferrite_bf16_to_f32(v_bf16[src_base + 1u]);
+        float x2 = ferrite_bf16_to_f32(v_bf16[src_base + 2u]);
+        float x3 = ferrite_bf16_to_f32(v_bf16[src_base + 3u]);
+        float x4 = ferrite_bf16_to_f32(v_bf16[src_base + 128u + 0u]);
+        float x5 = ferrite_bf16_to_f32(v_bf16[src_base + 128u + 1u]);
+        float x6 = ferrite_bf16_to_f32(v_bf16[src_base + 128u + 2u]);
+        float x7 = ferrite_bf16_to_f32(v_bf16[src_base + 128u + 3u]);
+
+        ferrite_kv_i4r_quant_store(v_pages_i4r + kv_base * 128u, v_scales + kv_base * 2u,
+                                   x0, x1, x2, x3, x4, x5, x6, x7, lane);
+    }
+}
+
+extern "C" __global__ __launch_bounds__(256)
+void ferrite_qknorm_rope_kv_store_exact_i4r_multiseq(
+    const uint16_t* __restrict__ qg_bf16,      // base; seq row pitch qg_row
+    const uint16_t* __restrict__ k_bf16,       // base; seq row pitch kv_row
+    const uint16_t* __restrict__ v_bf16,       // base; seq row pitch kv_row
+    const float* __restrict__ q_w_f32,         // [256] Q gain (bf16 decoded)
+    const float* __restrict__ k_w_f32,         // [256] K gain (bf16 decoded)
+    const float* __restrict__ cos_plane,       // [n_positions, 32]
+    const float* __restrict__ sin_plane,       // [n_positions, 32]
+    const uint32_t* __restrict__ positions,    // base; seq index seq * pos_row
+    uint16_t* __restrict__ q_out_bf16,         // base; seq row pitch qn_row
+    uint8_t* __restrict__ k_pages_i4r,         // LAYER base; seq slot += seq * pool_row BYTES
+    float* __restrict__ k_scales,              // LAYER base; seq slot += seq * scale_row f32
+    uint8_t* __restrict__ v_pages_i4r,         // LAYER base; seq slot += seq * pool_row BYTES
+    float* __restrict__ v_scales,              // LAYER base; seq slot += seq * scale_row f32
+    const uint32_t* __restrict__ slot_to_page, // base; seq index seq * s2p_row
+    float wadd,
+    float eps,
+    uint32_t n_q_heads,
+    uint32_t n_kv_heads,
+    uint64_t qg_row,
+    uint64_t kv_row,
+    uint64_t qn_row,
+    uint64_t pos_row,
+    uint64_t s2p_row,
+    uint64_t pool_row,                         // BYTES per (layer, seq) i4r page pool
+    uint64_t scale_row,                        // f32 ELEMENTS per (layer, seq) scale pool
+    uint64_t tok_row,
+    float rope_theta
+) {
+    const uint32_t task = blockIdx.y;
+    const uint32_t seq = blockIdx.z;
+    const uint32_t tok = blockIdx.x;
+    const uint32_t row = seq * tok_row + tok;
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t pos = __builtin_amdgcn_readfirstlane(positions[row * pos_row]);
+    const uint32_t page = __builtin_amdgcn_readfirstlane(slot_to_page[row * s2p_row]);
+    // The page slot follows the POSITION, not the launch row (as the twin).
+    const uint32_t slot = pos & 3u;
+
+    if (task < n_q_heads) {
+        // Interleaved q|gate: q is the FIRST half of each head's 512 columns.
+        const uint64_t base = static_cast<uint64_t>(row) * qg_row
+            + static_cast<uint64_t>(task) * 512u + lane * 4u;
+        float x0 = ferrite_bf16_to_f32(qg_bf16[base + 0u]);
+        float x1 = ferrite_bf16_to_f32(qg_bf16[base + 1u]);
+        float x2 = ferrite_bf16_to_f32(qg_bf16[base + 2u]);
+        float x3 = ferrite_bf16_to_f32(qg_bf16[base + 3u]);
+        float x4 = ferrite_bf16_to_f32(qg_bf16[base + 128u + 0u]);
+        float x5 = ferrite_bf16_to_f32(qg_bf16[base + 128u + 1u]);
+        float x6 = ferrite_bf16_to_f32(qg_bf16[base + 128u + 2u]);
+        float x7 = ferrite_bf16_to_f32(qg_bf16[base + 128u + 3u]);
+
+        ferrite_qk_norm_rope_exact(x0, x1, x2, x3, x4, x5, x6, x7, q_w_f32, wadd,
+                               cos_plane, sin_plane, rope_theta, pos, eps);
+
+        const uint64_t ob = static_cast<uint64_t>(row) * qn_row
+            + static_cast<uint64_t>(task) * 256u + lane * 4u;
+        q_out_bf16[ob + 0u] = ferrite_f32_to_bf16(x0);
+        q_out_bf16[ob + 1u] = ferrite_f32_to_bf16(x1);
+        q_out_bf16[ob + 2u] = ferrite_f32_to_bf16(x2);
+        q_out_bf16[ob + 3u] = ferrite_f32_to_bf16(x3);
+        q_out_bf16[ob + 128u + 0u] = ferrite_f32_to_bf16(x4);
+        q_out_bf16[ob + 128u + 1u] = ferrite_f32_to_bf16(x5);
+        q_out_bf16[ob + 128u + 2u] = ferrite_f32_to_bf16(x6);
+        q_out_bf16[ob + 128u + 3u] = ferrite_f32_to_bf16(x7);
+        return;
+    }
+
+    const uint32_t kvh = task - n_q_heads;
+    const uint64_t kv_base = (static_cast<uint64_t>(page) * n_kv_heads + kvh) * 4u + slot;
+    const uint64_t src_base = static_cast<uint64_t>(row) * kv_row
+        + static_cast<uint64_t>(kvh) * 256u + lane * 4u;
+    const uint64_t page_off = seq * pool_row;
+    const uint64_t scale_off = seq * scale_row;
+
+    // K: norm + rope (exact i8 multiseq twin verbatim), then 4-bit pack.
+    {
+        float x0 = ferrite_bf16_to_f32(k_bf16[src_base + 0u]);
+        float x1 = ferrite_bf16_to_f32(k_bf16[src_base + 1u]);
+        float x2 = ferrite_bf16_to_f32(k_bf16[src_base + 2u]);
+        float x3 = ferrite_bf16_to_f32(k_bf16[src_base + 3u]);
+        float x4 = ferrite_bf16_to_f32(k_bf16[src_base + 128u + 0u]);
+        float x5 = ferrite_bf16_to_f32(k_bf16[src_base + 128u + 1u]);
+        float x6 = ferrite_bf16_to_f32(k_bf16[src_base + 128u + 2u]);
+        float x7 = ferrite_bf16_to_f32(k_bf16[src_base + 128u + 3u]);
+
+        ferrite_qk_norm_rope_exact(x0, x1, x2, x3, x4, x5, x6, x7, k_w_f32, wadd,
+                               cos_plane, sin_plane, rope_theta, pos, eps);
+
+        ferrite_kv_i4r_quant_store(k_pages_i4r + page_off + kv_base * 128u,
+                                   k_scales + scale_off + kv_base * 2u,
+                                   x0, x1, x2, x3, x4, x5, x6, x7, lane);
+    }
+
+    // V: no norm, no rope (the model rotates K only) -- FWHT-128 + 4-bit pack.
+    {
+        float x0 = ferrite_bf16_to_f32(v_bf16[src_base + 0u]);
+        float x1 = ferrite_bf16_to_f32(v_bf16[src_base + 1u]);
+        float x2 = ferrite_bf16_to_f32(v_bf16[src_base + 2u]);
+        float x3 = ferrite_bf16_to_f32(v_bf16[src_base + 3u]);
+        float x4 = ferrite_bf16_to_f32(v_bf16[src_base + 128u + 0u]);
+        float x5 = ferrite_bf16_to_f32(v_bf16[src_base + 128u + 1u]);
+        float x6 = ferrite_bf16_to_f32(v_bf16[src_base + 128u + 2u]);
+        float x7 = ferrite_bf16_to_f32(v_bf16[src_base + 128u + 3u]);
+
+        ferrite_kv_i4r_quant_store(v_pages_i4r + page_off + kv_base * 128u,
+                                   v_scales + scale_off + kv_base * 2u,
+                                   x0, x1, x2, x3, x4, x5, x6, x7, lane);
+    }
+}

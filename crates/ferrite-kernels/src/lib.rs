@@ -260,6 +260,11 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_qknorm_rope_kv_store_i4r",
             "ferrite_qknorm_rope_kv_store_exact_i8",
             "ferrite_qknorm_rope_kv_store_exact_i8_multiseq",
+            // Tier 3A completion — exact i4r (rotated 4-bit) KV store twins
+            // for the FERRITE_QSA_KV_DTYPE=i4r serving path (same launch
+            // contracts as the i8 twins, zero-spill).
+            "ferrite_qknorm_rope_kv_store_exact_i4r",
+            "ferrite_qknorm_rope_kv_store_exact_i4r_multiseq",
         ],
     },
     KernelBundleSpec {

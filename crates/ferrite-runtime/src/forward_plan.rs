@@ -2031,6 +2031,34 @@ impl DecodeGraphPlan {
         spec_mode: bool,
     ) {
         rewrite_plan_for_paged_qsa(self, active_c, tok_per_seq, spec_mode);
+        // Tier 3A completion: the live paged serving tapes honor
+        // `FERRITE_QSA_KV_DTYPE` (default `i8` — no-op, bit-identical).
+        self.apply_kv_dtype(ferrite_kv::KvDtype::from_env());
+    }
+
+    /// Tier 3A completion — switch this exact-trunk plan to the `i4r`
+    /// (rotated 4-bit) KV page layout end to end: the exact QK-norm/KV
+    /// store emits i4r pages and the exact QSA attention reads them back.
+    /// `KvDtype::I8` leaves the plan untouched (bit-identical default).
+    /// The Wave 97 paged twins stay i8-only: any paged i8 attention name
+    /// collapses back to the serial i4r kernel (dispatch may still select
+    /// the 4-wave i4r split-KV twin via `FERRITE_QSA_SPLITKV4=1`).
+    pub fn apply_kv_dtype(&mut self, dtype: ferrite_kv::KvDtype) {
+        if dtype != ferrite_kv::KvDtype::I4R {
+            return;
+        }
+        for s in &mut self.steps {
+            s.kernel = match s.kernel {
+                "ferrite_qknorm_rope_kv_store_exact_i8" => {
+                    "ferrite_qknorm_rope_kv_store_exact_i4r"
+                }
+                "ferrite_attn_qsa_exact_i8"
+                | "ferrite_w79c_attn_qsa_exact_i8_splitkv4"
+                | "ferrite_w97_attn_qsa_exact_i8_paged"
+                | "ferrite_w97_attn_qsa_splitkv4_i8_paged" => "ferrite_attn_qsa_exact_i4r",
+                other => other,
+            };
+        }
     }
 
     /// Wave 97 / v0.2 — build a speculative exact-trunk tape for `active_c`
@@ -4612,5 +4640,78 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Tier 3A completion — the KV dtype switch rewrites the exact store and
+    /// attention kernels end to end; `KvDtype::I8` stays a no-op so the
+    /// default path is bit-identical to before the switch existed.
+    #[test]
+    fn apply_kv_dtype_switches_exact_store_and_attention() {
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        let mut plan = DecodeGraphPlan::build_exact_trunk(&cfg, 1);
+        let store_i8 = plan
+            .steps
+            .iter()
+            .filter(|s| s.kernel == "ferrite_qknorm_rope_kv_store_exact_i8")
+            .count();
+        let attn_i8 = plan
+            .steps
+            .iter()
+            .filter(|s| s.kernel == "ferrite_attn_qsa_exact_i8")
+            .count();
+        assert!(
+            store_i8 > 0 && attn_i8 > 0,
+            "the default exact trunk stores and reads i8 pages"
+        );
+
+        // i8 default: untouched.
+        plan.apply_kv_dtype(ferrite_kv::KvDtype::I8);
+        assert_eq!(
+            plan.steps
+                .iter()
+                .filter(|s| s.kernel == "ferrite_qknorm_rope_kv_store_exact_i8")
+                .count(),
+            store_i8
+        );
+
+        // i4r: every exact store emits i4r pages and every exact attention
+        // reads them back; no i8 exact page kernel remains.
+        plan.apply_kv_dtype(ferrite_kv::KvDtype::I4R);
+        assert_eq!(
+            plan.steps
+                .iter()
+                .filter(|s| s.kernel == "ferrite_qknorm_rope_kv_store_exact_i8")
+                .count(),
+            0
+        );
+        assert_eq!(
+            plan.steps
+                .iter()
+                .filter(|s| s.kernel == "ferrite_attn_qsa_exact_i8")
+                .count(),
+            0
+        );
+        assert_eq!(
+            plan.steps
+                .iter()
+                .filter(|s| s.kernel == "ferrite_qknorm_rope_kv_store_exact_i4r")
+                .count(),
+            store_i8
+        );
+        assert_eq!(
+            plan.steps
+                .iter()
+                .filter(|s| s.kernel == "ferrite_attn_qsa_exact_i4r")
+                .count(),
+            attn_i8
+        );
+    }
+
+    /// Tier 3A completion — `FERRITE_QSA_KV_DTYPE` defaults to the i8 path.
+    #[test]
+    fn kv_dtype_from_env_defaults_to_i8() {
+        // No test in this workspace sets the variable, so the unset default
+        // is observable here without racing the env.
+        assert_eq!(ferrite_kv::KvDtype::from_env(), ferrite_kv::KvDtype::I8);
     }
 }

@@ -359,4 +359,84 @@ mod tests {
         assert_eq!(p4.layout().bytes_per_page, 23_360);
         assert!((p8.layout().bytes_per_page as f64 / p4.layout().bytes_per_page as f64) >= 1.876);
     }
+
+    #[test]
+    fn i4r_page_plane_write_read_matches_attention_reference() {
+        // Store -> pages -> exact attention read at the byte-layout level:
+        // write the code/scale planes exactly like the exact i4r store
+        // (kv_base = (page * n_kv_heads + kvh) * 4 + slot; codes at
+        // kv_base * 128 B, scales at kv_base * 2 f32), read the slots back
+        // from the planes, and attend. The result must equal attending the
+        // encoded slots directly (what the read kernel decodes).
+        let kv = rng(41, 12 * 256);
+        let q: [f32; 256] = rng(42, 256).try_into().unwrap();
+        let attn_scale = 0.0625f32;
+        let rows = 9usize; // 3 pages of 4 slots, one KV head
+        let pages = rows.div_ceil(4);
+        let mut k_codes = vec![0u8; pages * 4 * CODE_BYTES];
+        let mut v_codes = vec![0u8; pages * 4 * CODE_BYTES];
+        let mut k_scales = vec![0f32; pages * 4 * SCALES_PER_SLOT];
+        let mut v_scales = vec![0f32; pages * 4 * SCALES_PER_SLOT];
+        let mut direct: Vec<(usize, [I4rSlot; 4], [I4rSlot; 4])> = Vec::new();
+        for p in 0..pages {
+            let ks: [I4rSlot; 4] = std::array::from_fn(|s| encode_i4r(&slice256(&kv, p * 4 + s)));
+            let vs: [I4rSlot; 4] = std::array::from_fn(|s| {
+                let slot = encode_i4r(&slice256(&kv, p * 4 + s));
+                slot
+            });
+            for s in 0..4 {
+                let kv_base = p * 4 + s; // (page * 1 + 0) * 4 + slot
+                k_codes[kv_base * CODE_BYTES..kv_base * CODE_BYTES + CODE_BYTES]
+                    .copy_from_slice(&ks[s].codes);
+                k_scales[kv_base * SCALES_PER_SLOT..kv_base * SCALES_PER_SLOT + SCALES_PER_SLOT]
+                    .copy_from_slice(&ks[s].scale);
+                v_codes[kv_base * CODE_BYTES..kv_base * CODE_BYTES + CODE_BYTES]
+                    .copy_from_slice(&vs[s].codes);
+                v_scales[kv_base * SCALES_PER_SLOT..kv_base * SCALES_PER_SLOT + SCALES_PER_SLOT]
+                    .copy_from_slice(&vs[s].scale);
+            }
+            direct.push((p, ks, vs));
+        }
+        // Read back from the byte planes (index arithmetic of the kernels).
+        let mut read: Vec<(usize, [I4rSlot; 4], [I4rSlot; 4])> = Vec::new();
+        for p in 0..pages {
+            let ks: [I4rSlot; 4] = std::array::from_fn(|s| {
+                let kv_base = p * 4 + s;
+                I4rSlot {
+                    codes: k_codes[kv_base * CODE_BYTES..kv_base * CODE_BYTES + CODE_BYTES]
+                        .try_into()
+                        .unwrap(),
+                    scale: k_scales[kv_base * SCALES_PER_SLOT
+                        ..kv_base * SCALES_PER_SLOT + SCALES_PER_SLOT]
+                        .try_into()
+                        .unwrap(),
+                }
+            });
+            let vs: [I4rSlot; 4] = std::array::from_fn(|s| {
+                let kv_base = p * 4 + s;
+                I4rSlot {
+                    codes: v_codes[kv_base * CODE_BYTES..kv_base * CODE_BYTES + CODE_BYTES]
+                        .try_into()
+                        .unwrap(),
+                    scale: v_scales[kv_base * SCALES_PER_SLOT
+                        ..kv_base * SCALES_PER_SLOT + SCALES_PER_SLOT]
+                        .try_into()
+                        .unwrap(),
+                }
+            });
+            read.push((p, ks, vs));
+        }
+        let pos_q = rows - 1;
+        let (mut o_direct, l_direct) = attn_i4r_reference(&q, attn_scale, pos_q, &direct);
+        let (mut o_plane, l_plane) = attn_i4r_reference(&q, attn_scale, pos_q, &read);
+        for v in o_direct.iter_mut() {
+            *v /= l_direct;
+        }
+        for v in o_plane.iter_mut() {
+            *v /= l_plane;
+        }
+        for d in 0..256 {
+            assert_eq!(o_direct[d].to_bits(), o_plane[d].to_bits(), "dim {d}");
+        }
+    }
 }

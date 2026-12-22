@@ -14,6 +14,16 @@ pub enum KvDtype {
 }
 
 impl KvDtype {
+    /// Serving KV dtype selected by `FERRITE_QSA_KV_DTYPE` (`i4r` opts into
+    /// the rotated 4-bit page layout end to end; anything else, including
+    /// unset, keeps the `i8` default).
+    pub fn from_env() -> Self {
+        match std::env::var("FERRITE_QSA_KV_DTYPE").ok().as_deref() {
+            Some("i4r") => Self::I4R,
+            _ => Self::I8,
+        }
+    }
+
     /// Exact bytes per token per KV head per layer (K + V combined).
     pub const fn row_bytes_per_head(self, head_dim: usize) -> usize {
         match self {
