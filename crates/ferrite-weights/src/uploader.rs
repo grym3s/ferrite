@@ -87,7 +87,7 @@ impl WeightUploadPlan {
             let e = rad.entry_raw(idx);
             let name = rad.get_str(e.name);
             let tier = rad.classify_tier(name, e.layer, n_layers);
-            if tier == MappingTier::SkippedMtpUnderDflash2 {
+            if matches!(tier, MappingTier::SkippedMtpUnderDflash2 | MappingTier::VisionMmap) {
                 continue;
             }
             let class = if name.contains("dflash") {

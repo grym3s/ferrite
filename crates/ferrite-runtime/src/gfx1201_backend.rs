@@ -2408,6 +2408,21 @@ fn dense_proj_rows_per_block(kernel: &str) -> c_uint {
     }
 }
 
+/// True when `kernel` is a direct `EncodingKind::AffineI8Bf16` dense projection
+/// (reads `norm_i8` + `norm_scales` + `w_i8` + `w_scales_bf16`, writes BF16).
+fn is_affine_i8_dense_proj_kernel(kernel: &str) -> bool {
+    matches!(
+        kernel,
+        "ferrite_dense_i8_proj_bf16"
+            | "ferrite_dense_i8_proj_bf16_batched"
+            | "ferrite_dense_i8_proj_bf16_batched_scalar"
+            | "ferrite_w81_dense_i8_proj_bf16_t64"
+            | "ferrite_w83_dense_i8_proj_bf16_t128"
+            | "ferrite_w88_dense_i8_proj_bf16_t128"
+            | "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
+    )
+}
+
 /// Output rows per workgroup for TrellisU5 `ssm_inz` / `attn_qg` projections.
 fn trellis_u5_rows_per_block(kernel: &str) -> u64 {
     match kernel {
@@ -2622,6 +2637,9 @@ pub(crate) fn exact_dispatch_geometry(
         PlanPhase::ExactGdnInProj => {
             if step.kernel == "ferrite_w83_trellis_u5_decode_i8" {
                 [(off.qkv_width / 128) as c_uint, (off.hidden / 128) as c_uint, 1]
+            } else if is_affine_i8_dense_proj_kernel(step.kernel) {
+                let d = dense_proj_rows_per_block(step.kernel) as u64;
+                [((off.qkv_width + d - 1) / d) as c_uint, slots, 1]
             } else {
                 let per_blk = trellis_u5_rows_per_block(step.kernel);
                 [(off.qkv_width / per_blk) as c_uint, slots, 1]
@@ -2725,6 +2743,9 @@ pub(crate) fn exact_dispatch_geometry(
         PlanPhase::ExactQsaQgProj => {
             if step.kernel == "ferrite_w83_trellis_u5_decode_i8" {
                 [(off.qsa_qg_width / 128) as c_uint, (off.hidden / 128) as c_uint, 1]
+            } else if is_affine_i8_dense_proj_kernel(step.kernel) {
+                let d = dense_proj_rows_per_block(step.kernel) as u64;
+                [((off.qsa_qg_width + d - 1) / d) as c_uint, slots, 1]
             } else {
                 let per_blk = trellis_u5_rows_per_block(step.kernel);
                 [(off.qsa_qg_width / per_blk) as c_uint, slots, 1]
@@ -6418,6 +6439,7 @@ impl Gfx1201LiveBackend {
     /// `new_with_bindings` stay valid — only the address table changes.
     pub fn set_bindings(&mut self, bindings: ModelWeightBindings) {
         self.bindings = Some(bindings);
+        self.invalidate_exact_caches();
     }
 
     /// Wave 17 Slice B: byte offset inside the arena where the repacked
@@ -6674,10 +6696,17 @@ impl Gfx1201LiveBackend {
         self.prestaged_ctrl_snapshot = None;
     }
 
-    const fn w92_plan_options(&self) -> ForwardPlanOptions {
+    fn w92_plan_options(&self) -> ForwardPlanOptions {
+        let (gdn_in_proj_affine_i8, qsa_qg_proj_affine_i8) = self
+            .bindings
+            .as_ref()
+            .map(|b| (b.gdn_in_proj_affine_i8, b.qsa_qg_proj_affine_i8))
+            .unwrap_or((false, false));
         ForwardPlanOptions {
             use_w92_pk_moe_lowt: self.w92_pk_moe_lowt,
             use_w92_moe_prefetch: self.w92_moe_prefetch,
+            gdn_in_proj_affine_i8,
+            qsa_qg_proj_affine_i8,
         }
     }
 

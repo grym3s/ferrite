@@ -83,7 +83,7 @@ use ferrite_hal::arena::{VramArenaPlanner, VramSlice};
 use ferrite_hal::hsa_aql::VramArena;
 use ferrite_hal::HalError;
 use ferrite_weights::{
-    compute_plane_offsets, DevicePlaneLayout, MappingTier, RadContainer, VRAM_ALIGN,
+    compute_plane_offsets, DevicePlaneLayout, EncodingKind, MappingTier, RadContainer, VRAM_ALIGN,
     WeightPlacement, WeightUploadPlan,
 };
 
@@ -578,6 +578,16 @@ pub struct ModelWeightBindings {
     /// [`ModelWeightBindings::from_upload_plan_with_rad`]; empty for the
     /// plan-only route, where callers keep their legacy fallback.
     pub scale_addrs: HashMap<u64, u64>,
+    /// Per-tensor `.rad` encoding kind keyed by codes device address
+    /// (populated by [`ModelWeightBindings::from_upload_plan_with_rad`]; empty
+    /// on the plan-only CPU test route).
+    pub encoding_kinds: HashMap<u64, EncodingKind>,
+    /// True when GDN input projections (`blk.*.ssm_inz.weight`) are stored as
+    /// `EncodingKind::AffineI8Bf16` instead of `EncodingKind::TrellisU5`.
+    pub gdn_in_proj_affine_i8: bool,
+    /// True when QSA query/gate projections (`blk.*.attn_qg.weight`) are stored
+    /// as `EncodingKind::AffineI8Bf16` instead of `EncodingKind::TrellisU5`.
+    pub qsa_qg_proj_affine_i8: bool,
     /// Wave 17 Slice B — total 256 B-aligned VRAM bytes of the REPACKED
     /// device streams (the `compute_device_layout` span). For
     /// [`ModelWeightBindings::from_upload_plan`] this equals the plan's
@@ -642,8 +652,9 @@ impl ModelWeightBindings {
         }
         let mut b = Self::resolve_impl(plan, vram_base, n_layers, Some(&device_layout))?;
         for e in &entries {
+            let codes_addr = vram_base + e.device_offset + e.layout.codes_offset;
+            b.encoding_kinds.insert(codes_addr, e.layout.encoding_kind);
             if let Some(so) = e.layout.scales_offset {
-                let codes_addr = vram_base + e.device_offset + e.layout.codes_offset;
                 let scales_addr = vram_base + e.device_offset + so;
                 if scales_addr + e.layout.scales_bytes > vram_base + e.device_offset + e.layout.device_bytes {
                     return Err(BindingsError::Invariant(format!(
@@ -654,9 +665,117 @@ impl ModelWeightBindings {
                 b.scale_addrs.insert(codes_addr, scales_addr);
             }
         }
+        let (gdn_i8, qsa_i8) = b.validate_and_resolve_trunk_encodings()?;
+        b.gdn_in_proj_affine_i8 = gdn_i8;
+        b.qsa_qg_proj_affine_i8 = qsa_i8;
         b.total_repacked_vram_bytes = total;
         b.device_layout = device_layout;
         Ok(b)
+    }
+
+    /// Look up the `.rad` encoding kind bound to `codes_addr`.
+    pub fn encoding_kind_for(&self, codes_addr: u64) -> Option<EncodingKind> {
+        self.encoding_kinds.get(&codes_addr).copied()
+    }
+
+    /// Fail-closed validation of trunk weight encodings and resolution of
+    /// `(gdn_in_proj_affine_i8, qsa_qg_proj_affine_i8)`.
+    ///
+    /// Rejects mixed or unsupported encodings at load time instead of allowing
+    /// the wrong kernel to run silently on mismatched weights.
+    pub fn validate_and_resolve_trunk_encodings(&self) -> Result<(bool, bool), BindingsError> {
+        if self.encoding_kinds.is_empty() {
+            return Ok((false, false));
+        }
+        let mut gdn_kind: Option<EncodingKind> = None;
+        let mut qsa_kind: Option<EncodingKind> = None;
+
+        let check_affine_i8 = |addr: u64, label: &str, layer: usize| -> Result<(), BindingsError> {
+            if let Some(kind) = self.encoding_kind_for(addr)
+                && kind != EncodingKind::AffineI8Bf16
+            {
+                return Err(BindingsError::Invariant(format!(
+                    "layer {layer} {label}: expected AffineI8Bf16 encoding, found {kind:?}"
+                )));
+            }
+            Ok(())
+        };
+
+        for (l, layer) in self.layers.iter().enumerate() {
+            if let Some(g) = layer.gdn {
+                let kind = self.encoding_kind_for(g.ssm_inz).ok_or_else(|| {
+                    BindingsError::Invariant(format!("layer {l} ssm_inz: missing encoding metadata"))
+                })?;
+                if !matches!(kind, EncodingKind::TrellisU5 | EncodingKind::AffineI8Bf16) {
+                    return Err(BindingsError::Invariant(format!(
+                        "layer {l} ssm_inz: unsupported encoding {kind:?} (expected TrellisU5 or AffineI8Bf16)"
+                    )));
+                }
+                if let Some(prev) = gdn_kind {
+                    if prev != kind {
+                        return Err(BindingsError::Invariant(format!(
+                            "layer {l} ssm_inz: mixed encodings across GDN layers ({prev:?} vs {kind:?})"
+                        )));
+                    }
+                } else {
+                    gdn_kind = Some(kind);
+                }
+                check_affine_i8(g.ssm_out, "ssm_out", l)?;
+            }
+            if let Some(q) = layer.qsa {
+                let kind = self.encoding_kind_for(q.attn_qg).ok_or_else(|| {
+                    BindingsError::Invariant(format!("layer {l} attn_qg: missing encoding metadata"))
+                })?;
+                if !matches!(kind, EncodingKind::TrellisU5 | EncodingKind::AffineI8Bf16) {
+                    return Err(BindingsError::Invariant(format!(
+                        "layer {l} attn_qg: unsupported encoding {kind:?} (expected TrellisU5 or AffineI8Bf16)"
+                    )));
+                }
+                if let Some(prev) = qsa_kind {
+                    if prev != kind {
+                        return Err(BindingsError::Invariant(format!(
+                            "layer {l} attn_qg: mixed encodings across QSA layers ({prev:?} vs {kind:?})"
+                        )));
+                    }
+                } else {
+                    qsa_kind = Some(kind);
+                }
+                check_affine_i8(q.attn_k, "attn_k", l)?;
+                check_affine_i8(q.attn_v, "attn_v", l)?;
+                check_affine_i8(q.attn_output, "attn_output", l)?;
+            }
+            check_affine_i8(layer.shared_exp_w, "ffn_gate_up_shexp", l)?;
+            check_affine_i8(layer.ffn_down_shexp, "ffn_down_shexp", l)?;
+        }
+        if let Some(kind) = self.encoding_kind_for(self.lm_head)
+            && kind != EncodingKind::AffineI8Bf16
+        {
+            return Err(BindingsError::Invariant(format!(
+                "output.weight: expected AffineI8Bf16 encoding, found {kind:?}"
+            )));
+        }
+        for (idx, &addr) in self.routed_gate_up_experts.iter().enumerate() {
+            if let Some(kind) = self.encoding_kind_for(addr)
+                && kind != EncodingKind::TrellisU4
+            {
+                return Err(BindingsError::Invariant(format!(
+                    "routed gate_up expert #{idx}: expected TrellisU4 encoding, found {kind:?}"
+                )));
+            }
+        }
+        for (idx, &addr) in self.routed_down_experts.iter().enumerate() {
+            if let Some(kind) = self.encoding_kind_for(addr)
+                && kind != EncodingKind::TrellisU4
+            {
+                return Err(BindingsError::Invariant(format!(
+                    "routed down expert #{idx}: expected TrellisU4 encoding, found {kind:?}"
+                )));
+            }
+        }
+        Ok((
+            gdn_kind == Some(EncodingKind::AffineI8Bf16),
+            qsa_kind == Some(EncodingKind::AffineI8Bf16),
+        ))
     }
 
     /// The EXACT VRAM scale-table address bound to a codes address
@@ -1008,6 +1127,9 @@ impl ModelWeightBindings {
             // Plan-only route defaults; from_upload_plan_with_rad replaces
             // all three with the repacked device layout.
             scale_addrs: HashMap::new(),
+            encoding_kinds: HashMap::new(),
+            gdn_in_proj_affine_i8: false,
+            qsa_qg_proj_affine_i8: false,
             total_repacked_vram_bytes: plan.vram_total_bytes,
             device_layout: HashMap::new(),
             moe_gate_up_stride_bytes,

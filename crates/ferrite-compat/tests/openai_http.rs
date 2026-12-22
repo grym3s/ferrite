@@ -15,7 +15,9 @@ struct TempSock(PathBuf);
 impl TempSock {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!(
-            "ferrite-compat-test-{}-{}-{}",
+            // Short prefix: the UDS path must stay under SUN_LEN (108 B),
+            // which a long TMPDIR (e.g. a profile cache dir) can otherwise break.
+            "fct-{}-{}-{}",
             std::process::id(),
             name,
             std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().subsec_nanos()
