@@ -525,9 +525,10 @@ fn serve_max_tokens() -> usize {
 /// Default mid-prefill checkpoint interval in tokens (`FERRITE_MID_CKPT_STEP`
 /// overrides; `0` disables mid-prefill checkpoints while end-of-prompt
 /// checkpoints still always run after TTFT). Tiered by depth via
-/// [`mid_ckpt_step_for_pos`] so sub-32K shared tool/system prefixes get dense
-/// `4K` checkpoints while multi-100K sessions do not crowd the LRU.
-const DEFAULT_MID_CKPT_STEP: usize = 4_096;
+/// [`mid_ckpt_step_for_pos`] so sub-16K shared tool/system prefixes get dense
+/// `2K` checkpoints (`4K` up to 32K, `8K` up to 64K) while multi-100K
+/// sessions do not crowd the LRU.
+const DEFAULT_MID_CKPT_STEP: usize = 2_048;
 
 /// Mid-prefill checkpoint interval from `FERRITE_MID_CKPT_STEP` (default
 /// [`DEFAULT_MID_CKPT_STEP`]; `0` disables mid-prefill checkpoints).
@@ -539,14 +540,16 @@ fn serve_mid_ckpt_step() -> usize {
 }
 
 /// Tiered mid-prefill checkpoint spacing so shared static prefixes
-/// (`<= 32K`, e.g. tool schemas + system prompts) get dense 4K checkpoints
-/// without crowding the 32-slot LRU during 100K–640K prefills.
+/// (`<= 16K`) get dense `2K` checkpoints (`4K` for `<= 32K`, `8K` for
+/// `<= 64K`) without crowding the 32-slot LRU during 100K–640K prefills.
 fn mid_ckpt_step_for_pos(pos: usize, base_step: usize) -> usize {
     if base_step == 0 {
         return 0;
     }
-    if pos <= 32_768 {
+    if pos <= 16_384 {
         base_step
+    } else if pos <= 32_768 {
+        base_step.max(4_096)
     } else if pos <= 65_536 {
         base_step.max(8_192)
     } else {
@@ -627,9 +630,87 @@ fn prefix_hash(tokens: &[u32]) -> u64 {
     h
 }
 
-#[allow(dead_code)]
 fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
+/// Minimum token position eligible for exact-boundary or peer-LCP prefix
+/// splitting so short prompts (`< 512` tokens) never incur extra chunk splits
+/// or mid-prefill checkpoints.
+const MIN_SPLIT_POS: usize = 512;
+
+fn for_each_prefix_split_candidate(
+    prompt_ids: &[u32],
+    im_end_id: Option<u32>,
+    peer_prompts: &[&[u32]],
+    mut f: impl FnMut(usize),
+) {
+    if prompt_ids.len() <= MIN_SPLIT_POS + 4 {
+        return;
+    }
+    let mut emit = |cand: usize| {
+        if cand >= MIN_SPLIT_POS && cand + 4 < prompt_ids.len() {
+            f(cand);
+        }
+    };
+    if let Some(im_end) = im_end_id {
+        // ChatML system-prompt boundary: first `<|im_end|>` at `i` with `i + 1 >= MIN_SPLIT_POS`.
+        let start_search = MIN_SPLIT_POS - 1;
+        if let Some(rel) = prompt_ids[start_search..].iter().position(|&t| t == im_end) {
+            emit(start_search + rel + 1);
+        }
+        // ChatML previous-turn boundary: second-to-last `<|im_end|>` before the final user turn.
+        if let Some(last_idx) = prompt_ids.iter().rposition(|&t| t == im_end)
+            && let Some(prev_idx) = prompt_ids[..last_idx].iter().rposition(|&t| t == im_end)
+        {
+            emit(prev_idx + 1);
+        }
+    }
+    for peer in peer_prompts {
+        emit(common_prefix_len(prompt_ids, peer));
+    }
+}
+
+/// Return the smallest shared-prefix split boundary strictly inside
+/// `(start .. max_end)` (ChatML `<|im_end|>` system/previous-turn boundaries
+/// or active/pending peer LCPs >= `MIN_SPLIT_POS` with >= 5 trailing tokens).
+fn next_prefix_split_target(
+    prompt_ids: &[u32],
+    start: usize,
+    max_end: usize,
+    im_end_id: Option<u32>,
+    peer_prompts: &[&[u32]],
+) -> Option<usize> {
+    if max_end <= start + 1 || max_end <= MIN_SPLIT_POS {
+        return None;
+    }
+    let mut best: Option<usize> = None;
+    for_each_prefix_split_candidate(prompt_ids, im_end_id, peer_prompts, |cand| {
+        if cand > start && cand < max_end {
+            best = Some(best.map_or(cand, |b| b.min(cand)));
+        }
+    });
+    best
+}
+
+/// Returns `true` when `pos` equals an exact ChatML `<|im_end|>` or peer-LCP
+/// shared-prefix boundary with at least 5 trailing tokens.
+fn is_prefix_split_boundary(
+    prompt_ids: &[u32],
+    pos: usize,
+    im_end_id: Option<u32>,
+    peer_prompts: &[&[u32]],
+) -> bool {
+    if pos < MIN_SPLIT_POS || pos + 4 >= prompt_ids.len() {
+        return false;
+    }
+    let mut matched = false;
+    for_each_prefix_split_candidate(prompt_ids, im_end_id, peer_prompts, |cand| {
+        if cand == pos {
+            matched = true;
+        }
+    });
+    matched
 }
 
 impl PrefixCheckpointCache {
@@ -1335,6 +1416,8 @@ struct ServeState {
     /// Wave 83: cached single-token IDs for `<think>` and `</think>`.
     think_open_id: Option<u32>,
     think_close_id: Option<u32>,
+    /// Cached `<|im_end|>` token ID for exact ChatML shared-prefix boundary splitting.
+    im_end_id: Option<u32>,
     /// Wave 83: non-blocking background `ple_ngram` warmer completion flag
     /// (`FERRITE_BG_PREFAULT=1`).
     ple_warmed: Option<Arc<AtomicBool>>,
@@ -1394,6 +1477,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         let ids = tok.encode("</think>");
         if ids.len() == 1 { Some(ids[0]) } else { None }
     };
+    let im_end_id = (0..tok.vocab_size() as u32).find(|&i| tok.token_text(i) == Some("<|im_end|>"));
     let lookup = RadTokenEmbeddingLookup::new(rad);
     let plan = WeightUploadPlan::build(rad, ferrite_hal::R9700_PROFILE.vram_bytes)
         .map_err(|e| format!("upload plan: {e}"))?;
@@ -1772,6 +1856,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         suffix_drafters,
         think_open_id,
         think_close_id,
+        im_end_id,
         ple_warmed,
         _sbufs: sbufs,
         _bbuf: bbuf,
@@ -2963,6 +3048,28 @@ fn finish_prefill_to_decode(
     }
 }
 
+/// Collect prompt slices from all other prefilling slots and queued pending
+/// requests for peer-LCP shared-prefix boundary detection.
+fn collect_peer_prompts<'a>(
+    slots: &'a [Option<ActiveSeq>],
+    self_slot: usize,
+    pending_queue: &'a std::collections::VecDeque<PendingRequest>,
+) -> Vec<&'a [u32]> {
+    let mut peers = Vec::with_capacity(slots.len() + pending_queue.len());
+    for (i, s) in slots.iter().enumerate() {
+        if i != self_slot
+            && let Some(seq) = s.as_ref()
+            && seq.phase == SeqPhase::Prefill
+        {
+            peers.push(seq.prompt_ids.as_slice());
+        }
+    }
+    for req in pending_queue {
+        peers.push(req.prompt_ids.as_slice());
+    }
+    peers
+}
+
 /// Execute ONE chunked prefill step on `slot`. Uses full `st.prefill_chunk`
 /// (up to 2048) with double-buffered GPU-CPU PLE overlap when no other slot is
 /// decoding, and caps at `st.prefill_chunk.min(1024)` when interleaved with
@@ -2972,6 +3079,7 @@ fn step_prefill_chunk(
     slots: &mut [Option<ActiveSeq>],
     slot: usize,
     has_other_decode: bool,
+    pending_queue: &std::collections::VecDeque<PendingRequest>,
     scratch: &mut ServeScratch,
 ) -> Result<(), SchedulerError> {
     use ferrite_runtime::dflash2_runner::{DF_K_FC, DF_WINDOW, INGEST_PREFILL_MAX_T};
@@ -2982,34 +3090,44 @@ fn step_prefill_chunk(
         st.backend.set_ple_prefaulted(true);
     }
 
-    // Opportunistic burst prefix sharing: if this slot arrived in a concurrent
-    // burst with `hit_len == 0` and has not started chunk 0 yet, check whether
-    // an earlier sibling just populated a zero-copy VRAM prefix for it!
+    // Opportunistic burst prefix sharing: if this slot has not started prefilling
+    // beyond its initial `hit_len` yet (`cur_ple_len == 0`), check whether an
+    // earlier sibling just populated a deeper zero-copy VRAM prefix for it!
     let can_reprobe = slots[slot]
         .as_ref()
-        .is_some_and(|seq| seq.prefill_cursor == 0 && seq.hit_len == 0 && seq.cur_ple_len == 0);
+        .is_some_and(|seq| seq.prefill_cursor == seq.hit_len && seq.cur_ple_len == 0);
     if can_reprobe {
-        let other_active = slots.iter().enumerate().any(|(i, s)| i != slot && s.is_some());
-        let prompt_clone = slots[slot].as_ref().expect("active slot").prompt_ids.clone();
-        let outcome = apply_prefix_hit_to_slot(st, slot, &prompt_clone, other_active, true)?;
-        if outcome.hit_len > 0 {
-            let exact_first = {
-                let seq = slots[slot].as_mut().expect("active slot");
-                seq.hit_len = outcome.hit_len;
-                seq.hit_kind = outcome.hit_kind;
-                seq.pos = outcome.hit_len;
-                seq.prefill_cursor = outcome.hit_len;
-                seq.last_ckpt_at = outcome.hit_len;
-                seq.ple_state.ids = outcome.ple_ids;
-                seq.cur_ple_post_ids = outcome.ple_ids;
-                if outcome.hit_len == seq.prompt_ids.len() {
-                    outcome.first_token
-                } else {
-                    None
+        let prev_hit_len = slots[slot].as_ref().expect("active slot").hit_len;
+        let reprobe_better_vram = {
+            let seq = slots[slot].as_ref().expect("active slot");
+            matches!(
+                st.prefix.peek_best_paged(&seq.prompt_ids, &st.kv_pool),
+                Some(PagedPrefixHit::Vram { hit_len, .. }) if hit_len > prev_hit_len
+            )
+        };
+        if reprobe_better_vram {
+            let other_active = slots.iter().enumerate().any(|(i, s)| i != slot && s.is_some());
+            let prompt_clone = slots[slot].as_ref().expect("active slot").prompt_ids.clone();
+            let outcome = apply_prefix_hit_to_slot(st, slot, &prompt_clone, other_active, true)?;
+            if outcome.hit_len > prev_hit_len {
+                let exact_first = {
+                    let seq = slots[slot].as_mut().expect("active slot");
+                    seq.hit_len = outcome.hit_len;
+                    seq.hit_kind = outcome.hit_kind;
+                    seq.pos = outcome.hit_len;
+                    seq.prefill_cursor = outcome.hit_len;
+                    seq.last_ckpt_at = outcome.hit_len;
+                    seq.ple_state.ids = outcome.ple_ids;
+                    seq.cur_ple_post_ids = outcome.ple_ids;
+                    if outcome.hit_len == seq.prompt_ids.len() {
+                        outcome.first_token
+                    } else {
+                        None
+                    }
+                };
+                if let Some(first) = exact_first {
+                    return finish_prefill_to_decode(st, slots, slot, first, None, scratch);
                 }
-            };
-            if let Some(first) = exact_first {
-                return finish_prefill_to_decode(st, slots, slot, first, None, scratch);
             }
         }
     }
@@ -3018,6 +3136,19 @@ fn step_prefill_chunk(
         st.prefill_chunk.min(1024)
     } else {
         st.prefill_chunk
+    };
+
+    let cur_split_target = {
+        let seq = slots[slot].as_ref().expect("active slot");
+        if seq.cur_ple_len == 0 {
+            let start = seq.prefill_cursor;
+            let rem = seq.prompt_ids.len().saturating_sub(start);
+            let max_end = start + rem.min(chunk_cap);
+            let peers = collect_peer_prompts(slots, slot, pending_queue);
+            next_prefix_split_target(&seq.prompt_ids, start, max_end, st.im_end_id, &peers)
+        } else {
+            None
+        }
     };
 
     // Ensure `cur_ple` is gathered for the current chunk starting at `prefill_cursor`.
@@ -3032,7 +3163,8 @@ fn step_prefill_chunk(
             });
         }
         if seq.cur_ple_len == 0 {
-            let len = rem.min(chunk_cap);
+            let cap_len = rem.min(chunk_cap);
+            let len = cur_split_target.map_or(cap_len, |sp| sp - start);
             gather_chunk_ple(
                 &st.ple_gatherer,
                 &mut seq.ple_state,
@@ -3212,10 +3344,17 @@ fn step_prefill_chunk(
                     SchedulerError::Global(format!("prefill async chunk slot {slot}: {e}"))
                 })?;
         }
+        let next_split_target = {
+            let seq = slots[slot].as_ref().expect("active slot");
+            let next_cap = (seq.prompt_ids.len() - hi).min(chunk_cap);
+            let peers = collect_peer_prompts(slots, slot, pending_queue);
+            next_prefix_split_target(&seq.prompt_ids, hi, hi + next_cap, st.im_end_id, &peers)
+        };
         let (next_len, next_post_ids, cur_post_ids) = {
             let seq = slots[slot].as_mut().expect("active slot");
             let cur_post = seq.cur_ple_post_ids;
-            let next_len = (seq.prompt_ids.len() - hi).min(chunk_cap);
+            let next_cap = (seq.prompt_ids.len() - hi).min(chunk_cap);
+            let next_len = next_split_target.map_or(next_cap, |sp| sp - hi);
             gather_chunk_ple(
                 &st.ple_gatherer,
                 &mut seq.ple_state,
@@ -3275,12 +3414,20 @@ fn step_prefill_chunk(
                 msg: format!("kv_pool set_committed_len mid: {e}"),
             })?;
 
+        let hit_boundary = {
+            let seq = slots[slot].as_ref().expect("active slot");
+            let peers = collect_peer_prompts(slots, slot, pending_queue);
+            is_prefix_split_boundary(&seq.prompt_ids, hi, st.im_end_id, &peers)
+        };
         let eff_ckpt_step = mid_ckpt_step_for_pos(hi, st.mid_ckpt_step);
         let save_mid_ckpt = {
             let seq = slots[slot].as_ref().expect("active slot");
-            eff_ckpt_step > 0
-                && hi + 2048 < seq.prompt_ids.len()
-                && hi / eff_ckpt_step > seq.last_ckpt_at / eff_ckpt_step
+            let boundary_ckpt =
+                hit_boundary && hi > seq.last_ckpt_at && hi + 4 < seq.prompt_ids.len();
+            let step_ckpt = eff_ckpt_step > 0
+                && hi + 64 < seq.prompt_ids.len()
+                && hi / eff_ckpt_step > seq.last_ckpt_at / eff_ckpt_step;
+            boundary_ckpt || step_ckpt
         };
         if save_mid_ckpt {
             let ckpt = st
@@ -3298,6 +3445,11 @@ fn step_prefill_chunk(
                     slot,
                     msg: format!("snapshot_page_gens mid: {e}"),
                 })?;
+            let df_kv = if st.runners[slot].ctx_len() > 0 {
+                st.runners[slot].save_kv_window().ok()
+            } else {
+                None
+            };
             let seq = slots[slot].as_mut().expect("active slot");
             seq.last_ckpt_at = hi;
             st.prefix.store(PrefixCheckpoint {
@@ -3305,7 +3457,7 @@ fn step_prefill_chunk(
                 ckpt,
                 ple_ids: cur_post_ids,
                 first_token: None,
-                df_kv: None,
+                df_kv,
                 qsa_kv: None,
                 vram_pages,
             });
@@ -4566,7 +4718,14 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
                     }
                 }
                 let has_other_decode = !decode_slots.is_empty();
-                step_prefill_chunk(&mut st, &mut slots, p_slot, has_other_decode, &mut scratch)?;
+                step_prefill_chunk(
+                    &mut st,
+                    &mut slots,
+                    p_slot,
+                    has_other_decode,
+                    &pending_queue,
+                    &mut scratch,
+                )?;
                 if has_other_decode {
                     decode_burst_remaining = 2;
                 }
@@ -7015,6 +7174,7 @@ mod tests {
     fn serve_mid_ckpt_step_parses_env_with_default() {
         // SAFETY: only this test touches FERRITE_MID_CKPT_STEP.
         unsafe { std::env::remove_var("FERRITE_MID_CKPT_STEP") };
+        assert_eq!(DEFAULT_MID_CKPT_STEP, 2_048);
         assert_eq!(serve_mid_ckpt_step(), DEFAULT_MID_CKPT_STEP, "unset -> default");
         unsafe { std::env::set_var("FERRITE_MID_CKPT_STEP", "0") };
         assert_eq!(serve_mid_ckpt_step(), 0, "zero -> disabled");
@@ -7023,6 +7183,86 @@ mod tests {
         unsafe { std::env::set_var("FERRITE_MID_CKPT_STEP", "not-a-number") };
         assert_eq!(serve_mid_ckpt_step(), DEFAULT_MID_CKPT_STEP, "invalid -> default");
         unsafe { std::env::remove_var("FERRITE_MID_CKPT_STEP") };
+    }
+
+    #[test]
+    fn mid_ckpt_step_for_pos_tiers_match_depth_schedule() {
+        assert_eq!(mid_ckpt_step_for_pos(2_048, 0), 0);
+        assert_eq!(mid_ckpt_step_for_pos(100_000, 0), 0);
+
+        // <= 16K uses base_step (2048 default)
+        assert_eq!(mid_ckpt_step_for_pos(2_048, DEFAULT_MID_CKPT_STEP), 2_048);
+        assert_eq!(mid_ckpt_step_for_pos(16_384, DEFAULT_MID_CKPT_STEP), 2_048);
+
+        // <= 32K uses max(base_step, 4096)
+        assert_eq!(mid_ckpt_step_for_pos(16_385, DEFAULT_MID_CKPT_STEP), 4_096);
+        assert_eq!(mid_ckpt_step_for_pos(32_768, DEFAULT_MID_CKPT_STEP), 4_096);
+        assert_eq!(mid_ckpt_step_for_pos(20_000, 8_192), 8_192);
+
+        // <= 64K uses max(base_step, 8192)
+        assert_eq!(mid_ckpt_step_for_pos(32_769, DEFAULT_MID_CKPT_STEP), 8_192);
+        assert_eq!(mid_ckpt_step_for_pos(65_536, DEFAULT_MID_CKPT_STEP), 8_192);
+        assert_eq!(mid_ckpt_step_for_pos(40_000, 16_384), 16_384);
+
+        // > 64K uses max(base_step, 32768)
+        assert_eq!(mid_ckpt_step_for_pos(65_537, DEFAULT_MID_CKPT_STEP), 32_768);
+        assert_eq!(mid_ckpt_step_for_pos(200_000, DEFAULT_MID_CKPT_STEP), 32_768);
+        assert_eq!(mid_ckpt_step_for_pos(200_000, 65_536), 65_536);
+    }
+
+    #[test]
+    fn next_prefix_split_target_handles_short_chatml_and_peer_lcp() {
+        const IM_END: u32 = 248046;
+
+        // 1. Short prompts (< 512 tokens, or <= 516 total) never split.
+        let mut short = vec![10u32; 500];
+        short[490] = IM_END;
+        assert_eq!(
+            next_prefix_split_target(&short, 0, short.len(), Some(IM_END), &[&short]),
+            None
+        );
+
+        // 2. ChatML system-prompt boundary (skips early `<|im_end|>` < 512, hits first >= 512)
+        //    and multi-turn second-to-last `<|im_end|>` boundary.
+        let mut chatml: Vec<u32> = (1000..4000).collect();
+        chatml[200] = IM_END; // 201 < 512 -> ignored
+        chatml[900] = IM_END; // 901 -> first valid system boundary
+        chatml[1500] = IM_END; // intermediate turn
+        chatml[2400] = IM_END; // 2401 -> second-to-last turn boundary
+        chatml[2990] = IM_END; // last user turn (only 9 tokens before end, not second-to-last)
+        assert_eq!(
+            next_prefix_split_target(&chatml, 0, 2048, Some(IM_END), &[]),
+            Some(901)
+        );
+        assert!(is_prefix_split_boundary(&chatml, 901, Some(IM_END), &[]));
+        // Once start is at 901, next chunk (901..2949) targets second-to-last <|im_end|> + 1 = 2401.
+        assert_eq!(
+            next_prefix_split_target(&chatml, 901, 2949, Some(IM_END), &[]),
+            Some(2401)
+        );
+        assert!(is_prefix_split_boundary(&chatml, 2401, Some(IM_END), &[]));
+        // Once start is past all boundaries, returns None.
+        assert_eq!(
+            next_prefix_split_target(&chatml, 2401, chatml.len(), Some(IM_END), &[]),
+            None
+        );
+
+        // 3. Peer LCP splitting across non-ChatML prompts (e.g. 9242 vs 9230 shared prefix).
+        let prompt_a: Vec<u32> = (0..9242).collect();
+        let mut prompt_b: Vec<u32> = (0..9250).collect();
+        prompt_b[9230..].fill(99_999);
+        assert_eq!(
+            next_prefix_split_target(&prompt_a, 7344, 9242, None, &[&prompt_b]),
+            Some(9230)
+        );
+        assert!(is_prefix_split_boundary(&prompt_a, 9230, None, &[&prompt_b]));
+        // Boundary with <= 4 suffix tokens left is suppressed.
+        let mut prompt_near_end: Vec<u32> = (0..9242).collect();
+        prompt_near_end[9238..].fill(88_888);
+        assert_eq!(
+            next_prefix_split_target(&prompt_a, 7344, 9242, None, &[&prompt_near_end]),
+            None
+        );
     }
 
     // --- Wave 79B: fast long-prompt prefill -------------------------------

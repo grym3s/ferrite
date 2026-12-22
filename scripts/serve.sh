@@ -24,7 +24,7 @@
 #   FERRITE_ADAPTIVE_DRAFT=1    Adaptive DFlash2 draft depth
 #   FERRITE_ADAPTIVE_HOLD=4     Adaptive draft depth hold window
 #   FERRITE_DF_DRAFT_VOCAB=1    Reduced DFlash2 draft vocabulary
-#   FERRITE_MID_CKPT_STEP=4096  Tiered mid-prefill checkpoint interval (tokens)
+#   FERRITE_MID_CKPT_STEP=2048  Tiered mid-prefill checkpoint interval (tokens)
 #   FERRITE_PREFILL_CHUNK=2048  Prefill chunk width (tokens)
 #   FERRITE_WIDE_HIP_GRAPH=1    Enable HIP graph capture for wide prefill chunks
 #   FERRITE_QSA_SPLITKV4=1      Split-KV QSA attention for long context
@@ -95,7 +95,7 @@ export FERRITE_DF_FORK_JOIN="${FERRITE_DF_FORK_JOIN:-0}"
 export FERRITE_QSA_SPLITKV4="${FERRITE_QSA_SPLITKV4:-1}"
 export FERRITE_WIDE_HIP_GRAPH="${FERRITE_WIDE_HIP_GRAPH:-1}"
 export FERRITE_PREFILL_CHUNK="${FERRITE_PREFILL_CHUNK:-2048}"
-export FERRITE_MID_CKPT_STEP="${FERRITE_MID_CKPT_STEP:-4096}"
+export FERRITE_MID_CKPT_STEP="${FERRITE_MID_CKPT_STEP:-2048}"
 
 # Auto-detect ROCm if ROCM_PATH is not explicitly set
 if [[ -z "${ROCM_PATH:-}" ]]; then

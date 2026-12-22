@@ -1383,4 +1383,77 @@ mod tests {
         assert_eq!(pool.n_pages_in_use(), 0, "zero leaked pages after full 4-slot lifecycle");
         assert_pool_invariants(&pool);
     }
+
+    #[test]
+    fn adopt_prefix_pages_upgrades_overlapping_prefix_without_dropping_gens_or_leaking() {
+        let mut pool = pool_i8(10);
+        pool.ensure_seq_slot(0);
+        pool.ensure_seq_slot(1);
+        pool.ensure_seq_slot(2);
+
+        // Seq 0 prefills prefix A (10 tokens -> pages 0, 1 full; page 2 partial with 2 tokens).
+        pool.ensure_writable_range(0, 0, 10).unwrap();
+        pool.set_committed_len(0, 10, false).unwrap();
+        let snap_a = pool.snapshot_page_gens(0, 3).unwrap();
+        assert_eq!(snap_a, vec![(0, 1), (1, 1), (2, 1)]);
+
+        // Seq 1 adopts prefix A.
+        assert!(pool.adopt_prefix_pages(1, &snap_a, 10).unwrap());
+        assert_eq!(pool.page_refcount(0), 2);
+        assert_eq!(pool.page_refcount(1), 2);
+        assert_eq!(pool.page_refcount(2), 2);
+
+        // Seq 0 extends A -> A+B (16 tokens): CoW-detaches shared partial page 2 into page 3
+        // and allocates page 4, leaving pages 0 & 1 shared with seq 1.
+        let out0 = pool.ensure_writable_range(0, 10, 6).unwrap();
+        assert_eq!(out0.cow_copies.len(), 1);
+        assert_eq!(out0.cow_copies[0].old_page, 2);
+        pool.set_committed_len(0, 16, false).unwrap();
+        let snap_ab = pool.snapshot_page_gens(0, 4).unwrap();
+        assert_eq!(snap_ab[0], (0, 1));
+        assert_eq!(snap_ab[1], (1, 1));
+        let p_b0 = snap_ab[2].0;
+        let p_b1 = snap_ab[3].0;
+
+        // Seq 2 also adopts A (so pages 0, 1 have refcount 3; old page 2 has refcount 2),
+        // then seq 0 frees into cached_lru so B's tail pages (p_b0, p_b1) become cached
+        // while A's pages (0, 1) remain actively referenced.
+        assert!(pool.adopt_prefix_pages(2, &snap_a, 10).unwrap());
+        pool.free_seq(0, true).unwrap();
+        assert_eq!(pool.page_refcount(0), 2);
+        assert_eq!(pool.page_refcount(1), 2);
+        assert_eq!(pool.page_refcount(2), 2);
+        assert_eq!(pool.page_refcount(p_b0), 0);
+        assert_eq!(pool.page_refcount(p_b1), 0);
+        assert_eq!(pool.n_pages_cached(), 2);
+
+        // Drop seq 2 so seq 1 is the SOLE holder of page 0, 1, 2 right before upgrade.
+        pool.free_seq(2, false).unwrap();
+        assert_eq!(pool.page_refcount(0), 1);
+        assert_eq!(pool.page_refcount(1), 1);
+        assert_eq!(pool.page_refcount(2), 1);
+
+        // Upgrade seq 1 from A (10 tokens, [0, 1, 2]) to A+B (16 tokens, [0, 1, p_b0, p_b1]).
+        // Shared pages 0 & 1 must stay at refcount 1 with unchanged page_gen == 1,
+        // old unshared page 2 must be freed, and p_b0/p_b1 resurrected from cache.
+        assert!(pool.adopt_prefix_pages(1, &snap_ab, 16).unwrap());
+        assert_eq!(pool.page_table(1).unwrap(), &[0, 1, p_b0, p_b1]);
+        assert_eq!(pool.seq(1).unwrap().token_len, 16);
+        assert_eq!(pool.page_refcount(0), 1);
+        assert_eq!(pool.page_refcount(1), 1);
+        assert_eq!(pool.page_refcount(2), 0);
+        assert_eq!(pool.page_refcount(p_b0), 1);
+        assert_eq!(pool.page_refcount(p_b1), 1);
+        assert_eq!(pool.page_gen(0), 1);
+        assert_eq!(pool.page_gen(1), 1);
+        assert_eq!(pool.page_gen(p_b0), 1);
+        assert_eq!(pool.page_gen(p_b1), 1);
+        assert_eq!(pool.n_pages_cached(), 0);
+        assert_eq!(pool.n_pages_in_use(), 4);
+        assert_pool_invariants(&pool);
+
+        pool.free_seq(1, false).unwrap();
+        assert_eq!(pool.n_pages_in_use(), 0, "zero leaked pages after upgrade");
+        assert_pool_invariants(&pool);
+    }
 }
