@@ -1458,23 +1458,31 @@ fn run_generation<D: PushFlush>(
     stop_ids: &[u32],
     max_tokens: usize,
     submit_t0: Instant,
+    constraint: Option<&crate::constraint::TokenMask>,
     mut on_piece: impl FnMut(&str) -> io::Result<()>,
 ) -> io::Result<GenResult> {
     let mut text = String::new();
     let mut piece = String::with_capacity(64);
+    let mut constrained_prefix = constraint.map(|_| Vec::new());
     let mut generated = 0usize;
     let mut finish: &'static str = "stop";
     let mut stop_seen = false;
     let mut first_tok_at: Option<Instant> = None;
     while generated < max_tokens {
-        let Some(t) = stream.next_token().map_err(io::Error::other)? else { break };
+        let Some(sampled) = stream.next_token().map_err(io::Error::other)? else { break };
         if first_tok_at.is_none() {
             first_tok_at = Some(Instant::now());
         }
+        let token = match (constraint, constrained_prefix.as_deref()) {
+            (Some(mask), Some(prefix)) => mask.select(prefix, sampled),
+            _ => Some(sampled),
+        };
+        let Some(t) = token else { stop_seen = true; break; };
         if stop_ids.contains(&t) {
             stop_seen = true;
             break;
         }
+        if let Some(prefix) = constrained_prefix.as_mut() { prefix.push(t); }
         generated += 1;
         piece.clear();
         dec.push_into(t, &mut piece);
@@ -1484,6 +1492,10 @@ fn run_generation<D: PushFlush>(
         }
         if dec.stopped() {
             stop_seen = true; // stop string completed: end cleanly
+            break;
+        }
+        if constraint.zip(constrained_prefix.as_deref()).is_some_and(|(mask, prefix)| mask.is_complete(prefix)) {
+            stop_seen = true;
             break;
         }
     }
@@ -1691,6 +1703,25 @@ fn body_field<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
         .or_else(|| body.get("extra_body").and_then(|eb| eb.get(key)).filter(|v| !v.is_null()))
 }
 
+fn request_constraint(body: &Value, mode: &CompatTokenizer) -> Result<Option<crate::constraint::TokenMask>, String> {
+    let Some(format) = body.get("response_format") else { return Ok(None); };
+    if format.get("type").and_then(Value::as_str) != Some("json_schema") {
+        return Err("response_format supports only type=json_schema".into());
+    }
+    let schema = format.get("json_schema").and_then(|v| v.get("schema"))
+        .ok_or("response_format.json_schema.schema is required")?;
+    let grammar = crate::constraint::JsonSchemaGrammar::compile(schema)?;
+    let alternatives = grammar.utf8_alternatives().iter().map(|bytes| {
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        Ok(match mode {
+            CompatTokenizer::Rad { tok, .. } => tok.encode(text),
+            CompatTokenizer::ByteFallback => tokenize(text),
+        })
+    }).collect::<Result<Vec<_>, String>>()?;
+    crate::constraint::TokenMask::new(alternatives).map(Some)
+}
+
+/// Process a completion request and apply an optional finite grammar mask.
 fn handle_completions(
     sock: &mut TcpStream,
     req: &Request,
@@ -1702,6 +1733,10 @@ fn handle_completions(
     let chat = req.path.contains("chat");
     let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
         return json_response(sock, 400, "Bad Request", &json!({"error": {"message": "invalid JSON body", "type": "invalid_request_error"}}));
+    };
+    let constraint = match request_constraint(&body, mode) {
+        Ok(mask) => mask,
+        Err(message) => return json_response(sock, 400, "Bad Request", &json!({"error": {"message": message, "type": "invalid_request_error"}})),
     };
     let model = body.get("model").and_then(Value::as_str).unwrap_or(model_name);
     let messages: &[Value] = body
@@ -1799,6 +1834,9 @@ fn handle_completions(
         params.seed = v;
     }
     params.max_tokens = max_tokens.min(u32::MAX as usize) as u32;
+    if constraint.as_ref().and_then(crate::constraint::TokenMask::max_tokens).is_some_and(|need| need > max_tokens) {
+        return json_response(sock, 400, "Bad Request", &json!({"error": {"message": "max_tokens is too small for the selected JSON schema", "type": "invalid_request_error"}}));
+    }
 
     let id = format!("cmpl-{seq:08x}");
     let created = now_epoch();
@@ -1822,9 +1860,9 @@ fn handle_completions(
         )?;
     }
     let rad_chat = chat && matches!(mode, CompatTokenizer::Rad { .. });
-    let prefilled_think = rad_chat && effective_effort != "off";
+    let prefilled_think = rad_chat && effective_effort != "off" && constraint.is_none();
     let call_prefix = call_prefix_for_seq(seq);
-    let mut splitter = if wants_stream && chat {
+    let mut splitter = if wants_stream && chat && constraint.is_none() {
         if rad_chat {
             Some(ResponseSplitter::with_prefill(call_prefix.as_str(), prefilled_think))
         } else {
@@ -1854,17 +1892,17 @@ fn handle_completions(
             }
             return Ok(());
         }
-        write_sse_text_field(sock, &mut sse_buf, "token", piece, &sse_tail)
+        write_sse_text_field(sock, &mut sse_buf, if chat { "content" } else { "token" }, piece, &sse_tail)
     };
 
     let result = match mode {
         CompatTokenizer::Rad { tok, .. } => {
-            let mut dec = DeltaDecoder::new(tok, &stop_seqs);
-            run_generation(&mut stream, &mut dec, stop_ids, max_tokens, submit_t0, &mut on_piece)?
+            let mut dec = DeltaDecoder::new(tok, if constraint.is_some() { &[] } else { &stop_seqs });
+            run_generation(&mut stream, &mut dec, stop_ids, max_tokens, submit_t0, constraint.as_ref(), &mut on_piece)?
         }
         CompatTokenizer::ByteFallback => {
-            let mut dec = ByteDecoder::new(&stop_seqs);
-            run_generation(&mut stream, &mut dec, stop_ids, max_tokens, submit_t0, &mut on_piece)?
+            let mut dec = ByteDecoder::new(if constraint.is_some() { &[] } else { &stop_seqs });
+            run_generation(&mut stream, &mut dec, stop_ids, max_tokens, submit_t0, constraint.as_ref(), &mut on_piece)?
         }
     };
     let usage = json!({
@@ -1891,7 +1929,7 @@ fn handle_completions(
         // Wave 78C: split reasoning + tool calls out of the collected output;
         // a stop-finished chat response carrying tool calls finishes
         // "tool_calls" instead.
-        let split = if chat {
+        let split = if chat && constraint.is_none() {
             split_assistant_output_with_prefill(&result.text, &call_prefix, prefilled_think)
         } else {
             SplitOutput::default()
@@ -1901,8 +1939,10 @@ fn handle_completions(
         } else {
             result.finish
         };
-        let (text, reasoning, calls) = if chat {
+        let (text, reasoning, calls) = if chat && constraint.is_none() {
             (split.content.as_str(), split.reasoning.as_deref(), Some(&json!(split.tool_calls)))
+        } else if chat {
+            (result.text.as_str(), None, Some(&json!([])))
         } else {
             (result.text.as_str(), None, None)
         };
