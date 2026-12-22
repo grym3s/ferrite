@@ -1122,6 +1122,13 @@ fn kernel_spans(
         "ferrite_qknorm_rope_kv_store_i8" | "ferrite_qknorm_rope_kv_store_i4r" if a.count() == 17 => {
             let nq = a.at_u32(15) as u64;
             let nkv = a.at_u32(16) as u64;
+            // Tier 3A: the i4r variant writes 128 B code rows (half the i8
+            // 256 B rows) but 2 f32 scales per slot (double the i8 1 f32).
+            let (page_row, scale_row) = if kernel.ends_with("_i4r") {
+                (t64 * nkv * 4 * (HEAD_DIM / 2), t64 * nkv * 4 * 8)
+            } else {
+                (t64 * nkv * 4 * HEAD_DIM, t64 * nkv * 4 * 4)
+            };
             vec![
                 span("q_bf16", u(0), t64 * nq * HEAD_DIM * 2),
                 span("k_bf16", u(1), t64 * nkv * HEAD_DIM * 2),
@@ -1132,10 +1139,10 @@ fn kernel_spans(
                 span("sin_plane", u(6), QSA_ROPE_ROWS as u64 * 32 * 4),
                 span("positions", u(7), t64 * 4),
                 span("q_out_bf16", u(8), t64 * nq * HEAD_DIM * 2),
-                span("k_pages", u(9), t64 * nkv * 4 * HEAD_DIM),
-                span("k_scales", u(10), t64 * nkv * 4 * 4),
-                span("v_pages", u(11), t64 * nkv * 4 * HEAD_DIM),
-                span("v_scales", u(12), t64 * nkv * 4 * 4),
+                span("k_pages", u(9), page_row),
+                span("k_scales", u(10), scale_row),
+                span("v_pages", u(11), page_row),
+                span("v_scales", u(12), scale_row),
                 span("slot_to_page", u(13), t64 * 4),
             ]
         }
@@ -2477,9 +2484,29 @@ fn kernel_spans(
                 span("positions", u(8), t64 * 4),
                 span("out_i8", u(9), t64 * 16 * HEAD_DIM),
                 span("out_scales", u(10), t64 * 16 * 2 * 4),
-            ]
-        }
-        // Wave 84: ferrite_w84_qsa_select_top512_1024(scores_f32, positions,
+                ]
+                }
+                // Tier 3A: ferrite_attn_qsa_exact_i4r / ferrite_w79c_attn_qsa_exact_
+                // i4r_splitkv4 (12 args) — i4r code rows are HEAD_DIM/2 bytes per
+                // slot and the scale planes carry 2 f32 per slot.
+                "ferrite_attn_qsa_exact_i4r" | "ferrite_w79c_attn_qsa_exact_i4r_splitkv4"
+                if a.count() == 12 => {
+                let pages = exact_qsa_pages_audit();
+                vec![
+                    span("q_bf16", u(0), t64 * 16 * HEAD_DIM * 2),
+                    span("qg_bf16", u(1), t64 * 16 * 512 * 2),
+                    span("k_pages", u(2), pages * 2 * 4 * (HEAD_DIM / 2)),
+                    span("k_scales", u(3), pages * 2 * 4 * 8),
+                    span("v_pages", u(4), pages * 2 * 4 * (HEAD_DIM / 2)),
+                    span("v_scales", u(5), pages * 2 * 4 * 8),
+                    span("selected_pages", u(6), t64 * 512 * 4),
+                    span("num_sel_pages", u(7), t64 * 4),
+                    span("positions", u(8), t64 * 4),
+                    span("out_i8", u(9), t64 * 16 * HEAD_DIM),
+                    span("out_scales", u(10), t64 * 16 * 2 * 4),
+                ]
+                }
+                // Wave 84: ferrite_w84_qsa_select_top512_1024(scores_f32, positions,
         // selected_pages, num_sel_pages, max_pages) -> 5 args (same ABI
         // as ferrite_qsa_select_top512).
         "ferrite_w84_qsa_select_top512_1024" if a.count() == 5 => {
@@ -3141,6 +3168,31 @@ fn kernel_spans(
         // Wave 40A: grid (16, DF_BLOCK, n_seqs) in the multi-seq spec
         // verify (tok_row = DF_BLOCK); lockstep batched keeps grid.y = 1.
         "ferrite_attn_qsa_exact_i8_multiseq" if a.count() == 21 => {
+            let qn_row = a.at_u64(12);
+            let qg_row = a.at_u64(13);
+            let sel_row = a.at_u64(14);
+            let pool_row = a.at_u64(16);
+            let scale_row = a.at_u64(17);
+            let norm_row = a.at_u64(18);
+            let scales_row = a.at_u64(19);
+            vec![
+                span("q_bf16", u(0), t64 * qn_row * 2),
+                span("qg_bf16", u(1), t64 * qg_row * 2),
+                span("k_pages", u(2), t64 * pool_row),
+                span("k_scales", u(3), t64 * scale_row * 4),
+                span("v_pages", u(4), t64 * pool_row),
+                span("v_scales", u(5), t64 * scale_row * 4),
+                span("selected_pages", u(6), t64 * sel_row * 4),
+                span("num_sel_pages", u(7), t64 * 4),
+                span("positions", u(8), t64 * 4),
+                span("out_i8", u(9), t64 * norm_row),
+                span("out_scales", u(10), t64 * scales_row * 4),
+            ]
+        }
+        // Tier 3A: ferrite_attn_qsa_exact_i4r_multiseq (21 args) — same
+        // contract; pool_row is BYTES of the i4r page pool (128 B code rows)
+        // and scale_row counts 2 f32 per slot.
+        "ferrite_attn_qsa_exact_i4r_multiseq" if a.count() == 21 => {
             let qn_row = a.at_u64(12);
             let qg_row = a.at_u64(13);
             let sel_row = a.at_u64(14);

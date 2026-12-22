@@ -76,7 +76,7 @@ Core architectural invariants:
 3. Parses `llvm-readelf -n` `amdhsa.kernels:` `PT_NOTE` MsgPack entries for every kernel symbol.
 4. Fails closed if any expected kernel is missing or reports `.private_segment_fixed_size != 0`, `.vgpr_spill_count != 0`, or `.sgpr_spill_count != 0`.
 
-This guarantees **277/277** `gfx1201` kernels execute with `0 B` private segment and `0` VGPR/SGPR spills, eliminating scratch-memory traffic over GDDR6. All cross-wave LDS reductions also obey explicit RDNA 4 `s_wait_dscnt 0` + disjoint-slot WAR discipline verified via `llvm-objdump` disassembly checks.
+This guarantees **280/280** `gfx1201` kernels execute with `0 B` private segment and `0` VGPR/SGPR spills, eliminating scratch-memory traffic over GDDR6. All cross-wave LDS reductions also obey explicit RDNA 4 `s_wait_dscnt 0` + disjoint-slot WAR discipline verified via `llvm-objdump` disassembly checks.
 
 ---
 

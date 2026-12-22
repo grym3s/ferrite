@@ -6,7 +6,7 @@
   <img src="https://img.shields.io/badge/Rust-2024-orange?style=flat-square&logo=rust" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/AMD_RDNA_4-gfx1201-red?style=flat-square&logo=amd" alt="AMD RDNA 4 gfx1201" />
   <img src="https://img.shields.io/badge/ROCm-10.1-darkred?style=flat-square" alt="ROCm 10.1" />
-  <img src="https://img.shields.io/badge/Zero--Spill_Gate-277%2F277-brightgreen?style=flat-square" alt="277/277 Zero-Spill Gate" />
+  <img src="https://img.shields.io/badge/Zero--Spill_Gate-280%2F280-brightgreen?style=flat-square" alt="280/280 Zero-Spill Gate" />
   <img src="https://img.shields.io/badge/Continuous_Batching-C%3D1..4_(640K_Pool)-purple?style=flat-square" alt="C=1..4 Continuous Batching (640K Shared Pool)" />
   <img src="https://img.shields.io/badge/License-MIT%20%2F%20Apache--2.0-blue?style=flat-square" alt="MIT / Apache-2.0" />
 </p>
@@ -20,7 +20,7 @@
 
 ## Key Engineering Pillars
 
-- **277/277 Zero-Spill `gfx1201` Kernels (`ferrite-hsaco-gate`):** Every Wave32 kernel across the 22 HIP modules in [`kernels/hip/gfx1201`](kernels/hip/gfx1201) compiles with `0 B` private segment, `0` VGPR spills, and `0` SGPR spills—enforced fail-closed by [`ferrite-hsaco-gate`](crates/ferrite-bench/src/bin/ferrite-hsaco-gate.rs) via `clang-offload-bundler` and `llvm-readelf` ELF note verification.
+- **280/280 Zero-Spill `gfx1201` Kernels (`ferrite-hsaco-gate`):** Every Wave32 kernel across the 22 HIP modules in [`kernels/hip/gfx1201`](kernels/hip/gfx1201) compiles with `0 B` private segment, `0` VGPR spills, and `0` SGPR spills—enforced fail-closed by [`ferrite-hsaco-gate`](crates/ferrite-bench/src/bin/ferrite-hsaco-gate.rs) via `clang-offload-bundler` and `llvm-readelf` ELF note verification.
 - **Continuous Batching (`C=1..=4`) + Shared `640K` Dynamic Paged QSA KV Pool (`v0.2.0`):** `ferrited` runs up to `FERRITE_MAX_SEQS=4` concurrent sequences inside a single `28.58 GiB` R9700 VRAM arena sharing `163,840` physical 4-token QSA KV pages (`655,360` tokens total) via [`PagedKvPool`](crates/ferrite-kv/src/pool.rs). Active slots share immutable prompt prefixes zero-copy via `adopt_prefix_pages`, detach non-4-aligned partial tail pages via device-to-device Copy-on-Write (`copy_qsa_kv_page`), interleave incoming prefills without clobbering sibling GDN snapshots, and dynamically compact non-contiguous active slots (`[0, 1, 2, 3] → [0, 2] → [2]`) using slot-mapped `StepControlSlot::flags` dispatch across paged QSA, GDN, PLE, and DFlash2 kernels.
 - **Direct HSA AQL `PassTape` (`T=1..=128`, `C=1..=4`):** A pure-Rust AMDGPU `__CLANG_OFFLOAD_BUNDLE__` / `PT_NOTE` MsgPack metadata decoder ([`aql_code.rs`](crates/ferrite-hal/src/aql_code.rs)) and pre-compiled HSA AQL packet ring ([`hsa_aql.rs`](crates/ferrite-hal/src/hsa_aql.rs)) with buffer-disjoint single-queue concurrent scheduling. Prewarms `80` paged spec-verify `PassTape`s across `C=1..=4`, widths `4..=8`, and context buckets `0..180K` in `83 ms`, clearing ~100–120 serialization barriers per step for a **sub-10 ms 40-layer 35B trunk at 52K context (`9.89 ms/step`)**.
 - **640K QSA Sparse Indexer & Multi-Session Host-RAM KV Swap:** `ferrite_w92_qsa_select_wide_sampled` and paged `ferrite_w97_qsa_*` kernels keep top-512 sparse block selection bit-exact up to 640K context across `C=1..=4`, paired with a 32-slot [`PrefixCheckpointCache`](crates/ferrite-api/src/bin/ferrited.rs) featuring lazy host-RAM QSA KV offload/restore (`FERRITE_PREFIX_KV_RAM_GIB=16`, `20 GiB` `MemAvailable` safety floor) and short-request shielding (`<= 4,096` tokens) so interleaved short requests never evict warm long-context sessions.
@@ -75,7 +75,7 @@ All measurements recorded on AMD Radeon AI PRO R9700 (`32 GiB` GDDR6, `644 GB/s`
 - **Software:** Rust toolchain (edition 2024), ROCm 10.1 (`clang++`, `clang-offload-bundler`, `llvm-readelf`, `libamdhip64.so`, `libhsa-runtime64.so`), and a `Qwen4-35B-A3B` `IQ4R-V4` + `DFlash2` `.rad` v2 model container.
 
 ```bash
-# 1. Build the workspace + OpenAI HTTP frontend and verify the 277/277 zero-spill HSACO gate
+# 1. Build the workspace + OpenAI HTTP frontend and verify the 280/280 zero-spill HSACO gate
 ROCM_PATH=/opt/rocm/core-10.1 cargo build --release --workspace && \
   ROCM_PATH=/opt/rocm/core-10.1 cargo build --release -p ferrite-compat --features http-compat --bin ferrite-http && \
   ROCM_PATH=/opt/rocm/core-10.1 cargo run --release -p ferrite-bench --bin ferrite-hsaco-gate
@@ -102,7 +102,7 @@ curl -s http://127.0.0.1:8012/v1/chat/completions \
    cargo test --workspace
    cargo test -p ferrite-compat --features http-compat
    ```
-2. **HSACO Zero-Spill CI Gate** *(requires ROCm 10.1 toolchain; verifies `0 B` private segment, `0` VGPR/SGPR spills across all 277 kernels)*:
+2. **HSACO Zero-Spill CI Gate** *(requires ROCm 10.1 toolchain; verifies `0 B` private segment, `0` VGPR/SGPR spills across all 280 kernels)*:
    ```bash
    ROCM_PATH=/opt/rocm/core-10.1 cargo run --release -p ferrite-bench --bin ferrite-hsaco-gate
    ```

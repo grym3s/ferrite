@@ -2175,6 +2175,8 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         // Wave 79C / 81 Phase 2/3: 4-wave split-KV, BF16-WMMA + coalesced-LDS HC down.
         // (`ferrite_w81_attn_qsa_pair_i8` runs 1-wave = 32 threads per CTA for full 64-CU spread.)
         | "ferrite_w79c_attn_qsa_exact_i8_splitkv4"
+        // Tier 3A: the i4r split-KV twin shares the 4-wave launch contract.
+        | "ferrite_w79c_attn_qsa_exact_i4r_splitkv4"
         | "ferrite_w81_attn_qsa_exact_gqa8_wmma_i8"
         | "ferrite_w81_hc_down_inj_fp8_wmma_lds" => 128,
         // Block 128: the exact GDN recurrence (Wave 31A: four Wave32
@@ -2787,7 +2789,10 @@ pub(crate) fn exact_dispatch_geometry(
             }
         }
         PlanPhase::ExactQsaAttn => {
-            if per_seq && step.kernel == "ferrite_attn_qsa_exact_i8_multiseq" {
+            if per_seq
+                && (step.kernel == "ferrite_attn_qsa_exact_i8_multiseq"
+                    || step.kernel == "ferrite_attn_qsa_exact_i4r_multiseq")
+            {
                 [16, 1, n_seqs as c_uint]
             } else if matches!(
                 step.kernel,
@@ -4209,8 +4214,13 @@ pub(crate) fn pack_exact_args(
             let hd = ctx.cfg.head_dim as u64;
             // Wave 78A: the stride follows the CARVED page capacity.
             let pages = scratch.qsa_pages.max(1) as u64;
-            let page_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * hd;
-            let scale_layer = pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * 4;
+            // Tier 3A: i4r pages carry 128 B code rows (hd / 2) and two f32
+            // scales per slot (8 B); i8 carries 256 B rows and one f32 (4 B).
+            let i4r = step.kernel.contains("_i4r");
+            let page_layer =
+                pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * if i4r { hd / 2 } else { hd };
+            let scale_layer =
+                pages * heads * (EXACT_QSA_PAGE_SLOTS as u64) * if i4r { 8 } else { 4 };
             if matches!(
                 step.kernel,
                 "ferrite_w97_attn_qsa_exact_i8_paged"
@@ -12051,7 +12061,16 @@ impl Gfx1201LiveBackend {
                 launches += 1;
                 continue;
             }
-            let kernel = if base_kernel == "ferrite_attn_qsa_exact_i8" {
+            let kernel = if base_kernel == "ferrite_attn_qsa_exact_i4r" {
+                // Tier 3A: i4r pages keep the serial / split-KV choice
+                // (FERRITE_QSA_SPLITKV4=1 selects the 4-wave i4r twin); the
+                // pair / wmma / gqa8 probe families are i8-only for now.
+                if self.qsa_splitkv4 {
+                    "ferrite_w79c_attn_qsa_exact_i4r_splitkv4"
+                } else {
+                    base_kernel
+                }
+            } else if base_kernel == "ferrite_attn_qsa_exact_i8" {
                 if self.paged_qsa_mode {
                     if c == 1 && self.qsa_pair && t_tokens >= 64 {
                         "ferrite_w97_attn_qsa_pair_i8_lds_paged"
@@ -15100,8 +15119,9 @@ long fake_get(const char* name) {{
         // + Wave 91   (+4: w91_shexp_gate_up_silu_wmma_t16, w91_shexp_fwht_down_f32_wmma_t16, w91_dense_bf16_proj_wmma_t16, w91_router_topk8_wmma_fused_buildgrp)
         // + Wave 92   (+11: 4 qsa indexer + 3 usel prefill + 4 pk_moe_lowt / moe_prefetch)
         // + Wave 97   (+13: shared dynamic paged QSA KV + compacted-slot PLE continuous batching)
-        // -> 277 entry points.
-        assert_eq!(names.len(), 277, "the manifest carries 277 entry points");
+        // + Tier 3A   (+3: i4r exact attention serial / split-KV / multiseq)
+        // -> 280 entry points.
+        assert_eq!(names.len(), 280, "the manifest carries 280 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -15110,7 +15130,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 277);
+        assert_eq!(table.len(), 280);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -16044,6 +16064,12 @@ long fake_get(const char* name) {{
         assert_eq!(kernel_grid_dims("ferrite_qknorm_rope_kv_store_i8", 4), [4, 18, 1]);
         assert_eq!(kernel_grid_dims("ferrite_qknorm_rope_kv_store_i4r", 1), [1, 18, 1]);
         assert_eq!(kernel_block_threads("ferrite_qknorm_rope_kv_store_i8"), 256);
+        // Tier 3A: the i4r attention read path — serial/multiseq run one
+        // Wave32 per (head, token), the split-KV twin runs the 4-wave
+        // block-128 contract like its i8 twin (exact launch table).
+        assert_eq!(exact_kernel_block_threads("ferrite_attn_qsa_exact_i4r"), 32);
+        assert_eq!(exact_kernel_block_threads("ferrite_attn_qsa_exact_i4r_multiseq"), 32);
+        assert_eq!(exact_kernel_block_threads("ferrite_w79c_attn_qsa_exact_i4r_splitkv4"), 128);
 
         // ferrite_gdn_conv1d_silu: ctrl, x_ring, w_bf16, bias, out_bf16,
         // n_channels = 6144, max_spec = 7 — 7 args.

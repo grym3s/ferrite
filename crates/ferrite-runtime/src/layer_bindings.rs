@@ -1377,8 +1377,8 @@ impl ScratchCarver for VramArena {
 /// | `gdn_conv_out`    | bf16   | `[T, GDN_CONV_CHANNELS]` SiLU(conv) output |
 /// | `qsa_k_pages`     | i8     | `[max_t, n_kv_heads, 4, 256]` K KV page pool |
 /// | `qsa_v_pages`     | i8     | `[max_t, n_kv_heads, 4, 256]` V KV page pool |
-/// | `qsa_k_scales`    | f32    | `[max_t, n_kv_heads, 4]` per-row K scales |
-/// | `qsa_v_scales`    | f32    | `[max_t, n_kv_heads, 4]` per-row V scales |
+/// | `qsa_k_scales`    | f32    | `[max_t, n_kv_heads, 4, 2]` K scales (Tier 3A: sized for the i4r 2-f32-per-slot plane; i8 uses slot index 0) |
+/// | `qsa_v_scales`    | f32    | `[max_t, n_kv_heads, 4, 2]` V scales |
 /// | `qsa_rope_cos`    | f32    | `[QSA_ROPE_ROWS, 32]` RoPE cos table |
 /// | `qsa_rope_sin`    | f32    | `[QSA_ROPE_ROWS, 32]` RoPE sin table |
 /// | `qsa_positions`   | u32    | `[T]` per-token context positions |
@@ -1571,8 +1571,10 @@ impl ActivationScratchLayout {
             // n_kv heads x 4 slots x 256), scales, RoPE tables, maps.
             qsa_k_pages: carver.carve_scratch_bytes(t * n_kv * 4 * 256, 256)?,
             qsa_v_pages: carver.carve_scratch_bytes(t * n_kv * 4 * 256, 256)?,
-            qsa_k_scales: carver.carve_scratch_f32(t * n_kv * 4)?,
-            qsa_v_scales: carver.carve_scratch_f32(t * n_kv * 4)?,
+            // Tier 3A: sized for the WIDER i4r scale plane (2 f32 per slot);
+            // the i8 store writes 1 f32 per slot and stays in bounds.
+            qsa_k_scales: carver.carve_scratch_f32(t * n_kv * 4 * 2)?,
+            qsa_v_scales: carver.carve_scratch_f32(t * n_kv * 4 * 2)?,
             qsa_rope_cos: carver.carve_scratch_f32(QSA_ROPE_ROWS * 32)?,
             qsa_rope_sin: carver.carve_scratch_f32(QSA_ROPE_ROWS * 32)?,
             qsa_positions: carver.carve_scratch_bytes(t * 4, 256)?,
@@ -2128,8 +2130,11 @@ impl ExactScratchLayout {
             qsa_k_w_f32: carver.carve_scratch_f32(n_qsa * head_dim)?,
             qsa_k_pages_all: carver.carve_scratch_bytes(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * head_dim, 256)?,
             qsa_v_pages_all: carver.carve_scratch_bytes(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * head_dim, 256)?,
-            qsa_k_scales_all: carver.carve_scratch_f32(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS)?,
-            qsa_v_scales_all: carver.carve_scratch_f32(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS)?,
+            // Tier 3A: sized for the WIDER i4r scale plane (2 f32 per slot,
+            // i4r code rows are half the i8 rows so the page planes are
+            // already oversized for i4r); the i8 stride is unchanged.
+            qsa_k_scales_all: carver.carve_scratch_f32(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * 2)?,
+            qsa_v_scales_all: carver.carve_scratch_f32(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * 2)?,
             qsa_rope_cos: carver.carve_scratch_f32(QSA_ROPE_ROWS * 32)?,
             qsa_rope_sin: carver.carve_scratch_f32(QSA_ROPE_ROWS * 32)?,
             hc_stream: carver.carve_scratch_bytes(t * hc * hidden * 2, 256)?,
@@ -3160,8 +3165,9 @@ mod tests {
         // Exact geometry: 10 QSA layers x pages x 2 KV heads x 4 slots.
         assert_eq!(layout.qsa_k_pages_all.byte_len, 10 * 163_840 * 2 * 4 * 256);
         assert_eq!(layout.qsa_v_pages_all.byte_len, 10 * 163_840 * 2 * 4 * 256);
-        assert_eq!(layout.qsa_k_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4);
-        assert_eq!(layout.qsa_v_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4);
+        // Tier 3A: scale planes sized for the i4r 2-f32-per-slot layout.
+        assert_eq!(layout.qsa_k_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4 * 2);
+        assert_eq!(layout.qsa_v_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4 * 2);
         let pool: u64 = [
             &layout.qsa_k_pages_all,
             &layout.qsa_v_pages_all,
@@ -3471,8 +3477,9 @@ mod tests {
         // Shared physical QSA pool is 1x (NOT 4x).
         assert_eq!(layout.qsa_k_pages_all.byte_len, 10 * 163_840 * 2 * 4 * 256);
         assert_eq!(layout.qsa_v_pages_all.byte_len, 10 * 163_840 * 2 * 4 * 256);
-        assert_eq!(layout.qsa_k_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4);
-        assert_eq!(layout.qsa_v_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4);
+        // Tier 3A: scale planes sized for the i4r 2-f32-per-slot layout.
+        assert_eq!(layout.qsa_k_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4 * 2);
+        assert_eq!(layout.qsa_v_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4 * 2);
         assert_eq!(layout.qsa_idx_blk_k_all.byte_len, 10 * 163_840 * 128 * 2);
         // Device page table: [4, 163_840] u32.
         assert_eq!(layout.qsa_page_table_dev.byte_len, 4 * 163_840 * 4);
