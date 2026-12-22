@@ -23,7 +23,10 @@
 #   FERRITE_ADAPTIVE_DRAFT=1    Adaptive DFlash2 draft depth
 #   FERRITE_ADAPTIVE_HOLD=4     Adaptive draft depth hold window
 #   FERRITE_DF_DRAFT_VOCAB=1    Reduced DFlash2 draft vocabulary
-#   FERRITE_MID_CKPT_STEP=65536 Mid-prefill checkpoint interval (tokens)
+#   FERRITE_MID_CKPT_STEP=4096  Tiered mid-prefill checkpoint interval (tokens)
+#   FERRITE_PREFILL_CHUNK=2048  Prefill chunk width (tokens)
+#   FERRITE_WIDE_HIP_GRAPH=1    Enable HIP graph capture for wide prefill chunks
+#   FERRITE_QSA_SPLITKV4=1      Split-KV QSA attention for long context
 
 set -euo pipefail
 
@@ -82,9 +85,14 @@ export FERRITE_REQUIRE_GPU="${FERRITE_REQUIRE_GPU:-1}"
 export FERRITE_BG_PREFAULT="${FERRITE_BG_PREFAULT:-1}"
 export FERRITE_SUFFIX_DRAFT="${FERRITE_SUFFIX_DRAFT:-1}"
 export FERRITE_ADAPTIVE_DRAFT="${FERRITE_ADAPTIVE_DRAFT:-1}"
+export FERRITE_ADAPTIVE_MIN_K="${FERRITE_ADAPTIVE_MIN_K:-3}"
 export FERRITE_ADAPTIVE_HOLD="${FERRITE_ADAPTIVE_HOLD:-4}"
 export FERRITE_DF_DRAFT_VOCAB="${FERRITE_DF_DRAFT_VOCAB:-1}"
-export FERRITE_MID_CKPT_STEP="${FERRITE_MID_CKPT_STEP:-65536}"
+export FERRITE_DF_FORK_JOIN="${FERRITE_DF_FORK_JOIN:-0}"
+export FERRITE_QSA_SPLITKV4="${FERRITE_QSA_SPLITKV4:-1}"
+export FERRITE_WIDE_HIP_GRAPH="${FERRITE_WIDE_HIP_GRAPH:-1}"
+export FERRITE_PREFILL_CHUNK="${FERRITE_PREFILL_CHUNK:-2048}"
+export FERRITE_MID_CKPT_STEP="${FERRITE_MID_CKPT_STEP:-4096}"
 
 # Auto-detect ROCm if ROCM_PATH is not explicitly set
 if [[ -z "${ROCM_PATH:-}" ]]; then
@@ -94,6 +102,9 @@ if [[ -z "${ROCM_PATH:-}" ]]; then
             break
         fi
     done
+fi
+if [[ -n "${ROCM_PATH:-}" && -d "${ROCM_PATH}/lib" ]]; then
+    export LD_LIBRARY_PATH="${ROCM_PATH}/lib:${LD_LIBRARY_PATH:-}"
 fi
 
 TARGET_DIR="${CARGO_TARGET_DIR:-${REPO_ROOT}/target}"
@@ -124,10 +135,12 @@ cleanup() {
     if [[ -n "${FERRITED_PID}" ]]; then
         wait "${FERRITED_PID}" 2>/dev/null || true
     fi
+    rm -f "${FERRITE_SOCKET}"
     exit "${code}"
 }
 trap cleanup EXIT INT TERM
 
+rm -f "${FERRITE_SOCKET}"
 echo "Starting ferrited (--live-gpu) on socket ${FERRITE_SOCKET}..."
 "${FERRITED_BIN}" \
     --socket "${FERRITE_SOCKET}" \
