@@ -1,0 +1,21 @@
+[package]
+name = "ferrite-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Zero-HTTP UDS IPC protocol and ferrited inference daemon for ferrite"
+
+[dependencies]
+thiserror.workspace = true
+# Zero-HTTP core crates (ADR 0001 stays pure): the engine bridge and the
+# `ferrited` daemon binary consume the runtime + weights readers directly.
+# `--live-gpu` additionally names the HAL HIP runtime + gfx1201 selector
+# (still zero-HTTP, ADR 0004 device isolation).
+ferrite-hal = { path = "../ferrite-hal" }
+ferrite-runtime = { path = "../ferrite-runtime" }
+ferrite-weights = { path = "../ferrite-weights" }
+# Signal doorbell for the `ferrited` daemon (SIGINT/SIGTERM); same pattern as
+# `ferrite-bench`'s flock usage. Not an HTTP/JSON-server dep.
+libc = "0.2"

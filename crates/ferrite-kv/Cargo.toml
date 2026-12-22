@@ -1,0 +1,12 @@
+[package]
+name = "ferrite-kv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Paged i8/i4r QSA KV cache pool, GDN recurrent state checkpoints, and Radix prefix cache"
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true

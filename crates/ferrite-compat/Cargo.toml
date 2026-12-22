@@ -1,0 +1,30 @@
+[package]
+name = "ferrite-compat"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Opt-in OpenAI-compatible HTTP/1.1 + SSE server bridging to the ferrited UDS daemon"
+
+[features]
+default = []
+http-compat = ["dep:ferrite-api", "dep:ferrite-weights", "dep:serde_json", "dep:libc"]
+
+[dependencies]
+ferrite-api = { path = "../ferrite-api", optional = true }
+# Real Qwen4 BPE tokenizer (Wave 15 Slice C): CPU-only .rad reader, opt-in
+# like the rest of http-compat so the default build stays dependency-free.
+ferrite-weights = { path = "../ferrite-weights", optional = true }
+serde_json = { version = "1", optional = true }
+# Signal doorbell for the `ferrite-http` binary (SIGINT/SIGTERM); same pattern
+# as `ferrite-bench`'s flock usage. Optional: only the feature-gated bin needs
+# it, so the default build's dependency graph stays untouched.
+libc = { version = "0.2", optional = true }
+
+# Opt-in HTTP server binary: built only with `--features http-compat`, so
+# the default workspace build keeps zero HTTP dependencies (ADR 0001).
+[[bin]]
+name = "ferrite-http"
+path = "src/bin/ferrite-http.rs"
+required-features = ["http-compat"]

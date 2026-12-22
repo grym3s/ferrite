@@ -1,0 +1,149 @@
+use std::{env, path::PathBuf, process::Command};
+
+const KERNELS: [(&str, &str); 22] = [
+    (
+        "../../kernels/hip/gfx1201/ferrite_step_advance.hip",
+        "ferrite_step_advance.hsaco|FERRITE_STEP_ADVANCE_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_router_topk.hip",
+        "ferrite_router_topk.hsaco|FERRITE_ROUTER_TOPK_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_gdn_recurrent.hip",
+        "ferrite_gdn_recurrent.hsaco|FERRITE_GDN_RECURRENT_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_moe_iqr_fused.hip",
+        "ferrite_moe_iqr_fused.hsaco|FERRITE_MOE_IQR_FUSED_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_attn_qsa_decode.hip",
+        "ferrite_attn_qsa_decode.hsaco|FERRITE_ATTN_QSA_DECODE_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_dflash2.hip",
+        "ferrite_dflash2.hsaco|FERRITE_DFLASH2_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_hc_norm_quant.hip",
+        "ferrite_hc_norm_quant.hsaco|FERRITE_HC_NORM_QUANT_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_wmma_moe.hip",
+        "ferrite_wmma_moe.hsaco|FERRITE_WMMA_MOE_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_wmma_fp8_gemm.hip",
+        "ferrite_wmma_fp8_gemm.hsaco|FERRITE_WMMA_FP8_GEMM_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_qsa_usel_prefill.hip",
+        "ferrite_qsa_usel_prefill.hsaco|FERRITE_QSA_USEL_PREFILL_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_lm_head.hip",
+        "ferrite_lm_head.hsaco|FERRITE_LM_HEAD_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_qknorm_rope_kv.hip",
+        "ferrite_qknorm_rope_kv.hsaco|FERRITE_QKNORM_ROPE_KV_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_gdn_conv_scan.hip",
+        "ferrite_gdn_conv_scan.hsaco|FERRITE_GDN_CONV_SCAN_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_wmma_moe_down.hip",
+        "ferrite_wmma_moe_down.hsaco|FERRITE_WMMA_MOE_DOWN_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_dense_trunk.hip",
+        "ferrite_dense_trunk.hsaco|FERRITE_DENSE_TRUNK_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_wmma_moe_grouped.hip",
+        "ferrite_wmma_moe_grouped.hsaco|FERRITE_WMMA_MOE_GROUPED_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_dflash2_drafter.hip",
+        "ferrite_dflash2_drafter.hsaco|FERRITE_DFLASH2_DRAFTER_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_ple_gpu.hip",
+        "ferrite_ple_gpu.hsaco|FERRITE_PLE_GPU_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_moe_trellis_grouped_exact.hip",
+        "ferrite_moe_trellis_grouped_exact.hsaco|FERRITE_MOE_TRELLIS_GROUPED_EXACT_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_perf_fused.hip",
+        "ferrite_perf_fused.hsaco|FERRITE_PERF_FUSED_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_qsa_indexer.hip",
+        "ferrite_qsa_indexer.hsaco|FERRITE_QSA_INDEXER_HSACO",
+    ),
+    (
+        "../../kernels/hip/gfx1201/ferrite_gdn_chunk_wy.hip",
+        "ferrite_gdn_chunk_wy.hsaco|FERRITE_GDN_CHUNK_WY_HSACO",
+    ),
+];
+
+fn main() {
+    println!("cargo:rerun-if-env-changed=ROCM_PATH");
+    println!("cargo:rerun-if-changed=../../kernels/hip/gfx1201/ferrite_common.h");
+    for (source, _) in KERNELS {
+        println!("cargo:rerun-if-changed={source}");
+    }
+
+    let rocm = env::var_os("ROCM_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/opt/rocm/core-10.1"));
+    let clang = rocm.join("lib/llvm/bin/clang++");
+    let hipcc = rocm.join("bin/hipcc");
+    let compiler = if clang.is_file() {
+        Some(clang)
+    } else if hipcc.is_file() {
+        Some(hipcc)
+    } else {
+        None
+    };
+
+    let Some(compiler) = compiler else {
+        println!(
+            "cargo:warning=ROCm 10.1 compiler not found; skipping gfx1201 HSACO build. Build inside a ROCm 10.1 toolchain container or set ROCM_PATH."
+        );
+        return;
+    };
+
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR set by Cargo"));
+    for (source, spec) in KERNELS {
+        let (out_name, env_key) = spec.split_once('|').expect("name|env");
+        let out = out_dir.join(out_name);
+        let result = Command::new(&compiler)
+            .arg("-x")
+            .arg("hip")
+            .arg("--offload-arch=gfx1201")
+            // ROCm 10.1 clang 24 removed --genco; --offload-device-only is mandatory.
+            .arg("--offload-device-only")
+            .arg("-O2")
+            .arg("-I../../kernels/hip/gfx1201")
+            .arg(source)
+            .arg("-o")
+            .arg(&out)
+            .output()
+            .unwrap_or_else(|e| panic!("failed to invoke {}: {e}", compiler.display()));
+
+        if !result.status.success() {
+            panic!(
+                "gfx1201 HSACO build failed for {source} ({}):\n{}\n{}",
+                result.status,
+                String::from_utf8_lossy(&result.stdout),
+                String::from_utf8_lossy(&result.stderr)
+            );
+        }
+        println!("cargo:rustc-env={env_key}={}", out.display());
+    }
+}

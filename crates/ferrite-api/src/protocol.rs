@@ -1,0 +1,474 @@
+//! Binary wire framing for the ferrite local IPC protocol v1.
+//!
+//! Every message is a fixed 20-byte little-endian `FrameHeader` followed by
+//! `payload_len` payload bytes. No JSON, no serde on the hot path: all
+//! integers are native-endian-agnostic LE encodings via `to_le_bytes`.
+
+use std::io::{Read, Write};
+
+use thiserror::Error;
+
+/// Frame magic: bytes `I D 4 R` (LE value `0x5234_4449`).
+pub const MAGIC: u32 = 0x5234_4449;
+/// Protocol version this crate speaks.
+pub const VERSION: u16 = 1;
+/// Size of the fixed frame header in bytes.
+pub const HEADER_LEN: usize = 20;
+/// Payloads larger than this are rejected before allocation (16 MiB).
+pub const MAX_PAYLOAD_LEN: u32 = 16 * 1024 * 1024;
+
+/// Frame kinds for protocol v1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u16)]
+pub enum FrameKind {
+    /// Client liveness probe (empty payload).
+    Ping = 1,
+    /// Server answer to `Ping` (empty payload, same `seq_id`).
+    Pong = 2,
+    /// Generation request: `u32 count` + `count` LE `u32` token ids.
+    SubmitTokens = 3,
+    /// One generated token: single LE `u32` token id.
+    TokenDelta = 4,
+    /// Stream end: `u8 status` + `u32 token_count` + optional UTF-8 detail.
+    Finish = 5,
+    /// Stats request (empty payload) and reply (24-byte `EngineStats`).
+    Stats = 6,
+    /// Cancel the in-flight request named by the frame's `seq_id`.
+    Cancel = 7,
+    /// Generation request with 36-byte `SamplingParams` + `encode_token_request(tokens)`.
+    SubmitWithParams = 8,
+    /// Batch of generated tokens: `u32 count` + `count` LE `u32` token ids.
+    TokenBatch = 10,
+}
+
+impl FrameKind {
+    fn from_u16(v: u16) -> Result<Self, ProtocolError> {
+        match v {
+            1 => Ok(FrameKind::Ping),
+            2 => Ok(FrameKind::Pong),
+            3 => Ok(FrameKind::SubmitTokens),
+            4 => Ok(FrameKind::TokenDelta),
+            5 => Ok(FrameKind::Finish),
+            6 => Ok(FrameKind::Stats),
+            7 => Ok(FrameKind::Cancel),
+            8 => Ok(FrameKind::SubmitWithParams),
+            10 => Ok(FrameKind::TokenBatch),
+            _ => Err(ProtocolError::BadKind(v)),
+        }
+    }
+}
+
+/// Fixed 20-byte frame header.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FrameHeader {
+    pub magic: u32,
+    pub version: u16,
+    pub kind: u16,
+    pub payload_len: u32,
+    pub seq_id: u64,
+}
+
+impl FrameHeader {
+    pub fn new(kind: FrameKind, payload_len: u32, seq_id: u64) -> Self {
+        FrameHeader { magic: MAGIC, version: VERSION, kind: kind as u16, payload_len, seq_id }
+    }
+
+    pub fn encode(&self) -> [u8; HEADER_LEN] {
+        let mut b = [0u8; HEADER_LEN];
+        b[0..4].copy_from_slice(&self.magic.to_le_bytes());
+        b[4..6].copy_from_slice(&self.version.to_le_bytes());
+        b[6..8].copy_from_slice(&self.kind.to_le_bytes());
+        b[8..12].copy_from_slice(&self.payload_len.to_le_bytes());
+        b[12..20].copy_from_slice(&self.seq_id.to_le_bytes());
+        b
+    }
+
+    pub fn decode(b: &[u8; HEADER_LEN]) -> Result<Self, ProtocolError> {
+        let header = FrameHeader {
+            magic: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+            version: u16::from_le_bytes(b[4..6].try_into().unwrap()),
+            kind: u16::from_le_bytes(b[6..8].try_into().unwrap()),
+            payload_len: u32::from_le_bytes(b[8..12].try_into().unwrap()),
+            seq_id: u64::from_le_bytes(b[12..20].try_into().unwrap()),
+        };
+        if header.magic != MAGIC {
+            return Err(ProtocolError::BadMagic(header.magic));
+        }
+        if header.version != VERSION {
+            return Err(ProtocolError::BadVersion(header.version));
+        }
+        if header.payload_len > MAX_PAYLOAD_LEN {
+            return Err(ProtocolError::PayloadTooLarge(header.payload_len));
+        }
+        FrameKind::from_u16(header.kind)?;
+        Ok(header)
+    }
+
+    pub fn kind(&self) -> Result<FrameKind, ProtocolError> {
+        FrameKind::from_u16(self.kind)
+    }
+}
+
+/// Engine counters returned by a `Stats` reply.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct EngineStats {
+    pub requests: u64,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+}
+
+impl EngineStats {
+    pub fn encode(&self) -> [u8; 24] {
+        let mut b = [0u8; 24];
+        b[0..8].copy_from_slice(&self.requests.to_le_bytes());
+        b[8..16].copy_from_slice(&self.prompt_tokens.to_le_bytes());
+        b[16..24].copy_from_slice(&self.completion_tokens.to_le_bytes());
+        b
+    }
+
+    pub fn decode(p: &[u8]) -> Result<Self, ProtocolError> {
+        if p.len() != 24 {
+            return Err(ProtocolError::BadPayload("stats"));
+        }
+        Ok(EngineStats {
+            requests: u64::from_le_bytes(p[0..8].try_into().unwrap()),
+            prompt_tokens: u64::from_le_bytes(p[8..16].try_into().unwrap()),
+            completion_tokens: u64::from_le_bytes(p[16..24].try_into().unwrap()),
+        })
+    }
+}
+
+/// Per-request sampling parameters and thinking token budget (36-byte LE wire encoding).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SamplingParams {
+    pub temperature: f32,
+    pub top_p: f32,
+    pub top_k: u32,
+    pub min_p: f32,
+    pub presence_penalty: f32,
+    pub thinking_token_budget: u32,
+    pub max_tokens: u32,
+    pub seed: u64,
+}
+
+impl Default for SamplingParams {
+    fn default() -> Self {
+        Self {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            thinking_token_budget: 0,
+            max_tokens: 0,
+            seed: 0,
+        }
+    }
+}
+
+impl SamplingParams {
+    /// Encode into 36 little-endian bytes.
+    pub fn encode(&self) -> [u8; 36] {
+        let mut b = [0u8; 36];
+        b[0..4].copy_from_slice(&self.temperature.to_le_bytes());
+        b[4..8].copy_from_slice(&self.top_p.to_le_bytes());
+        b[8..12].copy_from_slice(&self.top_k.to_le_bytes());
+        b[12..16].copy_from_slice(&self.min_p.to_le_bytes());
+        b[16..20].copy_from_slice(&self.presence_penalty.to_le_bytes());
+        b[20..24].copy_from_slice(&self.thinking_token_budget.to_le_bytes());
+        b[24..28].copy_from_slice(&self.max_tokens.to_le_bytes());
+        b[28..36].copy_from_slice(&self.seed.to_le_bytes());
+        b
+    }
+
+    /// Decode from a 36-byte little-endian slice.
+    pub fn decode(p: &[u8]) -> ProtoResult<Self> {
+        if p.len() != 36 {
+            return Err(ProtocolError::BadPayload("sampling_params"));
+        }
+        Ok(Self {
+            temperature: f32::from_le_bytes(p[0..4].try_into().unwrap()),
+            top_p: f32::from_le_bytes(p[4..8].try_into().unwrap()),
+            top_k: u32::from_le_bytes(p[8..12].try_into().unwrap()),
+            min_p: f32::from_le_bytes(p[12..16].try_into().unwrap()),
+            presence_penalty: f32::from_le_bytes(p[16..20].try_into().unwrap()),
+            thinking_token_budget: u32::from_le_bytes(p[20..24].try_into().unwrap()),
+            max_tokens: u32::from_le_bytes(p[24..28].try_into().unwrap()),
+            seed: u64::from_le_bytes(p[28..36].try_into().unwrap()),
+        })
+    }
+}
+
+#[derive(Error, Debug)]
+pub enum ProtocolError {
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("bad frame magic 0x{0:08x}")]
+    BadMagic(u32),
+    #[error("unsupported protocol version {0}")]
+    BadVersion(u16),
+    #[error("payload too large: {0} bytes")]
+    PayloadTooLarge(u32),
+    #[error("unknown frame kind {0}")]
+    BadKind(u16),
+    #[error("malformed {0} payload")]
+    BadPayload(&'static str),
+}
+
+pub type ProtoResult<T> = Result<T, ProtocolError>;
+
+/// Write one frame (header + payload) and flush it to the peer.
+pub fn write_frame(w: &mut impl Write, kind: FrameKind, seq_id: u64, payload: &[u8]) -> ProtoResult<()> {
+    let h = FrameHeader::new(kind, payload.len() as u32, seq_id);
+    w.write_all(&h.encode())?;
+    w.write_all(payload)?;
+    w.flush()?;
+    Ok(())
+}
+
+/// Read one frame (header + payload) from the stream.
+pub fn read_frame(r: &mut impl Read) -> ProtoResult<(FrameHeader, Vec<u8>)> {
+    let mut hb = [0u8; HEADER_LEN];
+    r.read_exact(&mut hb)?;
+    let h = FrameHeader::decode(&hb)?;
+    let mut payload = vec![0u8; h.payload_len as usize];
+    r.read_exact(&mut payload)?;
+    Ok((h, payload))
+}
+
+fn encode_u32_vec(tokens: &[u32]) -> Vec<u8> {
+    let mut v = Vec::with_capacity(4 + 4 * tokens.len());
+    v.extend_from_slice(&(tokens.len() as u32).to_le_bytes());
+    for t in tokens {
+        v.extend_from_slice(&t.to_le_bytes());
+    }
+    v
+}
+
+fn decode_u32_vec_into(p: &[u8], tag: &'static str, out: &mut Vec<u32>) -> ProtoResult<()> {
+    let hdr = p.get(..4).ok_or(ProtocolError::BadPayload(tag))?;
+    let count = u32::from_le_bytes(hdr.try_into().unwrap()) as usize;
+    let expected = count
+        .checked_mul(4)
+        .and_then(|n| n.checked_add(4))
+        .ok_or(ProtocolError::BadPayload(tag))?;
+    if p.len() != expected {
+        return Err(ProtocolError::BadPayload(tag));
+    }
+    out.clear();
+    out.reserve(count);
+    for i in 0..count {
+        out.push(u32::from_le_bytes(p[4 + 4 * i..8 + 4 * i].try_into().unwrap()));
+    }
+    Ok(())
+}
+
+/// Encode a `SubmitTokens` payload: `u32 count` + `count` LE `u32` token ids.
+pub fn encode_token_request(tokens: &[u32]) -> Vec<u8> {
+    encode_u32_vec(tokens)
+}
+
+/// Decode a `SubmitTokens` payload, verifying the declared count.
+pub fn decode_token_request(p: &[u8]) -> ProtoResult<Vec<u32>> {
+    let mut tokens = Vec::new();
+    decode_u32_vec_into(p, "submit", &mut tokens)?;
+    Ok(tokens)
+}
+
+/// Encode a `TokenBatch` payload: `u32 count` + `count` LE `u32` token ids.
+pub fn encode_token_batch(tokens: &[u32]) -> Vec<u8> {
+    encode_u32_vec(tokens)
+}
+
+/// Decode a `TokenBatch` payload into an existing buffer, verifying the declared count.
+pub fn decode_token_batch_into(payload: &[u8], out: &mut Vec<u32>) -> ProtoResult<()> {
+    decode_u32_vec_into(payload, "token_batch", out)
+}
+
+/// Decode a `TokenBatch` payload, verifying the declared count.
+pub fn decode_token_batch(payload: &[u8]) -> Result<Vec<u32>, ProtocolError> {
+    let mut tokens = Vec::new();
+    decode_token_batch_into(payload, &mut tokens)?;
+    Ok(tokens)
+}
+
+/// Encode a `SubmitWithParams` payload: 36-byte `SamplingParams` + `encode_token_request(tokens)`.
+pub fn encode_submit_with_params(tokens: &[u32], params: SamplingParams) -> Vec<u8> {
+    let tok_bytes = encode_token_request(tokens);
+    let mut v = Vec::with_capacity(36 + tok_bytes.len());
+    v.extend_from_slice(&params.encode());
+    v.extend_from_slice(&tok_bytes);
+    v
+}
+
+/// Decode a `SubmitWithParams` payload into `(SamplingParams, tokens)`.
+pub fn decode_submit_with_params(p: &[u8]) -> ProtoResult<(SamplingParams, Vec<u32>)> {
+    if p.len() < 40 {
+        return Err(ProtocolError::BadPayload("submit_with_params"));
+    }
+    let params = SamplingParams::decode(&p[..36])?;
+    let tokens = decode_token_request(&p[36..])?;
+    Ok((params, tokens))
+}
+
+/// Encode a `TokenDelta` payload: one LE `u32` token id.
+pub fn encode_delta(token: u32) -> [u8; 4] {
+    token.to_le_bytes()
+}
+
+/// Decode a `TokenDelta` payload.
+pub fn decode_delta(p: &[u8]) -> ProtoResult<u32> {
+    let b: [u8; 4] = p.try_into().map_err(|_| ProtocolError::BadPayload("delta"))?;
+    Ok(u32::from_le_bytes(b))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_roundtrip_and_layout() {
+        let h = FrameHeader::new(FrameKind::SubmitTokens, 12, 0xDEAD_BEEF_CAFE_F00D);
+        let b = h.encode();
+        assert_eq!(b.len(), HEADER_LEN);
+        assert_eq!(&b[0..4], b"ID4R"); // magic bytes, LE
+        assert_eq!(u16::from_le_bytes(b[4..6].try_into().unwrap()), 1);
+        assert_eq!(FrameHeader::decode(&b).unwrap(), h);
+        assert_eq!(h.kind().unwrap(), FrameKind::SubmitTokens);
+    }
+
+    #[test]
+    fn decode_rejects_bad_fields() {
+        let mut b = FrameHeader::new(FrameKind::Ping, 0, 1).encode();
+        b[0] = b'X';
+        assert!(matches!(FrameHeader::decode(&b), Err(ProtocolError::BadMagic(_))));
+        let mut b = FrameHeader::new(FrameKind::Ping, 0, 1).encode();
+        b[4] = 9;
+        assert!(matches!(FrameHeader::decode(&b), Err(ProtocolError::BadVersion(9))));
+        let mut b = FrameHeader::new(FrameKind::Ping, 0, 1).encode();
+        b[6] = 99;
+        assert!(matches!(FrameHeader::decode(&b), Err(ProtocolError::BadKind(99))));
+        let mut b = FrameHeader::new(FrameKind::Ping, 0, 1).encode();
+        b[8..12].copy_from_slice(&(MAX_PAYLOAD_LEN + 1).to_le_bytes());
+        assert!(matches!(FrameHeader::decode(&b), Err(ProtocolError::PayloadTooLarge(_))));
+    }
+
+    #[test]
+    fn token_request_roundtrip() {
+        let tokens = vec![1u32, 2, 3, u32::MAX];
+        let p = encode_token_request(&tokens);
+        assert_eq!(p.len(), 4 + 4 * tokens.len());
+        assert_eq!(decode_token_request(&p).unwrap(), tokens);
+        assert!(matches!(decode_token_request(&[4, 0, 0, 0, 1, 2]), Err(ProtocolError::BadPayload(_))));
+    }
+
+    #[test]
+    fn stats_roundtrip() {
+        let s = EngineStats { requests: 7, prompt_tokens: 128, completion_tokens: 64 };
+        assert_eq!(EngineStats::decode(&s.encode()).unwrap(), s);
+        assert!(EngineStats::decode(&[0u8; 23]).is_err());
+    }
+
+    #[test]
+    fn frame_roundtrip_over_bytes() {
+        let mut buf = Vec::new();
+        write_frame(&mut buf, FrameKind::TokenDelta, 42, &encode_delta(7)).unwrap();
+        let (h, p) = read_frame(&mut buf.as_slice()).unwrap();
+        assert_eq!(h.kind().unwrap(), FrameKind::TokenDelta);
+        assert_eq!(h.seq_id, 42);
+        assert_eq!(decode_delta(&p).unwrap(), 7);
+    }
+
+    #[test]
+    fn sampling_params_roundtrip_and_defaults() {
+        let def = SamplingParams::default();
+        assert_eq!(def.temperature, 0.0);
+        assert_eq!(def.top_p, 1.0);
+        assert_eq!(def.top_k, 0);
+        assert_eq!(def.min_p, 0.0);
+        assert_eq!(def.presence_penalty, 0.0);
+        assert_eq!(def.thinking_token_budget, 0);
+        assert_eq!(def.max_tokens, 0);
+        assert_eq!(def.seed, 0);
+        assert_eq!(SamplingParams::decode(&def.encode()).unwrap(), def);
+
+        let p = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 40,
+            min_p: 0.05,
+            presence_penalty: 1.5,
+            thinking_token_budget: 2048,
+            max_tokens: 4096,
+            seed: 0xDEAD_BEEF_CAFE_1234,
+        };
+        let enc = p.encode();
+        assert_eq!(enc.len(), 36);
+        assert_eq!(SamplingParams::decode(&enc).unwrap(), p);
+        assert!(matches!(SamplingParams::decode(&[0u8; 35]), Err(ProtocolError::BadPayload("sampling_params"))));
+        assert!(matches!(SamplingParams::decode(&[0u8; 37]), Err(ProtocolError::BadPayload("sampling_params"))));
+    }
+
+    #[test]
+    fn submit_with_params_roundtrip() {
+        let params = SamplingParams {
+            temperature: 0.6,
+            top_p: 0.9,
+            top_k: 20,
+            min_p: 0.02,
+            presence_penalty: 0.5,
+            thinking_token_budget: 1024,
+            max_tokens: 8192,
+            seed: 42,
+        };
+        let tokens = vec![100u32, 200, 300, u32::MAX];
+        let payload = encode_submit_with_params(&tokens, params);
+        assert_eq!(payload.len(), 36 + 4 + 4 * tokens.len());
+        let (dec_params, dec_tokens) = decode_submit_with_params(&payload).unwrap();
+        assert_eq!(dec_params, params);
+        assert_eq!(dec_tokens, tokens);
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, FrameKind::SubmitWithParams, 99, &payload).unwrap();
+        let (hdr, frame_payload) = read_frame(&mut buf.as_slice()).unwrap();
+        assert_eq!(hdr.kind().unwrap(), FrameKind::SubmitWithParams);
+        assert_eq!(hdr.seq_id, 99);
+        let (fp, ft) = decode_submit_with_params(&frame_payload).unwrap();
+        assert_eq!(fp, params);
+        assert_eq!(ft, tokens);
+
+        assert!(matches!(decode_submit_with_params(&[0u8; 39]), Err(ProtocolError::BadPayload("submit_with_params"))));
+        let mut truncated = payload.clone();
+        truncated.pop();
+        assert!(matches!(decode_submit_with_params(&truncated), Err(ProtocolError::BadPayload("submit"))));
+    }
+
+    #[test]
+    fn token_batch_roundtrip() {
+        let empty: Vec<u32> = Vec::new();
+        let enc_empty = encode_token_batch(&empty);
+        assert_eq!(enc_empty.len(), 4);
+        assert_eq!(decode_token_batch(&enc_empty).unwrap(), empty);
+
+        let batch = vec![10u32, 20, 30, 40, u32::MAX];
+        let payload = encode_token_batch(&batch);
+        assert_eq!(payload.len(), 4 + 4 * batch.len());
+        assert_eq!(decode_token_batch(&payload).unwrap(), batch);
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, FrameKind::TokenBatch, 123, &payload).unwrap();
+        let (hdr, frame_payload) = read_frame(&mut buf.as_slice()).unwrap();
+        assert_eq!(hdr.kind().unwrap(), FrameKind::TokenBatch);
+        assert_eq!(hdr.seq_id, 123);
+        assert_eq!(decode_token_batch(&frame_payload).unwrap(), batch);
+
+        assert!(matches!(
+            decode_token_batch(&[0u8; 3]),
+            Err(ProtocolError::BadPayload("token_batch"))
+        ));
+        assert!(matches!(
+            decode_token_batch(&[2, 0, 0, 0, 1, 0, 0, 0]),
+            Err(ProtocolError::BadPayload("token_batch"))
+        ));
+    }
+}

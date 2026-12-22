@@ -1,0 +1,16 @@
+[package]
+name = "ferrite-bench"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Zero-spill HSACO ELF gate, .rad container inspector, and gfx1201 parity/performance benchmarks"
+
+[dependencies]
+libc = "0.2"
+ferrite-hal = { path = "../ferrite-hal" }
+ferrite-kernels = { path = "../ferrite-kernels" }
+ferrite-kv = { path = "../ferrite-kv" }
+ferrite-runtime = { path = "../ferrite-runtime" }
+ferrite-weights = { path = "../ferrite-weights" }

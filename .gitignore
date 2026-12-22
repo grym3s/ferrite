@@ -1,0 +1,10 @@
+/target
+*.hsaco
+*.swp
+.DS_Store
+*.log
+.env
+*.rad
+**/*.gpu
+gpucore.*.gpu
+.rocprofv3/

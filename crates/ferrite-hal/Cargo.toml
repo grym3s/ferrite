@@ -1,0 +1,13 @@
+[package]
+name = "ferrite-hal"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Dynamic HIP/HSA HAL, gfx1201 device selector, VRAM arena, and direct HSA AQL tape builder"
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+libloading.workspace = true

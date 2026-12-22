@@ -1,0 +1,20 @@
+[package]
+name = "ferrite-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+keywords.workspace = true
+categories.workspace = true
+description = "Qwen4-35B-A3B runtime engine, VRAM budget solver, PLE N-gram host offloader, and DFlash2 verifier"
+
+[dependencies]
+libc = "0.2"
+ferrite-hal = { path = "../ferrite-hal" }
+ferrite-kernels = { path = "../ferrite-kernels" }
+ferrite-kv = { path = "../ferrite-kv" }
+ferrite-weights = { path = "../ferrite-weights" }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+libloading.workspace = true
