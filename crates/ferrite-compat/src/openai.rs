@@ -11,16 +11,20 @@
 
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+use ferrite_api::protocol::{
+    FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_ERROR, FINISH_LENGTH, FINISH_OK,
+};
 use ferrite_api::uds::Generator;
-use ferrite_api::{EngineStats, FerriteClient, SamplingParams, StreamHandle};
+use ferrite_api::{EngineStats, FerriteClient, ProtocolError, SamplingParams, StreamHandle};
 // Re-exported so `http-compat` consumers (and loopback tests) get the real
 // tokenizer without depending on ferrite-weights directly.
 pub use ferrite_weights::{RadContainer, RadTokenizer};
@@ -33,6 +37,25 @@ pub const DEFAULT_MAX_TOKENS: usize = 16384;
 /// Default maximum context length advertised on `/v1/models` (640K tokens,
 /// matching `ferrited`'s `DEFAULT_SERVE_MAX_PROMPT_TOKENS` and `FERRITE_MAX_CONTEXT`).
 pub const DEFAULT_MAX_CONTEXT: usize = 655_360;
+
+/// Maximum accepted HTTP request body size (64 MiB).
+pub const MAX_HTTP_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// Default maximum concurrent HTTP handler connections.
+pub const DEFAULT_MAX_HTTP_CONNS: usize = 64;
+
+fn parse_max_http_conns(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&v| v > 0)
+        .unwrap_or(DEFAULT_MAX_HTTP_CONNS)
+}
+
+/// Resolve the HTTP concurrency cap from `FERRITE_HTTP_MAX_CONNS`, defaulting
+/// to [`DEFAULT_MAX_HTTP_CONNS`] (`64`).
+pub fn max_http_conns() -> usize {
+    let raw = std::env::var("FERRITE_HTTP_MAX_CONNS").ok();
+    parse_max_http_conns(raw.as_deref())
+}
 
 fn parse_max_context(raw: Option<&str>) -> usize {
     raw.and_then(|v| v.trim().parse::<usize>().ok())
@@ -245,6 +268,25 @@ impl CompatServer {
         tokenizer: Option<Arc<RadTokenizer>>,
         aliases: Option<&[String]>,
     ) -> io::Result<Self> {
+        Self::bind_with_aliases_and_limit(
+            http_addr,
+            ipc_socket,
+            model_name,
+            tokenizer,
+            aliases,
+            max_http_conns(),
+        )
+    }
+
+    /// Bind with an explicit alias list and explicit HTTP concurrency limit.
+    pub fn bind_with_aliases_and_limit(
+        http_addr: &str,
+        ipc_socket: impl AsRef<Path>,
+        model_name: &str,
+        tokenizer: Option<Arc<RadTokenizer>>,
+        aliases: Option<&[String]>,
+        max_conns: usize,
+    ) -> io::Result<Self> {
         let mode = Arc::new(match tokenizer {
             Some(t) => CompatTokenizer::rad(t),
             None => CompatTokenizer::ByteFallback,
@@ -261,7 +303,10 @@ impl CompatServer {
         };
         let accept_requests = Arc::new(AtomicU64::new(0));
         let accept_in_flight = Arc::new(AtomicU64::new(0));
+        let accept_waiting = Arc::new(AtomicU64::new(0));
         let accept_completions = Arc::new(AtomicU64::new(0));
+        let active_conns = Arc::new(AtomicUsize::new(0));
+        let max_conns = max_conns.max(1);
         let started = Instant::now();
         let started_at = now_epoch();
         let accept_thread = thread::spawn(move || {
@@ -270,14 +315,25 @@ impl CompatServer {
                     break;
                 }
                 let Ok(stream) = stream else { continue };
+                let prev = active_conns.fetch_add(1, Ordering::AcqRel);
+                if prev >= max_conns {
+                    active_conns.fetch_sub(1, Ordering::AcqRel);
+                    let mut sock = stream;
+                    let _ = sock.set_write_timeout(Some(Duration::from_millis(250)));
+                    let _ = respond_service_unavailable(&mut sock);
+                    continue;
+                }
+                let conns = active_conns.clone();
                 let ipc = accept_ipc.clone();
                 let model = accept_model.clone();
                 let aliases = accept_aliases.clone();
                 let requests = accept_requests.clone();
                 let in_flight = accept_in_flight.clone();
+                let waiting = accept_waiting.clone();
                 let completions = accept_completions.clone();
                 let mode = mode.clone();
                 thread::spawn(move || {
+                    let _conn_guard = ConnGuard(conns);
                     let _ = handle_connection(
                         stream,
                         &ipc,
@@ -285,6 +341,7 @@ impl CompatServer {
                         &aliases,
                         &requests,
                         &in_flight,
+                        &waiting,
                         &completions,
                         started.elapsed().as_secs(),
                         started_at,
@@ -335,7 +392,71 @@ struct Request {
     body: Vec<u8>,
 }
 
-fn read_request(r: &mut BufReader<TcpStream>) -> io::Result<Option<Request>> {
+enum ReadError {
+    Io(io::Error),
+    TooLarge,
+    BadRequest(&'static str),
+}
+
+impl From<io::Error> for ReadError {
+    fn from(e: io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+fn read_chunk_crlf(r: &mut BufReader<TcpStream>) -> Result<(), ReadError> {
+    let mut b = [0u8; 1];
+    r.read_exact(&mut b)?;
+    if b[0] == b'\r' {
+        let mut lf = [0u8; 1];
+        r.read_exact(&mut lf)?;
+        if lf[0] != b'\n' {
+            return Err(ReadError::BadRequest("malformed chunk CRLF"));
+        }
+    } else if b[0] != b'\n' {
+        return Err(ReadError::BadRequest("malformed chunk CRLF"));
+    }
+    Ok(())
+}
+
+fn read_chunked_body(r: &mut BufReader<TcpStream>) -> Result<Vec<u8>, ReadError> {
+    let mut body = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        if r.read_line(&mut size_line)? == 0 {
+            return Err(ReadError::BadRequest("unexpected EOF in chunked body"));
+        }
+        let hex = size_line.split(';').next().unwrap_or("").trim();
+        if hex.is_empty() {
+            return Err(ReadError::BadRequest("empty chunk size"));
+        }
+        let chunk_size = usize::from_str_radix(hex, 16)
+            .map_err(|_| ReadError::BadRequest("invalid chunk size"))?;
+        if chunk_size == 0 {
+            loop {
+                let mut trailer = String::new();
+                if r.read_line(&mut trailer)? == 0 || trailer.trim().is_empty() {
+                    break;
+                }
+            }
+            break;
+        }
+        if body
+            .len()
+            .checked_add(chunk_size)
+            .is_none_or(|total| total > MAX_HTTP_BODY_BYTES)
+        {
+            return Err(ReadError::TooLarge);
+        }
+        let start = body.len();
+        body.resize(start + chunk_size, 0);
+        r.read_exact(&mut body[start..])?;
+        read_chunk_crlf(r)?;
+    }
+    Ok(body)
+}
+
+fn read_request(r: &mut BufReader<TcpStream>) -> Result<Option<Request>, ReadError> {
     let mut line = String::new();
     if r.read_line(&mut line)? == 0 {
         return Ok(None);
@@ -344,23 +465,58 @@ fn read_request(r: &mut BufReader<TcpStream>) -> io::Result<Option<Request>> {
     let method = parts.next().unwrap_or_default().to_string();
     let path = parts.next().unwrap_or_default().to_string();
     let mut content_length = 0usize;
+    let mut is_chunked = false;
+    let mut header_bytes = line.len();
+    const MAX_HEADER_BYTES: usize = 256 * 1024;
     loop {
         let mut header = String::new();
         if r.read_line(&mut header)? == 0 {
             break;
         }
+        header_bytes = header_bytes.saturating_add(header.len());
+        if header_bytes > MAX_HEADER_BYTES {
+            return Err(ReadError::TooLarge);
+        }
         if header.trim().is_empty() {
             break;
         }
-        if let Some(v) = header.to_ascii_lowercase().strip_prefix("content-length:") {
-            content_length = v.trim().parse().unwrap_or(0);
+        let lower = header.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            let parsed = v
+                .trim()
+                .parse::<usize>()
+                .map_err(|_| ReadError::BadRequest("invalid Content-Length"))?;
+            if parsed > MAX_HTTP_BODY_BYTES {
+                return Err(ReadError::TooLarge);
+            }
+            content_length = parsed;
+        } else if let Some(v) = lower.strip_prefix("transfer-encoding:") {
+            if v.split(',').any(|p| p.trim() == "chunked") {
+                is_chunked = true;
+            }
         }
     }
-    let mut body = vec![0u8; content_length];
-    if content_length > 0 {
-        r.read_exact(&mut body)?;
-    }
+    let body = if is_chunked {
+        read_chunked_body(r)?
+    } else if content_length > 0 {
+        let mut buf = vec![0u8; content_length];
+        r.read_exact(&mut buf)?;
+        buf
+    } else {
+        Vec::new()
+    };
     Ok(Some(Request { method, path, body }))
+}
+
+fn respond_service_unavailable(w: &mut TcpStream) -> io::Result<()> {
+    let body = br#"{"error":{"message":"server busy: too many concurrent connections","type":"server_error"}}"#;
+    let head = format!(
+        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nRetry-After: 1\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    w.write_all(head.as_bytes())?;
+    w.write_all(body)?;
+    w.flush()
 }
 
 fn respond(w: &mut TcpStream, status: u16, reason: &str, ctype: &str, body: &[u8]) -> io::Result<()> {
@@ -974,11 +1130,15 @@ pub fn split_assistant_output_with_prefill(
                         map.insert("id".into(), json!(format!("{call_prefix}{}", out.tool_calls.len())));
                     }
                     out.tool_calls.push(call);
+                } else {
+                    let close_end = open + "<tool_call>".len() + close + "</tool_call>".len();
+                    content.push_str(&rest[open..close_end]);
                 }
                 cursor = open + "<tool_call>".len() + close + "</tool_call>".len();
             }
             None => {
                 // Unclosed tool_call at stream end: keep it as content.
+                content.push_str(&rest[open..]);
                 cursor = rest.len();
             }
         }
@@ -1077,10 +1237,12 @@ impl ResponseSplitter {
     ///   so reasoning emits immediately on token 0 (stripping a stray leading
     ///   `<think>` only if the model still emits one).
     /// - `in_think == false` (`<think></think>` prefilled for `effort == "off"`):
-    ///   starts in `SplitState::Content` so content emits immediately on token 0.
+    ///   starts in `SplitState::Start` so plain content emits immediately on
+    ///   token 0 while any stray leading `<think>...</think>` is handled
+    ///   consistently with `split_assistant_output_with_prefill(..., false)`.
     pub fn with_prefill(prefix: impl Into<String>, in_think: bool) -> Self {
         Self {
-            state: if in_think { SplitState::Think } else { SplitState::Content },
+            state: if in_think { SplitState::Think } else { SplitState::Start },
             pending: String::new(),
             calls_emitted: 0,
             call_prefix: prefix.into(),
@@ -1106,14 +1268,10 @@ impl ResponseSplitter {
                 }
             }
             // Undecided leading zone: hold until the text proves whether it
-            // opens a `` block or is plain content.
+            // opens a leading `<think>` block or is plain content.
             if self.state == SplitState::Start {
-                if let Some(pos) = self.pending.find("<think>") {
-                    let head = self.pending[..pos].to_string();
-                    self.pending.drain(..pos + "<think>".len());
-                    if !head.is_empty() {
-                        deltas.push(SplitDelta::Content(head));
-                    }
+                if self.pending.starts_with("<think>") {
+                    self.pending.drain(.."<think>".len());
                     self.state = SplitState::Think;
                     continue;
                 }
@@ -1181,6 +1339,8 @@ impl ResponseSplitter {
                     if let Some(c) = call {
                         self.calls_emitted += 1;
                         deltas.push(SplitDelta::ToolCall(c));
+                    } else {
+                        deltas.push(SplitDelta::Content(format!("<tool_call>{head}</tool_call>")));
                     }
                     self.state = SplitState::Content;
                 }
@@ -1191,12 +1351,15 @@ impl ResponseSplitter {
     /// End of stream: release whatever the markers never completed.
     pub fn flush(&mut self) -> Vec<SplitDelta> {
         let tail = std::mem::take(&mut self.pending);
-        if tail.is_empty() {
-            return Vec::new();
-        }
-        match self.state {
-            SplitState::Think => vec![SplitDelta::Reasoning(tail)],
-            SplitState::Start | SplitState::Content | SplitState::Call => vec![SplitDelta::Content(tail)],
+        let state = std::mem::replace(&mut self.state, SplitState::Content);
+        match state {
+            SplitState::Think => {
+                if tail.is_empty() { Vec::new() } else { vec![SplitDelta::Reasoning(tail)] }
+            }
+            SplitState::Call => vec![SplitDelta::Content(format!("<tool_call>{tail}"))],
+            SplitState::Start | SplitState::Content => {
+                if tail.is_empty() { Vec::new() } else { vec![SplitDelta::Content(tail)] }
+            }
         }
     }
 }
@@ -1217,19 +1380,86 @@ fn find_stop_seq(text: &str, stop_seqs: &[String]) -> Option<usize> {
     best
 }
 
-/// OpenAI `stop`-string enforcement across streaming deltas. The longest
-/// suffix of the pending buffer that is a proper prefix of a stop string is
-/// held back (it may complete on the next delta); `flush` cuts at the first
-/// complete stop string or releases the remainder.
+/// OpenAI `stop`-string enforcement across streaming deltas. `always_stops`
+/// (e.g. `<|im_end|>`, `<|endoftext|>`) match anywhere; `user_stops` match
+/// only outside `<think>...</think>` when `track_think` is enabled.
 struct StopSplitter<'a> {
     buf: String,
-    stop_seqs: &'a [String],
+    always_stops: &'a [String],
+    user_stops: &'a [String],
+    track_think: bool,
+    at_start: bool,
+    in_think: bool,
     hit: bool,
+}
+
+fn hold_len_for(buf: &str, stop_seqs: &[String]) -> usize {
+    if stop_seqs.is_empty() || buf.is_empty() {
+        return 0;
+    }
+    let mut best_bytes = 0usize;
+    let buf_bytes = buf.as_bytes();
+    for s in stop_seqs {
+        if s.is_empty() {
+            continue;
+        }
+        if s.is_ascii() {
+            let sb = s.as_bytes();
+            let max_k = sb.len().min(buf_bytes.len());
+            for k in (1..=max_k).rev() {
+                if k <= best_bytes {
+                    break;
+                }
+                if buf_bytes[buf_bytes.len() - k..] == sb[..k] {
+                    best_bytes = k;
+                    break;
+                }
+            }
+        } else {
+            for (idx, _) in buf.char_indices().rev() {
+                let suffix = &buf[idx..];
+                if suffix.len() > s.len() {
+                    break;
+                }
+                if suffix.len() <= best_bytes {
+                    continue;
+                }
+                if s.starts_with(suffix) {
+                    best_bytes = suffix.len();
+                }
+            }
+        }
+    }
+    best_bytes
 }
 
 impl<'a> StopSplitter<'a> {
     fn new(stop_seqs: &'a [String]) -> Self {
-        Self { buf: String::new(), stop_seqs, hit: false }
+        Self {
+            buf: String::new(),
+            always_stops: stop_seqs,
+            user_stops: &[],
+            track_think: false,
+            at_start: false,
+            in_think: false,
+            hit: false,
+        }
+    }
+
+    fn new_chat(
+        always_stops: &'a [String],
+        user_stops: &'a [String],
+        prefilled_think: bool,
+    ) -> Self {
+        Self {
+            buf: String::new(),
+            always_stops,
+            user_stops,
+            track_think: true,
+            at_start: !prefilled_think,
+            in_think: prefilled_think,
+            hit: false,
+        }
     }
 
     fn push_text(&mut self, piece: &str) -> String {
@@ -1243,58 +1473,90 @@ impl<'a> StopSplitter<'a> {
             return;
         }
         self.buf.push_str(piece);
-        if let Some(pos) = find_stop_seq(&self.buf, self.stop_seqs) {
-            out.push_str(&self.buf[..pos]);
-            self.buf.clear();
-            self.hit = true;
-            return;
-        }
-        let hold = self.hold_len();
-        let cut = self.buf.len() - hold;
-        if cut > 0 {
-            out.push_str(&self.buf[..cut]);
-            self.buf.drain(..cut);
-        }
-    }
-
-    fn hold_len(&self) -> usize {
-        if self.stop_seqs.is_empty() || self.buf.is_empty() {
-            return 0;
-        }
-        let mut best_bytes = 0usize;
-        let buf_bytes = self.buf.as_bytes();
-        for s in self.stop_seqs {
-            if s.is_empty() {
-                continue;
-            }
-            if s.is_ascii() {
-                let sb = s.as_bytes();
-                let max_k = sb.len().min(buf_bytes.len());
-                for k in (1..=max_k).rev() {
-                    if k <= best_bytes {
-                        break;
+        while !self.buf.is_empty() && !self.hit {
+            if self.track_think && self.at_start {
+                if self.buf.starts_with("<think>") {
+                    if let Some(pos) = find_stop_seq(&self.buf[.."<think>".len()], self.always_stops) {
+                        out.push_str(&self.buf[..pos]);
+                        self.buf.clear();
+                        self.hit = true;
+                        return;
                     }
-                    if buf_bytes[buf_bytes.len() - k..] == sb[..k] {
-                        best_bytes = k;
-                        break;
+                    out.push_str("<think>");
+                    self.buf.drain(.."<think>".len());
+                    self.in_think = true;
+                    self.at_start = false;
+                    continue;
+                }
+                if self.buf.len() < "<think>".len() && "<think>".starts_with(&self.buf) {
+                    if let Some(pos) = find_stop_seq(&self.buf, self.always_stops) {
+                        out.push_str(&self.buf[..pos]);
+                        self.buf.clear();
+                        self.hit = true;
+                    }
+                    return;
+                }
+                self.at_start = false;
+            }
+            let always_pos = find_stop_seq(&self.buf, self.always_stops);
+            if self.track_think && self.in_think {
+                let close_pos = self.buf.find("</think>");
+                match (close_pos, always_pos) {
+                    (Some(c), Some(a)) if c < a => {
+                        let end = c + "</think>".len();
+                        out.push_str(&self.buf[..end]);
+                        self.buf.drain(..end);
+                        self.in_think = false;
+                        continue;
+                    }
+                    (Some(c), None) => {
+                        let end = c + "</think>".len();
+                        out.push_str(&self.buf[..end]);
+                        self.buf.drain(..end);
+                        self.in_think = false;
+                        continue;
+                    }
+                    (_, Some(a)) => {
+                        out.push_str(&self.buf[..a]);
+                        self.buf.clear();
+                        self.hit = true;
+                        return;
+                    }
+                    (None, None) => {
+                        let hold = hold_len_for(&self.buf, self.always_stops)
+                            .max(held_suffix_len(&self.buf, "</think>"));
+                        let cut = self.buf.len() - hold;
+                        if cut > 0 {
+                            out.push_str(&self.buf[..cut]);
+                            self.buf.drain(..cut);
+                        }
+                        return;
                     }
                 }
             } else {
-                for (idx, _) in self.buf.char_indices().rev() {
-                    let suffix = &self.buf[idx..];
-                    if suffix.len() > s.len() {
-                        break;
-                    }
-                    if suffix.len() <= best_bytes {
-                        continue;
-                    }
-                    if s.starts_with(suffix) {
-                        best_bytes = suffix.len();
-                    }
+                let user_pos = find_stop_seq(&self.buf, self.user_stops);
+                let earliest = match (always_pos, user_pos) {
+                    (Some(a), Some(u)) => Some(a.min(u)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(u)) => Some(u),
+                    (None, None) => None,
+                };
+                if let Some(pos) = earliest {
+                    out.push_str(&self.buf[..pos]);
+                    self.buf.clear();
+                    self.hit = true;
+                    return;
                 }
+                let hold = hold_len_for(&self.buf, self.always_stops)
+                    .max(hold_len_for(&self.buf, self.user_stops));
+                let cut = self.buf.len() - hold;
+                if cut > 0 {
+                    out.push_str(&self.buf[..cut]);
+                    self.buf.drain(..cut);
+                }
+                return;
             }
         }
-        best_bytes
     }
 
     /// End of stream: `(text to emit, stop_string_hit)`. Text after a
@@ -1320,6 +1582,7 @@ struct DeltaDecoder<'a> {
 }
 
 impl<'a> DeltaDecoder<'a> {
+    #[cfg_attr(not(test), allow(dead_code))]
     fn new(tok: &'a RadTokenizer, stop_seqs: &'a [String]) -> Self {
         Self {
             tok,
@@ -1327,6 +1590,35 @@ impl<'a> DeltaDecoder<'a> {
             flushed_bytes: 0,
             piece_buf: String::with_capacity(64),
             stop: StopSplitter::new(stop_seqs),
+        }
+    }
+
+    fn new_with_think(
+        tok: &'a RadTokenizer,
+        always_stops: &'a [String],
+        user_stops: &'a [String],
+        track_think: bool,
+        prefilled_think: bool,
+    ) -> Self {
+        let stop = if track_think {
+            StopSplitter::new_chat(always_stops, user_stops, prefilled_think)
+        } else {
+            StopSplitter {
+                buf: String::new(),
+                always_stops,
+                user_stops,
+                track_think: false,
+                at_start: false,
+                in_think: false,
+                hit: false,
+            }
+        };
+        Self {
+            tok,
+            byte_buf: Vec::with_capacity(64),
+            flushed_bytes: 0,
+            piece_buf: String::with_capacity(64),
+            stop,
         }
     }
 
@@ -1420,8 +1712,26 @@ struct ByteDecoder<'a> {
 }
 
 impl<'a> ByteDecoder<'a> {
-    fn new(stop_seqs: &'a [String]) -> Self {
-        Self { stop: StopSplitter::new(stop_seqs) }
+    fn new_with_think(
+        always_stops: &'a [String],
+        user_stops: &'a [String],
+        track_think: bool,
+        prefilled_think: bool,
+    ) -> Self {
+        let stop = if track_think {
+            StopSplitter::new_chat(always_stops, user_stops, prefilled_think)
+        } else {
+            StopSplitter {
+                buf: String::new(),
+                always_stops,
+                user_stops,
+                track_think: false,
+                at_start: false,
+                in_think: false,
+                hit: false,
+            }
+        };
+        Self { stop }
     }
 
     fn push_into(&mut self, id: u32, out: &mut String) {
@@ -1439,6 +1749,26 @@ impl<'a> ByteDecoder<'a> {
     }
 }
 
+/// Timing policy for UDS stream polling and SSE keepalive headers.
+#[derive(Clone, Copy, Debug)]
+struct WaitConfig {
+    poll_timeout: Duration,
+    header_keepalive_after: Duration,
+    keepalive_interval: Duration,
+    max_wait: Duration,
+}
+
+impl Default for WaitConfig {
+    fn default() -> Self {
+        Self {
+            poll_timeout: Duration::from_millis(250),
+            header_keepalive_after: Duration::from_secs(10),
+            keepalive_interval: Duration::from_secs(15),
+            max_wait: Duration::from_secs(600),
+        }
+    }
+}
+
 /// Collected generation result before HTTP framing.
 struct GenResult {
     text: String,
@@ -1448,19 +1778,282 @@ struct GenResult {
     decode_ms: f64,
 }
 
-/// Drive one generation: pull tokens from the daemon, drop the stop token
-/// (never emitted to the client), cap at `max_tokens` (finish "length" only
-/// when the stream demonstrably continues), apply stop strings, and stream
-/// each safe delta through `on_piece`.
+enum GenOutcome {
+    Ok(GenResult),
+    ClientDisconnected,
+    DaemonError {
+        status: u16,
+        reason: &'static str,
+        err_type: &'static str,
+        message: String,
+    },
+}
+
+enum PollToken {
+    Token(u32),
+    Finished(&'static str),
+    ClientDisconnected,
+    DaemonError {
+        status: u16,
+        reason: &'static str,
+        err_type: &'static str,
+        message: String,
+    },
+}
+
+fn is_client_alive(sock: &TcpStream) -> bool {
+    let mut b = [0u8; 1];
+    let n = unsafe {
+        libc::recv(
+            sock.as_raw_fd(),
+            b.as_mut_ptr().cast::<libc::c_void>(),
+            1,
+            libc::MSG_PEEK | libc::MSG_DONTWAIT,
+        )
+    };
+    if n > 0 {
+        return true;
+    }
+    if n == 0 {
+        return false;
+    }
+    let err = io::Error::last_os_error();
+    matches!(err.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted)
+}
+
+struct StreamWriter<'a> {
+    sock: &'a mut TcpStream,
+    wants_stream: bool,
+    headers_sent: bool,
+    last_keepalive: Option<Instant>,
+    id: &'a str,
+    created: u64,
+    model: &'a str,
+    chat: bool,
+    sse_tail: String,
+    sse_buf: Vec<u8>,
+    splitter: Option<ResponseSplitter>,
+}
+
+impl<'a> StreamWriter<'a> {
+    fn is_client_alive(&self) -> bool {
+        is_client_alive(self.sock)
+    }
+
+    fn write_sse_headers(&mut self) -> io::Result<()> {
+        if self.wants_stream && !self.headers_sent {
+            self.sock.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+            )?;
+            self.headers_sent = true;
+        }
+        Ok(())
+    }
+
+    fn maybe_send_keepalive(&mut self, submit_t0: Instant, cfg: WaitConfig) -> io::Result<()> {
+        if !self.wants_stream {
+            return Ok(());
+        }
+        if !self.headers_sent {
+            if submit_t0.elapsed() > cfg.header_keepalive_after {
+                self.sock.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n: keepalive\n\n",
+                )?;
+                self.sock.flush()?;
+                self.headers_sent = true;
+                self.last_keepalive = Some(Instant::now());
+            }
+        } else if self
+            .last_keepalive
+            .is_some_and(|t| t.elapsed() >= cfg.keepalive_interval)
+        {
+            self.sock.write_all(b": keepalive\n\n")?;
+            self.sock.flush()?;
+            self.last_keepalive = Some(Instant::now());
+        }
+        Ok(())
+    }
+
+    fn emit_piece(&mut self, piece: &str) -> io::Result<()> {
+        if !self.wants_stream {
+            return Ok(());
+        }
+        self.write_sse_headers()?;
+        if let Some(sp) = self.splitter.as_mut() {
+            for delta in sp.push(piece) {
+                emit_split_delta(
+                    self.sock,
+                    self.id,
+                    self.created,
+                    self.model,
+                    &self.sse_tail,
+                    &mut self.sse_buf,
+                    delta,
+                )?;
+            }
+            return Ok(());
+        }
+        write_sse_text_field(
+            self.sock,
+            &mut self.sse_buf,
+            if self.chat { "content" } else { "token" },
+            piece,
+            &self.sse_tail,
+        )
+    }
+
+    fn finish_sse(&mut self, finish: &str, usage: &Value) -> io::Result<()> {
+        self.write_sse_headers()?;
+        let calls_emitted = if let Some(sp) = self.splitter.as_mut() {
+            for delta in sp.flush() {
+                emit_split_delta(
+                    self.sock,
+                    self.id,
+                    self.created,
+                    self.model,
+                    &self.sse_tail,
+                    &mut self.sse_buf,
+                    delta,
+                )?;
+            }
+            sp.calls_emitted
+        } else {
+            0
+        };
+        let finish = if self.chat && calls_emitted > 0 && finish == "stop" {
+            "tool_calls"
+        } else {
+            finish
+        };
+        let object = if self.chat { "chat.completion.chunk" } else { "text_completion.chunk" };
+        let fin = json!({
+            "id": self.id, "object": object, "created": self.created, "model": self.model,
+            "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
+            "usage": usage
+        });
+        write_sse_value(self.sock, &mut self.sse_buf, &fin)?;
+        self.sock.write_all(b"data: [DONE]\n\n")?;
+        self.sock.flush()
+    }
+
+    fn finish_error(&mut self, status: u16, reason: &str, err_type: &str, message: &str) -> io::Result<()> {
+        if self.wants_stream && self.headers_sent {
+            let err = json!({"error": {"message": message, "type": err_type}});
+            write_sse_value(self.sock, &mut self.sse_buf, &err)?;
+            self.sock.write_all(b"data: [DONE]\n\n")?;
+            return self.sock.flush();
+        }
+        json_response(
+            self.sock,
+            status,
+            reason,
+            &json!({"error": {"message": message, "type": err_type}}),
+        )
+    }
+}
+
+fn finish_info_outcome(stream: &StreamHandle) -> PollToken {
+    if let Some(info) = stream.finish_info() {
+        match info.status {
+            FINISH_BAD_REQUEST => {
+                let msg = if info.detail.is_empty() {
+                    "daemon rejected request".to_string()
+                } else {
+                    info.detail.clone()
+                };
+                PollToken::DaemonError {
+                    status: 400,
+                    reason: "Bad Request",
+                    err_type: "invalid_request_error",
+                    message: msg,
+                }
+            }
+            FINISH_ERROR => {
+                let msg = if info.detail.is_empty() {
+                    "daemon generation error".to_string()
+                } else {
+                    info.detail.clone()
+                };
+                PollToken::DaemonError {
+                    status: 500,
+                    reason: "Internal Server Error",
+                    err_type: "server_error",
+                    message: msg,
+                }
+            }
+            FINISH_LENGTH => PollToken::Finished("length"),
+            FINISH_OK | FINISH_CANCELLED | _ => PollToken::Finished("stop"),
+        }
+    } else {
+        PollToken::Finished("stop")
+    }
+}
+
+fn poll_next_token(
+    stream: &mut StreamHandle,
+    client: &mut FerriteClient,
+    writer: &mut StreamWriter<'_>,
+    submit_t0: Instant,
+    first_tok_at: Option<Instant>,
+    wait_cfg: WaitConfig,
+) -> PollToken {
+    let wait_start = Instant::now();
+    loop {
+        match stream.next_token() {
+            Ok(Some(tok)) => return PollToken::Token(tok),
+            Ok(None) => return finish_info_outcome(stream),
+            Err(ProtocolError::Io(e))
+                if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) =>
+            {
+                if !writer.is_client_alive() {
+                    let _ = client.cancel(stream.seq());
+                    return PollToken::ClientDisconnected;
+                }
+                if wait_start.elapsed() >= wait_cfg.max_wait {
+                    let _ = client.cancel(stream.seq());
+                    return PollToken::DaemonError {
+                        status: 504,
+                        reason: "Gateway Timeout",
+                        err_type: "server_error",
+                        message: "generation timed out waiting for daemon".into(),
+                    };
+                }
+                if first_tok_at.is_none()
+                    && writer.maybe_send_keepalive(submit_t0, wait_cfg).is_err()
+                {
+                    let _ = client.cancel(stream.seq());
+                    return PollToken::ClientDisconnected;
+                }
+            }
+            Err(e) => {
+                let _ = client.cancel(stream.seq());
+                return PollToken::DaemonError {
+                    status: 503,
+                    reason: "Service Unavailable",
+                    err_type: "server_error",
+                    message: format!("daemon stream error: {e}"),
+                };
+            }
+        }
+    }
+}
+
+/// Drive one generation: pull tokens from the daemon with 250ms poll timeouts,
+/// monitor client TCP liveness, defer SSE `200 OK` headers until the first
+/// token (or 10s keepalive), drop stop tokens, cap at `max_tokens`, apply stop
+/// strings, flush trailing buffered text, and cancel the daemon on early exit.
 fn run_generation<D: PushFlush>(
     stream: &mut StreamHandle,
+    client: &mut FerriteClient,
+    writer: &mut StreamWriter<'_>,
     dec: &mut D,
     stop_ids: &[u32],
     max_tokens: usize,
     submit_t0: Instant,
     constraint: Option<&crate::constraint::TokenMask>,
-    mut on_piece: impl FnMut(&str) -> io::Result<()>,
-) -> io::Result<GenResult> {
+    waiting_guard: &mut WaitingGuard<'_>,
+    wait_cfg: WaitConfig,
+) -> GenOutcome {
     let mut text = String::new();
     let mut piece = String::with_capacity(64);
     let mut constrained_prefix = constraint.map(|_| Vec::new());
@@ -1468,46 +2061,124 @@ fn run_generation<D: PushFlush>(
     let mut finish: &'static str = "stop";
     let mut stop_seen = false;
     let mut first_tok_at: Option<Instant> = None;
+
     while generated < max_tokens {
-        let Some(sampled) = stream.next_token().map_err(io::Error::other)? else { break };
+        let sampled = match poll_next_token(
+            stream,
+            client,
+            writer,
+            submit_t0,
+            first_tok_at,
+            wait_cfg,
+        ) {
+            PollToken::Token(tok) => tok,
+            PollToken::Finished(f) => {
+                if f == "length" {
+                    finish = "length";
+                }
+                stop_seen = true;
+                break;
+            }
+            PollToken::ClientDisconnected => return GenOutcome::ClientDisconnected,
+            PollToken::DaemonError { status, reason, err_type, message } => {
+                return GenOutcome::DaemonError { status, reason, err_type, message };
+            }
+        };
+
         if first_tok_at.is_none() {
             first_tok_at = Some(Instant::now());
+            waiting_guard.mark_started();
+            if writer.write_sse_headers().is_err() {
+                let _ = client.cancel(stream.seq());
+                return GenOutcome::ClientDisconnected;
+            }
         }
+
+        if let Some((mask, prefix)) = constraint.zip(constrained_prefix.as_deref()) {
+            if stop_ids.contains(&sampled) && mask.accepts(prefix) {
+                stop_seen = true;
+                if stream.finish_info().is_none() {
+                    let _ = client.cancel(stream.seq());
+                }
+                break;
+            }
+        }
+
         let token = match (constraint, constrained_prefix.as_deref()) {
             (Some(mask), Some(prefix)) => mask.select(prefix, sampled),
             _ => Some(sampled),
         };
-        let Some(t) = token else { stop_seen = true; break; };
+        let Some(t) = token else {
+            stop_seen = true;
+            if stream.finish_info().is_none() {
+                let _ = client.cancel(stream.seq());
+            }
+            break;
+        };
         if stop_ids.contains(&t) {
             stop_seen = true;
+            if stream.finish_info().is_none() {
+                let _ = client.cancel(stream.seq());
+            }
             break;
         }
-        if let Some(prefix) = constrained_prefix.as_mut() { prefix.push(t); }
+        if let Some(prefix) = constrained_prefix.as_mut() {
+            prefix.push(t);
+        }
         generated += 1;
         piece.clear();
         dec.push_into(t, &mut piece);
         if !piece.is_empty() {
             text.push_str(&piece);
-            on_piece(&piece)?;
+            if writer.emit_piece(&piece).is_err() {
+                let _ = client.cancel(stream.seq());
+                return GenOutcome::ClientDisconnected;
+            }
         }
         if dec.stopped() {
             stop_seen = true; // stop string completed: end cleanly
+            if stream.finish_info().is_none() {
+                let _ = client.cancel(stream.seq());
+            }
             break;
         }
-        if constraint.zip(constrained_prefix.as_deref()).is_some_and(|(mask, prefix)| mask.is_complete(prefix)) {
+        if constraint
+            .zip(constrained_prefix.as_deref())
+            .is_some_and(|(mask, prefix)| mask.is_complete(prefix))
+        {
             stop_seen = true;
+            if stream.finish_info().is_none() {
+                let _ = client.cancel(stream.seq());
+            }
             break;
         }
     }
+
     if !stop_seen && generated >= max_tokens {
         // Budget exhausted: peek one token to tell "cut by budget" from
-        // "stream ended exactly at budget".
-        if let Some(t) = stream.next_token().map_err(io::Error::other)? {
-            if !stop_ids.contains(&t) {
-                finish = "length";
+        // "stream ended exactly at budget" (and inspect FinishInfo if finished).
+        match poll_next_token(stream, client, writer, submit_t0, first_tok_at, wait_cfg) {
+            PollToken::Token(t) => {
+                if !stop_ids.contains(&t) {
+                    finish = "length";
+                }
+                let _ = client.cancel(stream.seq());
+            }
+            PollToken::Finished(f) => {
+                if f == "length" {
+                    finish = "length";
+                }
+            }
+            PollToken::ClientDisconnected => return GenOutcome::ClientDisconnected,
+            PollToken::DaemonError { status, reason, err_type, message } => {
+                return GenOutcome::DaemonError { status, reason, err_type, message };
             }
         }
+    } else if stream.finish_info().is_none() {
+        let _ = client.cancel(stream.seq());
     }
+
+    waiting_guard.mark_started();
     let done_at = Instant::now();
     let ttft_ms = first_tok_at
         .map(|t1| t1.saturating_duration_since(submit_t0).as_secs_f64() * 1000.0)
@@ -1516,11 +2187,16 @@ fn run_generation<D: PushFlush>(
         .map(|t1| done_at.saturating_duration_since(t1).as_secs_f64() * 1000.0)
         .unwrap_or(0.0);
     let (rest, stop_seq_hit) = dec.flush();
-    text.push_str(&rest);
+    if !rest.is_empty() {
+        text.push_str(&rest);
+        if writer.emit_piece(&rest).is_err() {
+            return GenOutcome::ClientDisconnected;
+        }
+    }
     if stop_seq_hit {
         finish = "stop";
     }
-    Ok(GenResult {
+    GenOutcome::Ok(GenResult {
         text,
         finish,
         completion_tokens: generated,
@@ -1564,10 +2240,39 @@ fn ipc_stats(path: &Path) -> Option<EngineStats> {
     FerriteClient::connect(path).ok()?.stats().ok()
 }
 
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 struct InFlightGuard<'a>(&'a AtomicU64);
 impl Drop for InFlightGuard<'_> {
     fn drop(&mut self) {
         self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct WaitingGuard<'a> {
+    counter: &'a AtomicU64,
+    active: bool,
+}
+impl<'a> WaitingGuard<'a> {
+    fn new(counter: &'a AtomicU64) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self { counter, active: true }
+    }
+    fn mark_started(&mut self) {
+        if self.active {
+            self.counter.fetch_sub(1, Ordering::AcqRel);
+            self.active = false;
+        }
+    }
+}
+impl Drop for WaitingGuard<'_> {
+    fn drop(&mut self) {
+        self.mark_started();
     }
 }
 
@@ -1578,6 +2283,7 @@ fn handle_connection(
     aliases: &[String],
     requests: &AtomicU64,
     in_flight: &AtomicU64,
+    waiting: &AtomicU64,
     completions: &AtomicU64,
     uptime_secs: u64,
     started_at: u64,
@@ -1585,8 +2291,30 @@ fn handle_connection(
 ) -> io::Result<()> {
     sock.set_read_timeout(Some(Duration::from_secs(30)))?;
     let _ = sock.set_nodelay(true);
-    let mut reader = BufReader::new(sock.try_clone()?);
-    let Some(req) = read_request(&mut reader)? else { return Ok(()) };
+    let req = {
+        let mut reader = BufReader::new(sock.try_clone()?);
+        match read_request(&mut reader) {
+            Ok(Some(r)) => r,
+            Ok(None) => return Ok(()),
+            Err(ReadError::TooLarge) => {
+                return json_response(
+                    &mut sock,
+                    413,
+                    "Payload Too Large",
+                    &json!({"error": {"message": "request body exceeds 64 MiB limit", "type": "invalid_request_error"}}),
+                );
+            }
+            Err(ReadError::BadRequest(msg)) => {
+                return json_response(
+                    &mut sock,
+                    400,
+                    "Bad Request",
+                    &json!({"error": {"message": msg, "type": "invalid_request_error"}}),
+                );
+            }
+            Err(ReadError::Io(e)) => return Err(e),
+        }
+    };
     let seq = requests.fetch_add(1, Ordering::Relaxed) + 1;
 
     match (req.method.as_str(), req.path.as_str()) {
@@ -1598,6 +2326,7 @@ fn handle_connection(
         ),
         ("GET", "/stats") => {
             let active = in_flight.load(Ordering::Acquire);
+            let wait = waiting.load(Ordering::Acquire);
             let total = completions.load(Ordering::Acquire);
             json_response(
                 &mut sock,
@@ -1609,8 +2338,8 @@ fn handle_connection(
                     "uptime_s": uptime_secs,
                     "started_at": started_at,
                     "in_flight": active,
-                    "running": active,
-                    "waiting": 0,
+                    "running": active.saturating_sub(wait),
+                    "waiting": wait,
                     "preemptions": 0,
                     "total_requests": total,
                     "jobs": {"running": 0, "done": 0, "failed": 0},
@@ -1666,7 +2395,7 @@ fn handle_connection(
             in_flight.fetch_add(1, Ordering::AcqRel);
             let _guard = InFlightGuard(in_flight);
             completions.fetch_add(1, Ordering::AcqRel);
-            handle_completions(&mut sock, &req, ipc_path, model_name, seq, mode)
+            handle_completions(&mut sock, &req, ipc_path, model_name, seq, mode, waiting)
         }
         _ => json_response(&mut sock, 404, "Not Found", &json!({"error": {"message": "not found", "type": "invalid_request_error"}})),
     }
@@ -1704,9 +2433,13 @@ fn body_field<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
 }
 
 fn request_constraint(body: &Value, mode: &CompatTokenizer) -> Result<Option<crate::constraint::TokenMask>, String> {
-    let Some(format) = body.get("response_format") else { return Ok(None); };
-    if format.get("type").and_then(Value::as_str) != Some("json_schema") {
-        return Err("response_format supports only type=json_schema".into());
+    let Some(format) = body.get("response_format").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    match format.get("type").and_then(Value::as_str) {
+        Some("text") | Some("json_object") => return Ok(None),
+        Some("json_schema") => {}
+        _ => return Err("response_format supports type=text, json_object, or json_schema".into()),
     }
     let schema = format.get("json_schema").and_then(|v| v.get("schema"))
         .ok_or("response_format.json_schema.schema is required")?;
@@ -1721,6 +2454,30 @@ fn request_constraint(body: &Value, mode: &CompatTokenizer) -> Result<Option<cra
     crate::constraint::TokenMask::new(alternatives).map(Some)
 }
 
+fn parse_max_tokens_field(val: &Value, name: &str) -> Result<usize, String> {
+    if let Some(n) = val.as_i64() {
+        if n <= 0 {
+            return Err(format!("{name} must be >= 1"));
+        }
+        return Ok((n as u64).min(u32::MAX as u64) as usize);
+    }
+    if let Some(n) = val.as_u64() {
+        if n == 0 {
+            return Err(format!("{name} must be >= 1"));
+        }
+        return Ok(n.min(u32::MAX as u64) as usize);
+    }
+    Err(format!("{name} must be a positive integer"))
+}
+
+fn resolve_max_tokens(body: &Value) -> Result<usize, String> {
+    let max_comp = body.get("max_completion_tokens").filter(|v| !v.is_null());
+    let max_tok = body.get("max_tokens").filter(|v| !v.is_null());
+    let parsed_comp = max_comp.map(|v| parse_max_tokens_field(v, "max_completion_tokens")).transpose()?;
+    let parsed_tok = max_tok.map(|v| parse_max_tokens_field(v, "max_tokens")).transpose()?;
+    Ok(parsed_comp.or(parsed_tok).unwrap_or(DEFAULT_MAX_TOKENS))
+}
+
 /// Process a completion request and apply an optional finite grammar mask.
 fn handle_completions(
     sock: &mut TcpStream,
@@ -1729,6 +2486,20 @@ fn handle_completions(
     model_name: &str,
     seq: u64,
     mode: &CompatTokenizer,
+    waiting: &AtomicU64,
+) -> io::Result<()> {
+    handle_completions_with_wait(sock, req, ipc_path, model_name, seq, mode, waiting, WaitConfig::default())
+}
+
+fn handle_completions_with_wait(
+    sock: &mut TcpStream,
+    req: &Request,
+    ipc_path: &Path,
+    model_name: &str,
+    seq: u64,
+    mode: &CompatTokenizer,
+    waiting: &AtomicU64,
+    wait_cfg: WaitConfig,
 ) -> io::Result<()> {
     let chat = req.path.contains("chat");
     let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
@@ -1736,6 +2507,10 @@ fn handle_completions(
     };
     let constraint = match request_constraint(&body, mode) {
         Ok(mask) => mask,
+        Err(message) => return json_response(sock, 400, "Bad Request", &json!({"error": {"message": message, "type": "invalid_request_error"}})),
+    };
+    let max_tokens = match resolve_max_tokens(&body) {
+        Ok(n) => n,
         Err(message) => return json_response(sock, 400, "Bad Request", &json!({"error": {"message": message, "type": "invalid_request_error"}})),
     };
     let model = body.get("model").and_then(Value::as_str).unwrap_or(model_name);
@@ -1747,8 +2522,14 @@ fn handle_completions(
     // Exact Qwen4 ChatML template parity: leading static system+tools block,
     // `reasoning_effort` (including `extra_body`), and
     // `chat_template_kwargs.{enable_thinking,preserve_thinking}`.
+    // When `response_format.type == "json_schema"`, force `reasoning_effort = "off"`
+    // so the prompt does not prefill `<think>`.
     let tools = body.get("tools").and_then(Value::as_array).map(Vec::as_slice);
-    let reasoning_effort = body_field(&body, "reasoning_effort").and_then(Value::as_str);
+    let reasoning_effort = if constraint.is_some() {
+        Some("off")
+    } else {
+        body_field(&body, "reasoning_effort").and_then(Value::as_str)
+    };
     let chat_kwargs = body_field(&body, "chat_template_kwargs");
     let enable_thinking = chat_kwargs
         .and_then(|kw| kw.get("enable_thinking"))
@@ -1789,28 +2570,21 @@ fn handle_completions(
             _ => String::new(),
         }
     };
-    // `max_completion_tokens` is the current OpenAI name and supersedes
-    // `max_tokens` when both are present (Wave 77B). Default is 2048
-    // (Wave 79D) so Qwen4 `<think>` blocks are not truncated at 256 tokens.
-    let max_tokens = body
-        .get("max_completion_tokens")
-        .or_else(|| body.get("max_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(DEFAULT_MAX_TOKENS as u64)
-        .max(1) as usize;
     let wants_stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-    let mut stop_seqs: Vec<String> = match body.get("stop") {
-        Some(Value::String(s)) => vec![s.clone()],
-        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(String::from).collect(),
-        _ => Vec::new(),
-    };
-    if matches!(mode, CompatTokenizer::Rad { .. }) {
-        for s in ["<|im_end|>", "<|endoftext|>"] {
-            if !stop_seqs.iter().any(|x| x == s) {
-                stop_seqs.push(s.to_string());
-            }
+    let user_stops: Vec<String> = if constraint.is_some() {
+        Vec::new()
+    } else {
+        match body.get("stop") {
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).map(String::from).collect(),
+            _ => Vec::new(),
         }
-    }
+    };
+    let always_stops: Vec<String> = if constraint.is_none() && matches!(mode, CompatTokenizer::Rad { .. }) {
+        vec!["<|im_end|>".to_string(), "<|endoftext|>".to_string()]
+    } else {
+        Vec::new()
+    };
     let mut params = SamplingParams::default();
     if let Some(v) = body_field(&body, "temperature").and_then(Value::as_f64) {
         params.temperature = v as f32;
@@ -1845,24 +2619,72 @@ fn handle_completions(
         CompatTokenizer::Rad { tok, .. } => tok.encode(&prompt_text),
         CompatTokenizer::ByteFallback => tokenize(&prompt_text),
     };
+    if tokens.is_empty() {
+        return json_response(
+            sock,
+            400,
+            "Bad Request",
+            &json!({"error": {"message": "prompt produced 0 tokens", "type": "invalid_request_error"}}),
+        );
+    }
+    let max_ctx = advertised_max_context();
+    if tokens.len() > max_ctx {
+        return json_response(
+            sock,
+            400,
+            "Bad Request",
+            &json!({
+                "error": {
+                    "message": format!(
+                        "This model's maximum context length is {max_ctx} tokens. However, your messages resulted in {} tokens.",
+                        tokens.len()
+                    ),
+                    "type": "invalid_request_error",
+                    "code": "context_length_exceeded"
+                }
+            }),
+        );
+    }
     let stop_ids = mode.stop_ids();
 
     let submit_t0 = Instant::now();
-    let mut client = FerriteClient::connect(ipc_path)
-        .map_err(|e| io::Error::other(format!("ipc daemon unreachable: {e}")))?;
-    let mut stream = client
-        .submit_with_params(&tokens, params)
-        .map_err(|e| io::Error::other(format!("submit failed: {e}")))?;
-
-    if wants_stream {
-        sock.write_all(
-            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-        )?;
+    let mut client = match FerriteClient::connect(ipc_path) {
+        Ok(c) => c,
+        Err(e) => {
+            return json_response(
+                sock,
+                503,
+                "Service Unavailable",
+                &json!({"error": {"message": format!("ipc daemon unreachable: {e}"), "type": "server_error"}}),
+            );
+        }
+    };
+    let mut stream = match client.submit_with_params(&tokens, params) {
+        Ok(s) => s,
+        Err(e) => {
+            return json_response(
+                sock,
+                503,
+                "Service Unavailable",
+                &json!({"error": {"message": format!("submit failed: {e}"), "type": "server_error"}}),
+            );
+        }
+    };
+    if let Err(e) = stream.set_read_timeout(Some(wait_cfg.poll_timeout)) {
+        let _ = client.cancel(stream.seq());
+        return json_response(
+            sock,
+            500,
+            "Internal Server Error",
+            &json!({"error": {"message": format!("failed to configure stream timeout: {e}"), "type": "server_error"}}),
+        );
     }
+    let mut waiting_guard = WaitingGuard::new(waiting);
+
     let rad_chat = chat && matches!(mode, CompatTokenizer::Rad { .. });
     let prefilled_think = rad_chat && effective_effort != "off" && constraint.is_none();
     let call_prefix = call_prefix_for_seq(seq);
-    let mut splitter = if wants_stream && chat && constraint.is_none() {
+    let splitter = if wants_stream && chat && constraint.is_none() {
         if rad_chat {
             Some(ResponseSplitter::with_prefill(call_prefix.as_str(), prefilled_think))
         } else {
@@ -1871,7 +2693,7 @@ fn handle_completions(
     } else {
         None
     };
-    let mut sse_buf: Vec<u8> = if wants_stream { Vec::with_capacity(256) } else { Vec::new() };
+    let sse_buf: Vec<u8> = if wants_stream { Vec::with_capacity(256) } else { Vec::new() };
     let sse_tail = if wants_stream {
         let id_json = serde_json::to_string(&id).map_err(io::Error::other)?;
         let model_json = serde_json::to_string(model).map_err(io::Error::other)?;
@@ -1882,27 +2704,69 @@ fn handle_completions(
     } else {
         String::new()
     };
-    let mut on_piece = |piece: &str| -> io::Result<()> {
-        if !wants_stream {
-            return Ok(());
-        }
-        if let Some(sp) = splitter.as_mut() {
-            for delta in sp.push(piece) {
-                emit_split_delta(sock, &id, created, model, &sse_tail, &mut sse_buf, delta)?;
-            }
-            return Ok(());
-        }
-        write_sse_text_field(sock, &mut sse_buf, if chat { "content" } else { "token" }, piece, &sse_tail)
+    let mut writer = StreamWriter {
+        sock,
+        wants_stream,
+        headers_sent: false,
+        last_keepalive: None,
+        id: &id,
+        created,
+        model,
+        chat,
+        sse_tail,
+        sse_buf,
+        splitter,
     };
 
-    let result = match mode {
+    let track_think = chat && constraint.is_none();
+    let outcome = match mode {
         CompatTokenizer::Rad { tok, .. } => {
-            let mut dec = DeltaDecoder::new(tok, if constraint.is_some() { &[] } else { &stop_seqs });
-            run_generation(&mut stream, &mut dec, stop_ids, max_tokens, submit_t0, constraint.as_ref(), &mut on_piece)?
+            let mut dec = DeltaDecoder::new_with_think(
+                tok,
+                &always_stops,
+                &user_stops,
+                track_think,
+                prefilled_think,
+            );
+            run_generation(
+                &mut stream,
+                &mut client,
+                &mut writer,
+                &mut dec,
+                stop_ids,
+                max_tokens,
+                submit_t0,
+                constraint.as_ref(),
+                &mut waiting_guard,
+                wait_cfg,
+            )
         }
         CompatTokenizer::ByteFallback => {
-            let mut dec = ByteDecoder::new(if constraint.is_some() { &[] } else { &stop_seqs });
-            run_generation(&mut stream, &mut dec, stop_ids, max_tokens, submit_t0, constraint.as_ref(), &mut on_piece)?
+            let mut dec = ByteDecoder::new_with_think(
+                &always_stops,
+                &user_stops,
+                track_think,
+                prefilled_think,
+            );
+            run_generation(
+                &mut stream,
+                &mut client,
+                &mut writer,
+                &mut dec,
+                stop_ids,
+                max_tokens,
+                submit_t0,
+                constraint.as_ref(),
+                &mut waiting_guard,
+                wait_cfg,
+            )
+        }
+    };
+    let result = match outcome {
+        GenOutcome::Ok(res) => res,
+        GenOutcome::ClientDisconnected => return Ok(()),
+        GenOutcome::DaemonError { status, reason, err_type, message } => {
+            return writer.finish_error(status, reason, err_type, &message);
         }
     };
     let usage = json!({
@@ -1947,7 +2811,7 @@ fn handle_completions(
             (result.text.as_str(), None, None)
         };
         return json_response(
-            sock,
+            writer.sock,
             200,
             "OK",
             &final_json(&id, created, model, text, reasoning, calls, chat, finish, &usage, Some(&timings)),
@@ -1956,28 +2820,7 @@ fn handle_completions(
     // Release any splitter-held tail, then the terminal chunk with the
     // accurate finish_reason + usage, then [DONE] (`stream_options.
     // include_usage` is accepted; usage is always present — Wave 77B).
-    let calls_emitted = if let Some(sp) = splitter.as_mut() {
-        for delta in sp.flush() {
-            emit_split_delta(sock, &id, created, model, &sse_tail, &mut sse_buf, delta)?;
-        }
-        sp.calls_emitted
-    } else {
-        0
-    };
-    let finish = if chat && calls_emitted > 0 && result.finish == "stop" {
-        "tool_calls"
-    } else {
-        result.finish
-    };
-    let object = if chat { "chat.completion.chunk" } else { "text_completion.chunk" };
-    let fin = json!({
-        "id": id, "object": object, "created": created, "model": model,
-        "choices": [{"index": 0, "delta": {}, "finish_reason": finish}],
-        "usage": usage
-    });
-    write_sse_value(sock, &mut sse_buf, &fin)?;
-    sock.write_all(b"data: [DONE]\n\n")?;
-    sock.flush()
+    writer.finish_sse(result.finish, &usage)
 }
 
 /// Write a text SSE delta directly into `buf` without intermediate `Value` or
@@ -2321,5 +3164,181 @@ mod tests {
             .collect();
         assert_eq!(stream_ids_1, vec![ns_id_1a, ns_id_1b]);
         assert_eq!(stream_ids_2, vec![ns_id_2a, format!("call_{expected_boot}_2_1")]);
+    }
+
+    #[test]
+    fn malformed_and_unclosed_tool_calls_preserved_in_splitter() {
+        let malformed = "before <tool_call>\n{not valid json\n</tool_call> after";
+        let ns = split_assistant_output_with_prefill(malformed, "call_", false);
+        assert!(ns.tool_calls.is_empty());
+        assert_eq!(ns.content, malformed);
+
+        let mut sp = ResponseSplitter::with_prefill("call_", false);
+        let mut s_content = String::new();
+        for ch in malformed.chars() {
+            for d in sp.push(&ch.to_string()) {
+                match d {
+                    SplitDelta::Content(t) => s_content.push_str(&t),
+                    SplitDelta::ToolCall(_) => panic!("malformed block must not parse"),
+                    SplitDelta::Reasoning(_) => panic!("unexpected reasoning"),
+                }
+            }
+        }
+        for d in sp.flush() {
+            if let SplitDelta::Content(t) = d {
+                s_content.push_str(&t);
+            }
+        }
+        assert_eq!(s_content, malformed);
+
+        let unclosed = "head <tool_call>\n{\"name\":\"f\",\"arguments\":{}";
+        let ns_unclosed = split_assistant_output_with_prefill(unclosed, "call_", false);
+        assert!(ns_unclosed.tool_calls.is_empty());
+        assert_eq!(ns_unclosed.content, unclosed);
+
+        let mut sp_u = ResponseSplitter::with_prefill("call_", false);
+        let mut s_unclosed = String::new();
+        for ch in unclosed.chars() {
+            for d in sp_u.push(&ch.to_string()) {
+                if let SplitDelta::Content(t) = d {
+                    s_unclosed.push_str(&t);
+                }
+            }
+        }
+        for d in sp_u.flush() {
+            if let SplitDelta::Content(t) = d {
+                s_unclosed.push_str(&t);
+            }
+        }
+        assert_eq!(s_unclosed, unclosed);
+    }
+
+    #[test]
+    fn effort_off_handles_leading_think_consistently_with_non_streaming() {
+        for input in ["<think>\n\n</think>Hello", "<think>thought</think>Hello", "Hello"] {
+            let ns = split_assistant_output_with_prefill(input, "call_", false);
+            let mut sp = ResponseSplitter::with_prefill("call_", false);
+            let mut r = String::new();
+            let mut c = String::new();
+            for ch in input.chars() {
+                for d in sp.push(&ch.to_string()) {
+                    match d {
+                        SplitDelta::Reasoning(t) => r.push_str(&t),
+                        SplitDelta::Content(t) => c.push_str(&t),
+                        SplitDelta::ToolCall(_) => {}
+                    }
+                }
+            }
+            for d in sp.flush() {
+                match d {
+                    SplitDelta::Reasoning(t) => r.push_str(&t),
+                    SplitDelta::Content(t) => c.push_str(&t),
+                    SplitDelta::ToolCall(_) => {}
+                }
+            }
+            assert_eq!(c, ns.content, "input={input:?}");
+            assert_eq!(r, ns.reasoning.unwrap_or_default(), "input={input:?}");
+        }
+    }
+
+    #[test]
+    fn stop_splitter_ignores_user_stops_inside_think_but_always_matches_stop_tokens() {
+        let always = vec!["<|im_end|>".to_string(), "<|endoftext|>".to_string()];
+        let user = vec!["STOP".to_string()];
+
+        // User stop inside <think> is ignored; outside </think> it triggers.
+        let mut s = StopSplitter::new_chat(&always, &user, true);
+        let mut out = String::new();
+        for ch in "thinking STOP ok</thi".chars() {
+            s.push_text_into(&ch.to_string(), &mut out);
+        }
+        assert!(!s.hit);
+        for ch in "nk>answer STOP tail".chars() {
+            s.push_text_into(&ch.to_string(), &mut out);
+        }
+        assert!(s.hit);
+        let (rest, hit) = s.flush();
+        out.push_str(&rest);
+        assert!(hit);
+        assert_eq!(out, "thinking STOP ok</think>answer ");
+
+        // Special stop token <|im_end|> matches even inside <think>.
+        let mut s2 = StopSplitter::new_chat(&always, &user, true);
+        let mut out2 = String::new();
+        for ch in "thinking <|im_end|>more".chars() {
+            s2.push_text_into(&ch.to_string(), &mut out2);
+        }
+        assert!(s2.hit);
+        let (rest2, hit2) = s2.flush();
+        out2.push_str(&rest2);
+        assert!(hit2);
+        assert_eq!(out2, "thinking ");
+    }
+
+    #[test]
+    fn parse_max_http_conns_and_resolve_max_tokens_validate_inputs() {
+        assert_eq!(parse_max_http_conns(None), 64);
+        assert_eq!(parse_max_http_conns(Some("0")), 64);
+        assert_eq!(parse_max_http_conns(Some("128")), 128);
+        assert!(resolve_max_tokens(&json!({"max_tokens": 0})).is_err());
+        assert!(resolve_max_tokens(&json!({"max_tokens": -3})).is_err());
+        assert!(resolve_max_tokens(&json!({"max_completion_tokens": 0})).is_err());
+        assert!(resolve_max_tokens(&json!({"max_completion_tokens": -1})).is_err());
+        assert_eq!(resolve_max_tokens(&json!({"max_tokens": null})).unwrap(), DEFAULT_MAX_TOKENS);
+        assert_eq!(resolve_max_tokens(&json!({"max_tokens": 10, "max_completion_tokens": 5})).unwrap(), 5);
+    }
+
+    #[test]
+    fn deferred_sse_keepalive_emits_headers_and_keepalive_before_first_token() {
+        let dir = std::env::temp_dir().join(format!(
+            "fc-keepalive-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("ferrited.sock");
+
+        let generator: ferrite_api::uds::Generator =
+            Arc::new(|_prompt: &[u32], sink: &mut dyn FnMut(u32) -> bool| {
+                std::thread::sleep(Duration::from_millis(120));
+                let _ = sink(b'Z' as u32);
+            });
+        let ipc = ferrite_api::FerriteIpcServer::with_generator(&sock_path, generator).unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mode = CompatTokenizer::ByteFallback;
+        let waiting = AtomicU64::new(0);
+        let ipc_path_clone = sock_path.clone();
+
+        let server_thread = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let req = Request {
+                method: "POST".into(),
+                path: "/v1/chat/completions".into(),
+                body: br#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#.to_vec(),
+            };
+            let wait_cfg = WaitConfig {
+                poll_timeout: Duration::from_millis(20),
+                header_keepalive_after: Duration::from_millis(30),
+                keepalive_interval: Duration::from_millis(30),
+                max_wait: Duration::from_secs(5),
+            };
+            handle_completions_with_wait(&mut sock, &req, &ipc_path_clone, "test-m", 1, &mode, &waiting, wait_cfg)
+        });
+
+        let mut client = TcpStream::connect(addr).unwrap();
+        client.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut resp = String::new();
+        client.read_to_string(&mut resp).unwrap();
+
+        server_thread.join().unwrap().unwrap();
+        ipc.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(resp.starts_with("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream"), "{resp}");
+        assert!(resp.contains(": keepalive\n\n"), "expected SSE keepalive: {resp:?}");
+        assert!(resp.contains(r#""content":"Z""#), "{resp}");
+        assert!(resp.ends_with("data: [DONE]\n\n"), "{resp}");
     }
 }

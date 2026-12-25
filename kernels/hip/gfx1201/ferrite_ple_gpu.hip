@@ -160,7 +160,7 @@ void ferrite_ple_gate_bf16(
     // without extra barriers.
     __shared__ __align__(16) float s_buf[32];
     const uint32_t t = blockIdx.x;
-    const uint32_t s = blockIdx.y;
+    const uint32_t s = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
@@ -271,7 +271,7 @@ void ferrite_ple_conv_inject_bf16(
     uint16_t* __restrict__ h_bf16,         // [T, PLE_HN] updated in place
     uint32_t t_len
 ) {
-    const uint32_t ch = blockIdx.y * 256u + threadIdx.x;
+    const uint32_t ch = ferrite_block_y() * 256u + threadIdx.x;
     const uint2 wraw = *reinterpret_cast<const uint2*>(conv_w + ch * PLE_CONV_WIDTH);
     const float cw0 = ferrite_bf16_to_f32((uint16_t)(wraw.x & 0xFFFFu));
     const float cw1 = ferrite_bf16_to_f32((uint16_t)(wraw.x >> 16u));
@@ -369,7 +369,7 @@ void ferrite_ple_conv_inject_bf16_multiseq(
     uint16_t* __restrict__ h_bf16,          // hc_stream base; seq row pitch PLE_HN
     uint64_t hist_row                       // elements per seq history slot
 ) {
-    const uint32_t ch = blockIdx.y * 256u + threadIdx.x;
+    const uint32_t ch = ferrite_block_y() * 256u + threadIdx.x;
     const uint32_t seq = blockIdx.z;
     const uint64_t grow = seq * PLE_HN + ch;
     const uint64_t hist_off = seq * hist_row;
@@ -488,7 +488,7 @@ void ferrite_w68c_ple_gate_bf16_pre(
 ) {
     __shared__ float s0[8], s1[8], s2[8], s3[8];
     const uint32_t t = blockIdx.x;
-    const uint32_t s = blockIdx.y;
+    const uint32_t s = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
@@ -581,7 +581,7 @@ void ferrite_w68c_ple_conv_inject_bf16_pre(
     uint16_t* __restrict__ h_bf16,
     uint32_t t_len
 ) {
-    const uint32_t ch = blockIdx.y * 256u + threadIdx.x;
+    const uint32_t ch = ferrite_block_y() * 256u + threadIdx.x;
     const uint4 wraw = *reinterpret_cast<const uint4*>(conv_w + ch * PLE_CONV_WIDTH);
     const uint16_t* cw = reinterpret_cast<const uint16_t*>(&wraw);
     float r[PLE_HIST];
@@ -621,7 +621,7 @@ void ferrite_w68c_ple_conv_inject_bf16_multiseq_pre(
     uint16_t* __restrict__ h_bf16,
     uint64_t hist_row
 ) {
-    const uint32_t ch = blockIdx.y * 256u + threadIdx.x;
+    const uint32_t ch = ferrite_block_y() * 256u + threadIdx.x;
     const uint32_t seq = blockIdx.z;
     const uint64_t grow = seq * PLE_HN + ch;
     const uint64_t hist_off = seq * hist_row;
@@ -674,7 +674,7 @@ void ferrite_w97_ple_conv_inject_bf16_spec_batched(
     uint64_t hist_row,                        // PLE_HIST * PLE_HN
     uint64_t seq_tok_stride                   // t_stride (block_len)
 ) {
-    const uint32_t ch = blockIdx.y * 256u + threadIdx.x;
+    const uint32_t ch = ferrite_block_y() * 256u + threadIdx.x;
     const uint32_t batch_idx = blockIdx.z;
     const uint32_t slot = ferrite_ctrl_slot_id(ctrl, batch_idx);
     const uint32_t t_len = ctrl ? min(ctrl->batch_tokens, 8u) : 0u;

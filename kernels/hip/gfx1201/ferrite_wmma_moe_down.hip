@@ -58,7 +58,7 @@ void ferrite_wmma_moe_w4nl_down_i8(
     uint32_t hidden_dim,
     uint32_t inter_dim
 ) {
-    const uint32_t slot = blockIdx.y;
+    const uint32_t slot = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..3
     const uint32_t c = lane & 15u;                 // tile column = weight row in tile
@@ -204,7 +204,7 @@ void ferrite_moe_trellis_u4_down_exact_i8(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t slot = blockIdx.y;
+    const uint32_t slot = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t c = lane & 15u;              // tile column = hidden row within the wave's 16

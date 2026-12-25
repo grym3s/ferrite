@@ -1586,7 +1586,7 @@ void ferrite_w90_router_scores_e32_bf16(
     uint32_t hidden_size,
     uint32_t n_experts
 ) {
-    const uint32_t tok  = blockIdx.y;
+    const uint32_t tok  = ferrite_block_y();
     const uint32_t tid  = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;           // 0..7

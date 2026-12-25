@@ -73,7 +73,7 @@ void ferrite_dense_i8_proj_bf16(
     __shared__ __align__(16) int8_t s_x[4096]; // k_dim <= 4096 in one pass
     __shared__ float s_xs[32];                 // k_dim / 128 <= 32
 
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -124,7 +124,7 @@ void ferrite_shexp_i8_gate_up_silu_had(
     __shared__ float s_mid[128];               // this block's SiLU(g)*u*shexp values
 
     const uint32_t blk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -199,7 +199,7 @@ void ferrite_dense_bf16_proj(
     // s_x layout: 2048 floats + 1 pad float per 32-float row (2112 floats).
     __shared__ float s_x[2112];
 
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -298,7 +298,7 @@ void ferrite_dense_trellis_u5_proj_bf16(
     __shared__ __align__(16) int8_t s_x[4096]; // k_dim <= 4096 in one pass
     __shared__ float s_xs[32];                 // k_dim / 128 <= 32
 
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -388,7 +388,7 @@ void ferrite_dense_i8_proj_f32(
     __shared__ __align__(16) int8_t s_x[4096]; // k_dim <= 4096 in one pass
     __shared__ float s_xs[32];                 // k_dim / 128 <= 32
 
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -683,7 +683,7 @@ __device__ __forceinline__ void ferrite_dense_i8_proj_wmma_batched_body(
     const uint32_t waves = blockDim.x >> 5;      // 4 or 8 (runtime A/B)
     const uint32_t row = blockIdx.x * (waves * 16u) + wave * 16u + c;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
 
     // Staging geometry: 16 chunks of 8 B per token row (256 chunks total);
@@ -850,7 +850,7 @@ void ferrite_dense_i8_proj_f32_batched(
     const uint32_t waves = blockDim.x >> 5u;
     const uint32_t row_block = blockIdx.x * (waves * 16u);
     const uint32_t row = row_block + wave * 16u + c;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
 
     for (uint32_t i = tid; i < 512u; i += blockDim.x) {
@@ -971,7 +971,7 @@ __device__ __forceinline__ void ferrite_w81_dense_i8_proj_wmma_t64_body(
     __shared__ uint16_t s_ws[2u][128u];
 
     const uint32_t groups = k_dim >> 7u;
-    const uint32_t t0 = blockIdx.y * 64u;
+    const uint32_t t0 = ferrite_block_y() * 64u;
     if (t0 >= t_total || groups == 0u || out_dim == 0u) return;
 
     const uint32_t tid = threadIdx.x;
@@ -1386,7 +1386,7 @@ void ferrite_dense_i8_proj_bf16_batched_scalar(
     const uint32_t lane = tid & 31u;
     const uint32_t row = blockIdx.x * 8u + wave;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
 
     const bool row_valid = (row < out_dim);
@@ -1428,7 +1428,7 @@ void ferrite_w60c_i8_scalar_pre(
     const uint32_t lane = tid & 31u;
     const uint32_t row = blockIdx.x * 8u + wave;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
 
     if (row >= out_dim) return;
@@ -1527,7 +1527,7 @@ void ferrite_w46b_dense_i8_scalar_v16(
     const uint32_t lane = tid & 31u;
     const uint32_t row = blockIdx.x * 8u + wave;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
 
     if (row >= out_dim) return; // tail block: waves past the last row idle
@@ -1577,7 +1577,7 @@ void ferrite_dense_i8_proj_f32_batched_scalar(
     const uint32_t lane = tid & 31u;
     const uint32_t row = blockIdx.x * 8u + wave;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
 
     ferrite_dense_stage_x_batched<8, 512, 4>(s_x, s_xs, x_i8, x_scales, t0, t_cnt, k_dim, groups, tid);
@@ -1692,7 +1692,7 @@ __device__ __forceinline__ void ferrite_w43a_shexp_wmma_body(
     const uint32_t c = lane & 15u;  // tile row (A) / token (B)
     const uint32_t h = lane >> 4;   // K half: 8 of the 16 K per WMMA step
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     if (t0 >= t_total) return;
     const uint32_t t_cnt = min(16u, t_total - t0);
 
@@ -2163,7 +2163,7 @@ void ferrite_shexp_i8_gate_up_silu_had_fused(
     }
 
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0_blk = blockIdx.y * 16u;
+    const uint32_t t0_blk = ferrite_block_y() * 16u;
     const uint32_t t_end = min(16u, t_total - t0_blk);
     const uint32_t m0 = blockIdx.x * 128u + wave * 16u;
     const uint32_t r_g = m0 + c;
@@ -2359,7 +2359,7 @@ void ferrite_w43a_shexp_tt4(
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 4u;
+    const uint32_t t0 = ferrite_block_y() * 4u;
     const uint32_t t_cnt = min(4u, t_total - t0);
 
     ferrite_dense_stage_x_batched<4, 2048, 16>(s_x, s_xs, x_i8, x_scales, t0, t_cnt, k_dim, groups, tid);
@@ -2452,7 +2452,7 @@ __device__ __forceinline__ void ferrite_trellis_u5_proj_bf16_batched_body(
     const uint32_t lane = tid & 31u;
     const uint32_t row = blockIdx.x * 8u + wave;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * TT;
+    const uint32_t t0 = ferrite_block_y() * TT;
     const uint32_t t_cnt = min(TT, t_total - t0);
 
     if (row >= out_dim) return; // tail block: waves past the last row idle
@@ -2933,7 +2933,7 @@ __device__ __forceinline__ void ferrite_w39_u5_wmma_body(
     constexpr uint32_t ROW_TILE = NW * 16u;
     const uint32_t row = blockIdx.x * ROW_TILE + wave * 16u + c;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * NT;
+    const uint32_t t0 = ferrite_block_y() * NT;
     const uint32_t t_cnt = min(NT, t_total - t0);
 
     // Staging geometry: 16 threads per token row, 8 int8 (one uint2) each.
@@ -3358,7 +3358,7 @@ void ferrite_dense_trellis_u5_proj_bf16_wmma(
     const uint32_t c = lane & 15u;
     const uint32_t h = lane >> 4;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
 
     float rs[8];
@@ -3753,7 +3753,7 @@ void ferrite_w50a_shexp_wg8(
     const uint32_t c = lane & 15u;           // tile row (A) / token (B)
     const uint32_t h = lane >> 4;            // K half
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
 
     // This wave's 16 gate rows and their up partners (64-row tile).
@@ -3933,7 +3933,7 @@ void ferrite_w62c_trellis_u5_pre(
     const uint32_t c = lane & 15u;
     const uint32_t h = lane >> 4;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
     const uint32_t scol = (tid & 15u) * 8u;
 
@@ -4317,7 +4317,7 @@ __device__ __forceinline__ void ferrite_w66_u5_wmma_body(
     const uint32_t row0 = rt * 16u;
     if (rt >= n_rt) return;
 
-    const uint32_t t0 = blockIdx.y * NT;
+    const uint32_t t0 = ferrite_block_y() * NT;
     const uint32_t t_cnt = min(NT, t_total - t0);
     const bool dual_active = DUAL && (t_cnt > 16u);
 
@@ -4514,7 +4514,7 @@ __device__ __forceinline__ void ferrite_w66_u5_wmma_tpw2_body(
     if (rt0 >= n_rt) return;
     const bool live1 = (rt1 < n_rt);
 
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
 
     const uint8_t* w_base = ferrite_w66_uniform(w_units);
@@ -4683,7 +4683,7 @@ __device__ __forceinline__ void ferrite_w66_u5_wmma_kw_body(
     const uint32_t row0 = rt * 16u;
     const bool live_tile = (rt < n_rt);
 
-    const uint32_t t0 = blockIdx.y * NT;
+    const uint32_t t0 = ferrite_block_y() * NT;
     const uint32_t t_cnt = min(NT, t_total - t0);
     const bool dual_active = DUAL && (t_cnt > 16u);
 
@@ -4964,7 +4964,7 @@ __device__ __forceinline__ void ferrite_w81_u5_wmma_t64_body(
     const uint32_t nkb = k_dim >> 7u;
     const uint32_t n_rt = out_dim >> 4u;
     const uint32_t rt = blockIdx.x * NW + wave;
-    const uint32_t t0 = blockIdx.y * NT;
+    const uint32_t t0 = ferrite_block_y() * NT;
     if (rt >= n_rt || t0 >= t_total || nkb == 0u) return;
 
     const uint32_t row0 = rt * 16u;
@@ -5178,7 +5178,7 @@ void ferrite_w68b_i8_scalar_pre(
     const uint32_t lane = tid & 31u;
     const uint32_t row = blockIdx.x * 8u + wave;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
 
     const bool row_valid = (row < out_dim);
@@ -5371,7 +5371,7 @@ void ferrite_w83_trellis_u5_decode_i8(
     const uint32_t n_rt = out_dim >> 4u;
     const uint32_t nkb = k_dim >> 7u;
     const uint32_t rt = blockIdx.x * 8u + wave;
-    const uint32_t kb = blockIdx.y;
+    const uint32_t kb = ferrite_block_y();
     if (rt >= n_rt || kb >= nkb) return;
 
     const uint32_t run_first_tile = rt & ~15u;
@@ -5461,7 +5461,7 @@ __device__ __forceinline__ void ferrite_w83_dense_i8_proj_t128_body(
     const uint32_t num_n = (out_dim + 127u) >> 7u;
     const uint32_t num_m = (t_total + 127u) >> 7u;
     const uint32_t groups = k_dim >> 7u;
-    if (blockIdx.x >= num_n || blockIdx.y >= num_m || groups == 0u || out_dim == 0u || t_total == 0u) return;
+    if (blockIdx.x >= num_n || ferrite_block_y() >= num_m || groups == 0u || out_dim == 0u || t_total == 0u) return;
 
     __shared__ __attribute__((aligned(16))) int8_t s_x[2u][kPBM * kPitch];
     __shared__ float s_xsc[2u][kPBM];
@@ -5475,11 +5475,11 @@ __device__ __forceinline__ void ferrite_w83_dense_i8_proj_t128_body(
     const uint32_t ww = wave & (kPWW - 1u);
     const uint32_t wa = wave >> 2u; // wave / kPWW
 
-    uint32_t bm = blockIdx.y;
+    uint32_t bm = ferrite_block_y();
     uint32_t bn = blockIdx.x;
     if (num_m > kGroupM) {
         const uint32_t per = kGroupM * num_n;
-        const uint32_t lin = blockIdx.y * num_n + blockIdx.x;
+        const uint32_t lin = ferrite_block_y() * num_n + blockIdx.x;
         const uint32_t first = (lin / per) * kGroupM;
         const uint32_t r = lin % per;
         const uint32_t gm = min(num_m - first, kGroupM);
@@ -5758,7 +5758,7 @@ void ferrite_w83_dense_bf16_proj_wmma_t32(
     uint32_t t_total
 ) {
     const uint32_t n0 = blockIdx.x * 16u;
-    const uint32_t t0 = blockIdx.y * 32u;
+    const uint32_t t0 = ferrite_block_y() * 32u;
     const uint32_t k_steps = k_dim >> 4u;
     if (n0 >= out_dim || t0 >= t_total || k_steps == 0u) return;
 
@@ -5863,7 +5863,7 @@ void ferrite_w83_shexp_i8_gate_up_silu_had_t64(
     __shared__ SharedMem smem;
 
     const uint32_t groups = k_dim >> 7u;
-    const uint32_t t0 = blockIdx.y * 64u;
+    const uint32_t t0 = ferrite_block_y() * 64u;
     const uint32_t blk_row = blockIdx.x * 128u;
     if (t0 >= t_total || blk_row >= inter_dim || groups == 0u || inter_dim == 0u) return;
 
@@ -6085,7 +6085,7 @@ __device__ __forceinline__ void ferrite_w88_dense_i8_proj_t128_body(
     const uint32_t num_n = (out_dim + 127u) >> 7u;
     const uint32_t num_m = (t_total + 63u) >> 6u;
     const uint32_t groups = k_dim >> 7u;
-    if (blockIdx.x >= num_n || blockIdx.y >= num_m || groups == 0u || out_dim == 0u || t_total == 0u) return;
+    if (blockIdx.x >= num_n || ferrite_block_y() >= num_m || groups == 0u || out_dim == 0u || t_total == 0u) return;
 
     __shared__ __attribute__((aligned(16))) int8_t s_x[2u][kPBM * kPitch]; // 5,120 B
     __shared__ __attribute__((aligned(16))) int8_t s_w[2u][kPBN * kPitch]; // 10,240 B
@@ -6100,11 +6100,11 @@ __device__ __forceinline__ void ferrite_w88_dense_i8_proj_t128_body(
     const uint32_t ww = wave & (kPWW - 1u); // 0..3 along N
     const uint32_t wa = wave >> 2u;         // 0..1 along M
 
-    uint32_t bm = blockIdx.y;
+    uint32_t bm = ferrite_block_y();
     uint32_t bn = blockIdx.x;
     if (num_m > kGroupM) {
         const uint32_t per = kGroupM * num_n;
-        const uint32_t lin = blockIdx.y * num_n + blockIdx.x;
+        const uint32_t lin = ferrite_block_y() * num_n + blockIdx.x;
         const uint32_t first = (lin / per) * kGroupM;
         const uint32_t r = lin % per;
         const uint32_t gm = min(num_m - first, kGroupM);
@@ -6599,7 +6599,7 @@ void ferrite_w90_dense_i8_proj_bf16_wmma_t16(
 ) {
     ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
         x_i8, x_scales, w_i8, w_scales_bf16, out_bf16,
-        k_dim, out_dim, t_total, blockIdx.x, blockIdx.y);
+        k_dim, out_dim, t_total, blockIdx.x, ferrite_block_y());
 }
 
 // Fused single-launch QSA K + V INT8 WMMA projection for T <= 16.
@@ -6620,7 +6620,7 @@ void ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16(
     uint32_t out_dim_each,
     uint32_t t_tokens
 ) {
-    const bool is_v = (blockIdx.y == 1u);
+    const bool is_v = (ferrite_block_y() == 1u);
     ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
         x_i8, x_scales,
         is_v ? w_v_i8 : w_k_i8,
@@ -6678,7 +6678,7 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
     constexpr uint32_t kPitch = 1032u; // 1024 + 8 B -> zero ds_read_b64 bank conflicts
 
     const uint32_t j0 = blockIdx.x * 8u;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     if (j0 >= inter_dim || t0 >= t_total || k_dim == 0u) return;
 
     const uint32_t t_cnt = min(16u, t_total - t0);
@@ -6903,7 +6903,7 @@ void ferrite_w91_shexp_fwht_down_f32_wmma_t16(
     uint32_t t_total
 ) {
     const uint32_t row_base = blockIdx.x * 16u;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     if (row_base >= out_dim || t0 >= t_total || k_dim == 0u) return;
 
     const uint32_t t_cnt = min(16u, t_total - t0);
@@ -7043,7 +7043,7 @@ void ferrite_w91_dense_bf16_proj_wmma_t16(
     constexpr uint32_t kPitch = 520u; // 512 + 8 uint16_t = 1040 B -> 16-B aligned, zero ds_read_b128 conflicts
 
     const uint32_t n0 = blockIdx.x * 16u;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     if (n0 >= out_dim || t0 >= t_total || k_dim == 0u) return;
 
     const uint32_t t_cnt = min(16u, t_total - t0);

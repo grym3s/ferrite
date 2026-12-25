@@ -24,7 +24,7 @@ void ferrite_gdn_conv1d_silu(
     uint32_t n_channels,
     uint32_t max_spec                        // draft window upper bound (ring = 3 + max_spec)
 ) {
-    const uint32_t t_out = blockIdx.y;       // output row within the commit window
+    const uint32_t t_out = ferrite_block_y();       // output row within the commit window
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t ch = blockIdx.x * 32u + lane;
     const uint32_t ring = 3u + max_spec;

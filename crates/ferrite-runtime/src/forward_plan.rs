@@ -997,6 +997,10 @@ impl DecodeGraphPlan {
         let w90_gdn_fp16snap = w90_gdn_fp16snap_default();
         let w90_hc_64cu = w90_hc_64cu_default();
         let w90_dense_t16 = w90_dense_t16_default();
+        let w90_in_proj = w90_in_proj_default();
+        let w81_t32 = w81_t32_default();
+        let w81_t17 = w81_t17_default();
+        let use_w81_t64 = t >= 64 || (t >= 33 && w81_t32) || (t >= 17 && w81_t17);
         let w91_shexp_wmma = w91_shexp_wmma_default();
         let w91_gdn_ab_wmma = w91_gdn_ab_wmma_default();
         let w91_router_wmma = w91_router_wmma_default();
@@ -1015,14 +1019,14 @@ impl DecodeGraphPlan {
             } else {
                 "ferrite_w83_dense_i8_proj_bf16_t128"
             }
-        } else if t >= 64 {
+        } else if use_w81_t64 {
             "ferrite_w81_dense_i8_proj_bf16_t64"
         } else if batched {
             "ferrite_dense_i8_proj_bf16_batched"
         } else {
             "ferrite_dense_i8_proj_bf16"
         };
-        let k_dense_i8_bf16_512_wide = if t >= 64 {
+        let k_dense_i8_bf16_512_wide = if use_w81_t64 {
             "ferrite_w81_dense_i8_proj_bf16_t64"
         } else if batched {
             "ferrite_dense_i8_proj_bf16_batched_scalar"
@@ -1035,7 +1039,7 @@ impl DecodeGraphPlan {
             } else {
                 "ferrite_w83_dense_i8_proj_f32_t128"
             }
-        } else if t >= 64 {
+        } else if use_w81_t64 {
             "ferrite_w81_dense_i8_proj_f32_t64"
         } else if use_w91_shexp {
             "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
@@ -1398,9 +1402,14 @@ impl DecodeGraphPlan {
             match cfg.layer_kind(layer) {
                 LayerKind::Gdn => {
                     if w92_opts.gdn_in_proj_affine_i8 {
+                        let k_in = if batched && t <= 16 && w90_in_proj {
+                            "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
+                        } else {
+                            k_dense_i8_bf16
+                        };
                         push_step(
                             &mut steps,
-                            k_dense_i8_bf16,
+                            k_in,
                             PlanPhase::ExactGdnInProj,
                             Some(layer),
                         );
@@ -1582,9 +1591,14 @@ impl DecodeGraphPlan {
                         continue;
                     }
                     if w92_opts.qsa_qg_proj_affine_i8 {
+                        let k_qg = if batched && t <= 16 && w90_in_proj {
+                            "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
+                        } else {
+                            k_dense_i8_bf16
+                        };
                         push_step(
                             &mut steps,
-                            k_dense_i8_bf16,
+                            k_qg,
                             PlanPhase::ExactQsaQgProj,
                             Some(layer),
                         );
@@ -2030,21 +2044,21 @@ impl DecodeGraphPlan {
         tok_per_seq: usize,
         spec_mode: bool,
     ) {
+        // Paged continuous-batching QSA KV supports i8 only; never rewrite
+        // `ferrite_w97_*_paged` kernels to unpaged `ferrite_attn_qsa_exact_i4r`.
         rewrite_plan_for_paged_qsa(self, active_c, tok_per_seq, spec_mode);
-        // Tier 3A completion: the live paged serving tapes honor
-        // `FERRITE_QSA_KV_DTYPE` (default `i8` — no-op, bit-identical).
-        self.apply_kv_dtype(ferrite_kv::KvDtype::from_env());
     }
 
-    /// Tier 3A completion — switch this exact-trunk plan to the `i4r`
+    /// Tier 3A completion — switch an unpaged exact-trunk plan to the `i4r`
     /// (rotated 4-bit) KV page layout end to end: the exact QK-norm/KV
     /// store emits i4r pages and the exact QSA attention reads them back.
     /// `KvDtype::I8` leaves the plan untouched (bit-identical default).
-    /// The Wave 97 paged twins stay i8-only: any paged i8 attention name
-    /// collapses back to the serial i4r kernel (dispatch may still select
-    /// the 4-wave i4r split-KV twin via `FERRITE_QSA_SPLITKV4=1`).
+    /// Paged plans (`ferrite_w97_*_paged`) stay i8-only and are never rewritten.
     pub fn apply_kv_dtype(&mut self, dtype: ferrite_kv::KvDtype) {
         if dtype != ferrite_kv::KvDtype::I4R {
+            return;
+        }
+        if self.steps.iter().any(|s| s.kernel.ends_with("_paged")) {
             return;
         }
         for s in &mut self.steps {
@@ -2053,9 +2067,7 @@ impl DecodeGraphPlan {
                     "ferrite_qknorm_rope_kv_store_exact_i4r"
                 }
                 "ferrite_attn_qsa_exact_i8"
-                | "ferrite_w79c_attn_qsa_exact_i8_splitkv4"
-                | "ferrite_w97_attn_qsa_exact_i8_paged"
-                | "ferrite_w97_attn_qsa_splitkv4_i8_paged" => "ferrite_attn_qsa_exact_i4r",
+                | "ferrite_w79c_attn_qsa_exact_i8_splitkv4" => "ferrite_attn_qsa_exact_i4r",
                 other => other,
             };
         }
@@ -2298,9 +2310,28 @@ pub(crate) fn w88_moe_dn_nt_default() -> bool {
     std::env::var("FERRITE_W88_MOE_DN_NT").map(|v| v == "1").unwrap_or(false)
 }
 
-/// Wave 88: LDS-staged 64x128 dense i8 WMMA twins (`FERRITE_W88_DENSE_T128=1` opt-in; Suite 15C: 0.45-0.74x).
+/// Wave 88: LDS-staged 64x128 dense i8 WMMA twins (`FERRITE_W88_DENSE_T128=1` opt-in;
+/// default `false` — `w83` `kPBM=128` halves weight DRAM reads on `T=2048` prefill chunks).
 pub(crate) fn w88_dense_t128_default() -> bool {
     std::env::var("FERRITE_W88_DENSE_T128").map(|v| v == "1").unwrap_or(false)
+}
+
+/// Route `ExactGdnInProj` and `ExactQsaQgProj` (`AffineI8Bf16`) at `T = 2..=16`
+/// through `ferrite_w90_dense_i8_proj_bf16_wmma_t16` (`FERRITE_W90_IN_PROJ != "0"`, default `true`).
+pub(crate) fn w90_in_proj_default() -> bool {
+    std::env::var("FERRITE_W90_IN_PROJ").map(|v| v != "0").unwrap_or(true)
+}
+
+/// Route `T = 33..=63` dense i8 projections through `ferrite_w81_dense_i8_proj_*_t64`
+/// (`FERRITE_W81_T32 != "0"`, default `true`).
+pub(crate) fn w81_t32_default() -> bool {
+    std::env::var("FERRITE_W81_T32").map(|v| v != "0").unwrap_or(true)
+}
+
+/// Opt-in `T = 17..=32` routing through `ferrite_w81_dense_i8_proj_*_t64`
+/// (`FERRITE_W81_T17=1`, default `false`).
+pub(crate) fn w81_t17_default() -> bool {
+    std::env::var("FERRITE_W81_T17").map(|v| v == "1").unwrap_or(false)
 }
 
 /// Wave 88: LDS-staged Q-fragment QSA pair attention (`FERRITE_W88_QSA_LDS=1` opt-in; Suite 15D: 0.78-0.79x).
@@ -3752,6 +3783,10 @@ mod tests {
 
     #[test]
     fn w84_wide_prefill_routing_and_fallbacks() {
+        let _guard = env_gate_lock();
+        for var in ["FERRITE_W88_DENSE_T128", "FERRITE_W81_T32", "FERRITE_W81_T17"] {
+            unsafe { std::env::remove_var(var) };
+        }
         let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
         // T=256 with Wave 85 ON: keeps faster w81 LDS+t32 HC (PF2 starts at T>=512) + M=64 w82/w85 BF16-slot MoE + BF16-slot HC writers.
         let p256 = DecodeGraphPlan::build_exact_trunk_range_with_options(
@@ -3793,7 +3828,7 @@ mod tests {
         }
 
         // T=1024 with Wave 85/87/88 empirical defaults: keeps faster w87 HC nonorm (ks=4),
-        // cached w85 dn_m128_bf16 + w87 scale_1cta (48 MiB <= 64 MiB MALL), w84 gu_m128, and w83 dense_t128.
+        // cached w85 dn_m128_bf16 + w87 scale_1cta (48 MiB <= 64 MiB MALL), w84 gu_m128, and w88 dense_t128.
         let p1024 = DecodeGraphPlan::build_exact_trunk_range_with_options(
             &cfg,
             1024,
@@ -4713,5 +4748,149 @@ mod tests {
         // No test in this workspace sets the variable, so the unset default
         // is observable here without racing the env.
         assert_eq!(ferrite_kv::KvDtype::from_env(), ferrite_kv::KvDtype::I8);
+    }
+
+    #[test]
+    fn paged_qsa_plan_never_rewrites_to_unpaged_i4r() {
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        let mut paged = DecodeGraphPlan::build_exact_trunk_spec_paged(&cfg, 2, 8, 0, cfg.n_layers, true);
+        let paged_attn_count = paged
+            .steps
+            .iter()
+            .filter(|s| s.kernel == "ferrite_w97_attn_qsa_exact_i8_paged")
+            .count();
+        assert!(paged_attn_count > 0);
+        // Even if apply_kv_dtype(I4R) is invoked explicitly on a paged plan,
+        // paged kernels remain untouched and never downgrade to unpaged i4r.
+        paged.apply_kv_dtype(ferrite_kv::KvDtype::I4R);
+        assert_eq!(
+            paged
+                .steps
+                .iter()
+                .filter(|s| s.kernel == "ferrite_w97_attn_qsa_exact_i8_paged")
+                .count(),
+            paged_attn_count
+        );
+        assert!(!paged
+            .steps
+            .iter()
+            .any(|s| s.kernel == "ferrite_attn_qsa_exact_i4r"
+                || s.kernel == "ferrite_qknorm_rope_kv_store_exact_i4r"));
+    }
+
+    #[test]
+    fn affine_i8_perf_toggles_w88_w90_in_proj_and_w81_t32_t17() {
+        let _guard = env_gate_lock();
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        for var in [
+            "FERRITE_W88_DENSE_T128",
+            "FERRITE_W90_IN_PROJ",
+            "FERRITE_W81_T32",
+            "FERRITE_W81_T17",
+        ] {
+            unsafe { std::env::remove_var(var) };
+        }
+        assert!(!w88_dense_t128_default());
+        assert!(w90_in_proj_default());
+        assert!(w81_t32_default());
+        assert!(!w81_t17_default());
+
+        let affine_opts = ForwardPlanOptions {
+            gdn_in_proj_affine_i8: true,
+            qsa_qg_proj_affine_i8: true,
+            ..ForwardPlanOptions::default()
+        };
+
+        // T=8 with affine_i8: ExactGdnInProj & ExactQsaQgProj route to w90 t16.
+        let p8 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+            &cfg, 8, 0, cfg.n_layers, true, false, false, false, true, true, false, true, false,
+            affine_opts,
+        );
+        assert!(p8
+            .steps
+            .iter()
+            .filter(|s| matches!(s.phase, PlanPhase::ExactGdnInProj | PlanPhase::ExactQsaQgProj))
+            .all(|s| s.kernel == "ferrite_w90_dense_i8_proj_bf16_wmma_t16"));
+
+        // FERRITE_W90_IN_PROJ=0 falls back to k_dense_i8_bf16.
+        unsafe { std::env::set_var("FERRITE_W90_IN_PROJ", "0") };
+        let p8_off = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+            &cfg, 8, 0, cfg.n_layers, true, false, false, false, true, true, false, true, false,
+            affine_opts,
+        );
+        assert!(p8_off
+            .steps
+            .iter()
+            .filter(|s| matches!(s.phase, PlanPhase::ExactGdnInProj | PlanPhase::ExactQsaQgProj))
+            .all(|s| s.kernel == "ferrite_dense_i8_proj_bf16_batched"));
+        unsafe { std::env::remove_var("FERRITE_W90_IN_PROJ") };
+
+        // T=48 with default FERRITE_W81_T32=true uses w81 t64; T=24 stays on batched unless FERRITE_W81_T17=1.
+        let p48 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+            &cfg, 48, 0, cfg.n_layers, true, false, false, false, true, true, false, true, false,
+            affine_opts,
+        );
+        assert!(p48
+            .steps
+            .iter()
+            .filter(|s| matches!(
+                s.phase,
+                PlanPhase::ExactGdnInProj
+                    | PlanPhase::ExactQsaQgProj
+                    | PlanPhase::ExactGdnOutProj
+                    | PlanPhase::ExactQsaOutProj
+                    | PlanPhase::ExactQsaKProj
+                    | PlanPhase::ExactQsaVProj
+            ))
+            .all(|s| s.kernel == "ferrite_w81_dense_i8_proj_bf16_t64"));
+        assert!(p48
+            .steps
+            .iter()
+            .filter(|s| s.phase == PlanPhase::ExactShexpDown)
+            .all(|s| s.kernel == "ferrite_w81_dense_i8_proj_f32_t64"));
+
+        let p24 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+            &cfg, 24, 0, cfg.n_layers, true, false, false, false, true, true, false, true, false,
+            affine_opts,
+        );
+        assert!(p24
+            .steps
+            .iter()
+            .filter(|s| s.phase == PlanPhase::ExactGdnInProj)
+            .all(|s| s.kernel == "ferrite_dense_i8_proj_bf16_batched"));
+
+        unsafe { std::env::set_var("FERRITE_W81_T17", "1") };
+        let p24_t17 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+            &cfg, 24, 0, cfg.n_layers, true, false, false, false, true, true, false, true, false,
+            affine_opts,
+        );
+        assert!(p24_t17
+            .steps
+            .iter()
+            .filter(|s| s.phase == PlanPhase::ExactGdnInProj)
+            .all(|s| s.kernel == "ferrite_w81_dense_i8_proj_bf16_t64"));
+        unsafe { std::env::remove_var("FERRITE_W81_T17") };
+
+        // T=256 uses faster w83 t128 by default; FERRITE_W88_DENSE_T128=1 opts into w88 t128.
+        let p256 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+            &cfg, 256, 0, cfg.n_layers, true, false, false, false, true, true, false, true, false,
+            affine_opts,
+        );
+        assert!(p256
+            .steps
+            .iter()
+            .filter(|s| s.phase == PlanPhase::ExactGdnInProj)
+            .all(|s| s.kernel == "ferrite_w83_dense_i8_proj_bf16_t128"));
+        unsafe { std::env::set_var("FERRITE_W88_DENSE_T128", "1") };
+        let p256_w88 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+            &cfg, 256, 0, cfg.n_layers, true, false, false, false, true, true, false, true, false,
+            affine_opts,
+        );
+        assert!(p256_w88
+            .steps
+            .iter()
+            .filter(|s| s.phase == PlanPhase::ExactGdnInProj)
+            .all(|s| s.kernel == "ferrite_w88_dense_i8_proj_bf16_t128"));
+        unsafe { std::env::remove_var("FERRITE_W88_DENSE_T128") };
     }
 }

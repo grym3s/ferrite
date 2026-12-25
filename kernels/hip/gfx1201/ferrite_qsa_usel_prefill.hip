@@ -45,7 +45,7 @@ void ferrite_qsa_usel_prefill_gqa8_i8(
     constexpr uint32_t kMaxPages = 512u;        // widest page list per row
 
     const uint32_t tok = blockIdx.x;            // query token = q_pos
-    const uint32_t kvh = blockIdx.y;
+    const uint32_t kvh = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;             // 0..7: the query head this warp owns
     const uint32_t lane = tid & 31u;
@@ -1002,7 +1002,7 @@ void ferrite_w92_attn_usel_gqa8_i8(
     uint32_t upitch
 ) {
     const uint32_t kv_head = __builtin_amdgcn_readfirstlane(blockIdx.x);
-    const uint32_t g       = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t g       = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     if (__builtin_amdgcn_readfirstlane(fb[g]) != 0) return;
 
     const uint32_t tid  = threadIdx.x;
@@ -1276,7 +1276,7 @@ void ferrite_w92_attn_usel_fallback_pair_i8(
     float attn_scale,                              // 1 / sqrt(256) = 0.0625
     uint32_t t_total                               // total query tokens T
 ) {
-    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     if (__builtin_amdgcn_readfirstlane(fb[tok_group >> 3u]) == 0) return;
 
     const uint32_t lane    = threadIdx.x & 31u;
@@ -1571,7 +1571,7 @@ void ferrite_w97_attn_usel_gqa8_i8_paged(
     uint32_t pt_stride
 ) {
     const uint32_t kv_head = __builtin_amdgcn_readfirstlane(blockIdx.x);
-    const uint32_t g       = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t g       = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     if (__builtin_amdgcn_readfirstlane(fb[g]) != 0) return;
 
     const uint32_t slot_id = __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, 0u));
@@ -1859,7 +1859,7 @@ void ferrite_w97_attn_usel_fallback_pair_i8_paged(
     const StepControlSlot* __restrict__ ctrl,      // slot map in ctrl->flags
     uint32_t pt_stride
 ) {
-    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     if (__builtin_amdgcn_readfirstlane(fb[tok_group >> 3u]) == 0) return;
 
     const uint32_t lane    = threadIdx.x & 31u;

@@ -221,7 +221,7 @@ void ferrite_wmma_moe_trellis_u4_i8(
     uint32_t k_dim,
     uint32_t inter_dim
 ) {
-    const uint32_t slot = blockIdx.y;               // 0..T-1, one slot per block
+    const uint32_t slot = ferrite_block_y();               // 0..T-1, one slot per block
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..3
     const uint32_t h = lane >> 4;                   // K half: 8 of the 16 K per WMMA step
@@ -419,7 +419,7 @@ void ferrite_moe_trellis_u4_gate_up_exact_i8(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t slot = blockIdx.y;
+    const uint32_t slot = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t h = lane >> 4;               // K half: 8 of the 16 K per WMMA step

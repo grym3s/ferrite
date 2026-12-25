@@ -9,6 +9,8 @@
 //! FWHT-128-rotated plane, so rotated targets require in % 128 == 0 and
 //! out % 128 == 0.
 
+use std::path::Path;
+
 use serde::Serialize;
 use thiserror::Error;
 
@@ -158,8 +160,56 @@ fn map_target_to_trunk(target: &str) -> TargetMap {
 }
 
 impl LoraAdapter {
-    /// Parse + validate a PEFT-style LoRA adapter from a safetensors file.
+    /// Parse + validate a PEFT-style LoRA adapter from a safetensors file on
+    /// disk, checking for a sibling `adapter_config.json` in `path.parent()`
+    /// for `lora_alpha` (falling back to safetensors `__metadata__`, then
+    /// `rank` when absent).
+    pub fn from_safetensors_path(name: &str, path: &Path) -> Result<Self, LoraError> {
+        let file = SafetensorsFile::open(path)?;
+        let mut config_alpha: Option<f32> = None;
+        let mut config_rank: Option<usize> = None;
+        if let Some(cfg_path) = path.parent().map(|d| d.join("adapter_config.json"))
+            && cfg_path.is_file()
+        {
+            let raw = std::fs::read_to_string(&cfg_path).map_err(|e| LoraError::Adapter {
+                name: name.to_string(),
+                msg: format!("failed to read {}: {e}", cfg_path.display()),
+            })?;
+            let cfg: serde_json::Value =
+                serde_json::from_str(&raw).map_err(|e| LoraError::Adapter {
+                    name: name.to_string(),
+                    msg: format!("failed to parse {}: {e}", cfg_path.display()),
+                })?;
+            if let Some(r_val) = cfg.get("r").filter(|v| !v.is_null()) {
+                let r = r_val.as_u64().ok_or_else(|| LoraError::Adapter {
+                    name: name.to_string(),
+                    msg: format!("adapter_config.json r {:?} is not a positive integer", r_val),
+                })?;
+                config_rank = Some(r as usize);
+            }
+            if let Some(a_val) = cfg.get("lora_alpha").filter(|v| !v.is_null()) {
+                let a = a_val.as_f64().ok_or_else(|| LoraError::Adapter {
+                    name: name.to_string(),
+                    msg: format!("adapter_config.json lora_alpha {:?} is not a number", a_val),
+                })? as f32;
+                config_alpha = Some(a);
+            }
+        }
+        Self::from_safetensors_with_overrides(name, &file, config_rank, config_alpha)
+    }
+
+    /// Parse + validate a PEFT-style LoRA adapter from an already-loaded
+    /// safetensors file.
     pub fn from_safetensors(name: &str, file: &SafetensorsFile) -> Result<Self, LoraError> {
+        Self::from_safetensors_with_overrides(name, file, None, None)
+    }
+
+    fn from_safetensors_with_overrides(
+        name: &str,
+        file: &SafetensorsFile,
+        config_rank: Option<usize>,
+        config_alpha: Option<f32>,
+    ) -> Result<Self, LoraError> {
         let err = |msg: String| LoraError::Adapter {
             name: name.to_string(),
             msg,
@@ -259,18 +309,29 @@ impl LoraAdapter {
             }
             None => rank,
         };
+        if let Some(r) = config_rank
+            && r != rank
+        {
+            return Err(err(format!(
+                "adapter_config.json r {r} disagrees with tensor rank {rank}"
+            )));
+        }
         if rank == 0 {
             return Err(err("rank must be > 0".into()));
         }
-        // Absent alpha -> alpha = rank (unit scaling).
-        let alpha: f32 = match file.metadata.get("alpha") {
-            Some(s) => s
-                .trim()
-                .parse()
-                .map_err(|_| err(format!("metadata alpha {s:?} is not a number")))?,
-            None => rank as f32,
+        // Alpha precedence: sibling adapter_config.json `lora_alpha` ->
+        // safetensors `__metadata__` (`alpha` / `lora_alpha`) -> `rank` (unit scaling).
+        let alpha: f32 = match config_alpha {
+            Some(a) => a,
+            None => match file.metadata.get("alpha").or_else(|| file.metadata.get("lora_alpha")) {
+                Some(s) => s
+                    .trim()
+                    .parse()
+                    .map_err(|_| err(format!("metadata alpha {s:?} is not a number")))?,
+                None => rank as f32,
+            },
         };
-        if !(alpha > 0.0) {
+        if !alpha.is_finite() || !(alpha > 0.0) {
             return Err(err(format!("alpha must be > 0 (got {alpha})")));
         }
         let target_modules = match file.metadata.get("target_modules") {

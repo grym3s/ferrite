@@ -49,7 +49,7 @@ use std::sync::mpsc;
 use std::sync::Arc;
 
 use ferrite_api::engine_bridge::engine_generator;
-use ferrite_api::uds::{BatchGeneratorWithParams, FerriteIpcServer};
+use ferrite_api::uds::FerriteIpcServer;
 use ferrite_api::SamplingParams;
 use ferrite_hal::arena::StepControlSlot;
 use ferrite_hal::hip_ffi::{HipRuntime, PinnedHost, select_gfx1201_device};
@@ -525,10 +525,10 @@ fn serve_max_tokens() -> usize {
 /// Default mid-prefill checkpoint interval in tokens (`FERRITE_MID_CKPT_STEP`
 /// overrides; `0` disables mid-prefill checkpoints while end-of-prompt
 /// checkpoints still always run after TTFT). Tiered by depth via
-/// [`mid_ckpt_step_for_pos`] so sub-16K shared tool/system prefixes get dense
-/// `2K` checkpoints (`4K` up to 32K, `8K` up to 64K) while multi-100K
-/// sessions do not crowd the LRU.
-const DEFAULT_MID_CKPT_STEP: usize = 2_048;
+/// [`mid_ckpt_step_for_pos`] so sub-16K shared tool/system prefixes get `4K`
+/// checkpoints (`4K` up to 32K, `8K` up to 64K) while multi-100K sessions do
+/// not crowd the LRU.
+const DEFAULT_MID_CKPT_STEP: usize = 4_096;
 
 /// Mid-prefill checkpoint interval from `FERRITE_MID_CKPT_STEP` (default
 /// [`DEFAULT_MID_CKPT_STEP`]; `0` disables mid-prefill checkpoints).
@@ -540,8 +540,8 @@ fn serve_mid_ckpt_step() -> usize {
 }
 
 /// Tiered mid-prefill checkpoint spacing so shared static prefixes
-/// (`<= 16K`) get dense `2K` checkpoints (`4K` for `<= 32K`, `8K` for
-/// `<= 64K`) without crowding the 32-slot LRU during 100K–640K prefills.
+/// (`<= 32K`) get `4K` checkpoints (`8K` for `<= 64K`) without crowding the
+/// 64-slot LRU during 100K–640K prefills.
 fn mid_ckpt_step_for_pos(pos: usize, base_step: usize) -> usize {
     if base_step == 0 {
         return 0;
@@ -555,6 +555,23 @@ fn mid_ckpt_step_for_pos(pos: usize, base_step: usize) -> usize {
     } else {
         base_step.max(32_768)
     }
+}
+
+/// Default host-RAM budget in MiB for stored prefix state checkpoints
+/// (`FERRITE_CKPT_RAM_MIB` overrides).
+const DEFAULT_CKPT_RAM_MIB: usize = 4_096;
+
+/// Default prefix checkpoint cache slot limit.
+const DEFAULT_PREFIX_CACHE_SLOTS: usize = 64;
+
+/// Host-RAM prefix checkpoint budget in bytes from `FERRITE_CKPT_RAM_MIB`
+/// (default 4096 MiB).
+fn serve_ckpt_ram_bytes() -> usize {
+    std::env::var("FERRITE_CKPT_RAM_MIB")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(DEFAULT_CKPT_RAM_MIB)
+        .saturating_mul(1024 * 1024)
 }
 
 /// Default host-RAM budget in GiB for multi-session QSA KV page backups
@@ -575,7 +592,7 @@ fn serve_prefix_kv_ram_bytes() -> usize {
 // Wave 78B / Wave 93: host-RAM prefix state checkpoints for the live serve loop
 // ---------------------------------------------------------------------------
 
-/// One host-RAM prefix checkpoint (32 live slots): the recurrent state planes
+/// One host-RAM prefix checkpoint (64 live slots): the recurrent state planes
 /// captured after prefilling exactly `prefix_tokens`, the PLE id window at
 /// that boundary, the first sampled token the trunk produced there, the
 /// shared paged VRAM `(PageId, page_gen)` table (`vram_pages`), and
@@ -597,6 +614,24 @@ struct PrefixCheckpoint {
     /// Ferrite v0.2: `(PageId, page_gen)` snapshot of the shared paged QSA KV
     /// pages covering `0..prefix_tokens.len()`, for zero-copy VRAM resurrection.
     vram_pages: Vec<(ferrite_kv::PageId, u64)>,
+    /// Number of cache hits observed on this checkpoint (protects hot prefixes).
+    hits: u64,
+    /// True for intentional system-prompt or peer-LCP boundary checkpoints.
+    is_boundary: bool,
+}
+
+impl PrefixCheckpoint {
+    fn approx_ckpt_bytes(&self) -> usize {
+        self.prefix_tokens.len() * std::mem::size_of::<u32>()
+            + self.ckpt.gdn_state.len()
+            + self.ckpt.gdn_conv_state.len()
+            + self.ckpt.ple_conv_hist.len()
+            + self.ckpt.qsa_idx_tail_k.len()
+            + self.df_kv.as_ref().map_or(0, |d| {
+                (d.win_k.len() + d.win_v.len()) * std::mem::size_of::<u16>()
+            })
+            + self.vram_pages.len() * std::mem::size_of::<(ferrite_kv::PageId, u64)>()
+    }
 }
 
 /// Result of [`PrefixCheckpointCache::lookup_best_paged`].
@@ -611,6 +646,7 @@ struct PrefixCheckpointCache {
     slots: std::collections::VecDeque<PrefixCheckpoint>,
     max_slots: usize,
     max_kv_ram_bytes: usize,
+    max_ckpt_ram_bytes: usize,
     #[allow(dead_code)]
     active_kv_tokens: Vec<u32>,
     #[allow(dead_code)]
@@ -634,46 +670,53 @@ fn common_prefix_len(a: &[u32], b: &[u32]) -> usize {
     a.iter().zip(b).take_while(|(x, y)| x == y).count()
 }
 
-/// Minimum token position eligible for exact-boundary or peer-LCP prefix
-/// splitting so short prompts (`< 512` tokens) never incur extra chunk splits
-/// or mid-prefill checkpoints.
+/// Minimum token position eligible for exact system-prompt ChatML splitting.
 const MIN_SPLIT_POS: usize = 512;
+/// Minimum token position eligible for peer-LCP splitting.
+const MIN_PEER_SPLIT_POS: usize = 256;
+/// Minimum chunk advance and trailing suffix length required before splitting.
+const MIN_SPLIT_DELTA: usize = 256;
+const MIN_SPLIT_TAIL: usize = 16;
 
 fn for_each_prefix_split_candidate(
     prompt_ids: &[u32],
+    start: usize,
     im_end_id: Option<u32>,
     peer_prompts: &[&[u32]],
     mut f: impl FnMut(usize),
 ) {
-    if prompt_ids.len() <= MIN_SPLIT_POS + 4 {
+    if prompt_ids.len() <= MIN_PEER_SPLIT_POS + MIN_SPLIT_TAIL {
         return;
     }
-    let mut emit = |cand: usize| {
-        if cand >= MIN_SPLIT_POS && cand + 4 < prompt_ids.len() {
-            f(cand);
-        }
-    };
+    let min_from_start = start.saturating_add(MIN_SPLIT_DELTA);
+    let max_cand = prompt_ids.len().saturating_sub(MIN_SPLIT_TAIL + 1);
+    if max_cand < min_from_start {
+        return;
+    }
     if let Some(im_end) = im_end_id {
-        // ChatML system-prompt boundary: first `<|im_end|>` at `i` with `i + 1 >= MIN_SPLIT_POS`.
+        // ChatML system-prompt boundary: ONLY the first `<|im_end|> + 1` >= 512
+        // (never split on second-to-last `<|im_end|>` for a single cold request).
         let start_search = MIN_SPLIT_POS - 1;
-        if let Some(rel) = prompt_ids[start_search..].iter().position(|&t| t == im_end) {
-            emit(start_search + rel + 1);
-        }
-        // ChatML previous-turn boundary: second-to-last `<|im_end|>` before the final user turn.
-        if let Some(last_idx) = prompt_ids.iter().rposition(|&t| t == im_end)
-            && let Some(prev_idx) = prompt_ids[..last_idx].iter().rposition(|&t| t == im_end)
+        if prompt_ids.len() > start_search
+            && let Some(rel) = prompt_ids[start_search..].iter().position(|&t| t == im_end)
         {
-            emit(prev_idx + 1);
+            let cand = start_search + rel + 1;
+            if cand >= MIN_SPLIT_POS && cand >= min_from_start && cand + MIN_SPLIT_TAIL < prompt_ids.len() {
+                f(cand);
+            }
         }
     }
     for peer in peer_prompts {
-        emit(common_prefix_len(prompt_ids, peer));
+        let cand = common_prefix_len(prompt_ids, peer);
+        if cand >= MIN_PEER_SPLIT_POS && cand >= min_from_start && cand + MIN_SPLIT_TAIL < prompt_ids.len() {
+            f(cand);
+        }
     }
 }
 
 /// Return the smallest shared-prefix split boundary strictly inside
-/// `(start .. max_end)` (ChatML `<|im_end|>` system/previous-turn boundaries
-/// or active/pending peer LCPs >= `MIN_SPLIT_POS` with >= 5 trailing tokens).
+/// `(start .. max_end)` (first ChatML `<|im_end|>` system boundary or
+/// active/pending peer LCPs with `>= 256` chunk advance and `> 16` trailing tokens).
 fn next_prefix_split_target(
     prompt_ids: &[u32],
     start: usize,
@@ -681,11 +724,11 @@ fn next_prefix_split_target(
     im_end_id: Option<u32>,
     peer_prompts: &[&[u32]],
 ) -> Option<usize> {
-    if max_end <= start + 1 || max_end <= MIN_SPLIT_POS {
+    if max_end <= start + 1 || max_end <= MIN_PEER_SPLIT_POS {
         return None;
     }
     let mut best: Option<usize> = None;
-    for_each_prefix_split_candidate(prompt_ids, im_end_id, peer_prompts, |cand| {
+    for_each_prefix_split_candidate(prompt_ids, start, im_end_id, peer_prompts, |cand| {
         if cand > start && cand < max_end {
             best = Some(best.map_or(cand, |b| b.min(cand)));
         }
@@ -693,19 +736,19 @@ fn next_prefix_split_target(
     best
 }
 
-/// Returns `true` when `pos` equals an exact ChatML `<|im_end|>` or peer-LCP
-/// shared-prefix boundary with at least 5 trailing tokens.
+/// Returns `true` when `pos` equals an exact ChatML `<|im_end|>` system boundary
+/// or peer-LCP shared-prefix boundary with `> 16` trailing tokens.
 fn is_prefix_split_boundary(
     prompt_ids: &[u32],
     pos: usize,
     im_end_id: Option<u32>,
     peer_prompts: &[&[u32]],
 ) -> bool {
-    if pos < MIN_SPLIT_POS || pos + 4 >= prompt_ids.len() {
+    if pos < MIN_PEER_SPLIT_POS || pos + MIN_SPLIT_TAIL >= prompt_ids.len() {
         return false;
     }
     let mut matched = false;
-    for_each_prefix_split_candidate(prompt_ids, im_end_id, peer_prompts, |cand| {
+    for_each_prefix_split_candidate(prompt_ids, 0, im_end_id, peer_prompts, |cand| {
         if cand == pos {
             matched = true;
         }
@@ -716,14 +759,32 @@ fn is_prefix_split_boundary(
 impl PrefixCheckpointCache {
     #[cfg(test)]
     fn new(max_slots: usize) -> Self {
-        Self::with_kv_ram_budget(max_slots, DEFAULT_PREFIX_KV_RAM_GIB * (1usize << 30))
+        Self::with_budgets(
+            max_slots,
+            DEFAULT_PREFIX_KV_RAM_GIB * (1usize << 30),
+            DEFAULT_CKPT_RAM_MIB * 1024 * 1024,
+        )
     }
 
+    #[cfg(test)]
     fn with_kv_ram_budget(max_slots: usize, max_kv_ram_bytes: usize) -> Self {
+        Self::with_budgets(
+            max_slots,
+            max_kv_ram_bytes,
+            DEFAULT_CKPT_RAM_MIB * 1024 * 1024,
+        )
+    }
+
+    fn with_budgets(
+        max_slots: usize,
+        max_kv_ram_bytes: usize,
+        max_ckpt_ram_bytes: usize,
+    ) -> Self {
         Self {
             slots: std::collections::VecDeque::new(),
             max_slots: max_slots.max(1),
             max_kv_ram_bytes,
+            max_ckpt_ram_bytes,
             active_kv_tokens: Vec::new(),
             active_kv_prefix_hash: None,
         }
@@ -762,7 +823,8 @@ impl PrefixCheckpointCache {
         let (len, idx) = best?;
         // Move-to-back (MRU): remove + push_back, NOT swap — swap would
         // park the current LRU head onto the MRU slot's old position.
-        let slot = self.slots.remove(idx).expect("slot index from enumerate");
+        let mut slot = self.slots.remove(idx).expect("slot index from enumerate");
+        slot.hits = slot.hits.saturating_add(1);
         self.slots.push_back(slot);
         Some(len)
     }
@@ -818,7 +880,8 @@ impl PrefixCheckpointCache {
                 slot_idx
             }
         };
-        let slot = self.slots.remove(old_idx).expect("slot index from peek_best_paged");
+        let mut slot = self.slots.remove(old_idx).expect("slot index from peek_best_paged");
+        slot.hits = slot.hits.saturating_add(1);
         self.slots.push_back(slot);
         let new_idx = self.slots.len() - 1;
         Some(match hit {
@@ -864,11 +927,55 @@ impl PrefixCheckpointCache {
         None
     }
 
-    /// Store a checkpoint at the MRU end, evicting the LRU slot past
-    /// `max_slots`. Re-storing the exact same prefix replaces the older slot
-    /// while preserving any existing `qsa_kv` / `df_kv` / `first_token` not
-    /// provided by the replacement.
+    /// Total host-RAM bytes held across all stored prefix checkpoints.
+    fn total_ckpt_bytes(&self) -> usize {
+        self.slots.iter().map(|s| s.approx_ckpt_bytes()).sum()
+    }
+
+    /// Select the best victim to evict, preferring lowest-hit non-boundary
+    /// entries first (tie-broken by LRU index) so shared system-prompt and
+    /// hot multi-turn checkpoints are never evicted prematurely.
+    fn select_evict_idx(&self, exclude_idx: Option<usize>) -> Option<usize> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| Some(i) != exclude_idx)
+            .min_by_key(|&(i, s)| {
+                let tier = match (s.is_boundary, s.hits > 0) {
+                    (false, false) => 0u8,
+                    (false, true) => 1u8,
+                    (true, false) => 2u8,
+                    (true, true) => 3u8,
+                };
+                (tier, s.hits, i)
+            })
+            .map(|(i, _)| i)
+    }
+
+    /// Enforce `max_ckpt_ram_bytes` after mutating `slots.back_mut()` (e.g.
+    /// attaching `df_kv`), never evicting the newly updated back slot.
+    fn enforce_ckpt_ram_budget_preserving_back(&mut self) {
+        if self.slots.is_empty() {
+            return;
+        }
+        while self.total_ckpt_bytes() > self.max_ckpt_ram_bytes {
+            let back_idx = self.slots.len() - 1;
+            let Some(victim) = self.select_evict_idx(Some(back_idx)) else {
+                break;
+            };
+            self.slots.remove(victim);
+        }
+    }
+
+    /// Store a checkpoint at the MRU end, evicting the lowest-priority victim
+    /// past `max_slots` or `max_ckpt_ram_bytes`. Re-storing the exact same
+    /// prefix replaces the older slot while preserving any existing `qsa_kv` /
+    /// `df_kv` / `first_token` / `hits` / `is_boundary`.
     fn store(&mut self, mut pc: PrefixCheckpoint) {
+        let base_bytes = pc.approx_ckpt_bytes();
+        if base_bytes > self.max_ckpt_ram_bytes {
+            return;
+        }
         if let Some(idx) = self
             .slots
             .iter()
@@ -884,9 +991,20 @@ impl PrefixCheckpointCache {
             if pc.first_token.is_none() {
                 pc.first_token = old.first_token;
             }
+            pc.hits = pc.hits.max(old.hits);
+            pc.is_boundary = pc.is_boundary || old.is_boundary;
         }
-        while self.slots.len() >= self.max_slots {
-            self.slots.pop_front();
+        let new_bytes = pc.approx_ckpt_bytes();
+        if new_bytes > self.max_ckpt_ram_bytes {
+            return;
+        }
+        while self.slots.len() >= self.max_slots
+            || self.total_ckpt_bytes() + new_bytes > self.max_ckpt_ram_bytes
+        {
+            let Some(victim) = self.select_evict_idx(None) else {
+                break;
+            };
+            self.slots.remove(victim);
         }
         self.slots.push_back(pc);
     }
@@ -1001,7 +1119,8 @@ impl PrefixCheckpointCache {
             }
         }
         let (len, idx) = best?;
-        let slot = self.slots.remove(idx).expect("slot index from enumerate");
+        let mut slot = self.slots.remove(idx).expect("slot index from enumerate");
+        slot.hits = slot.hits.saturating_add(1);
         self.slots.push_back(slot);
         Some(len)
     }
@@ -1395,7 +1514,7 @@ struct ServeState {
     embd_plane: Option<&'static [u8]>,
     embd_vocab: usize,
     plane_ok: bool,
-    mask_block: Vec<u16>,
+    mask_block: PinnedHost,
     /// Pinned host anchor staging: `max_seqs * DF_HIDDEN * 2` bytes (`32 KiB` for `C=4`).
     arow_pinned: PinnedHost,
     suffix_enabled: bool,
@@ -1409,7 +1528,7 @@ struct ServeState {
     max_prompt: usize,
     /// Mid-prefill checkpoint interval in tokens (`FERRITE_MID_CKPT_STEP`, 0 disables).
     mid_ckpt_step: usize,
-    /// Wave 78B / Wave 93 / v0.2: host-RAM + paged-VRAM prefix checkpoint cache (32 LRU slots).
+    /// Wave 78B / Wave 93 / v0.2: host-RAM + paged-VRAM prefix checkpoint cache (64 LRU slots).
     prefix: PrefixCheckpointCache,
     /// Reusable per-slot suffix/series drafters (`sync()` clears dirty slots only).
     suffix_drafters: Vec<Option<ferrite_runtime::SuffixDrafter>>,
@@ -1418,8 +1537,8 @@ struct ServeState {
     think_close_id: Option<u32>,
     /// Cached `<|im_end|>` token ID for exact ChatML shared-prefix boundary splitting.
     im_end_id: Option<u32>,
-    /// Wave 83: non-blocking background `ple_ngram` warmer completion flag
-    /// (`FERRITE_BG_PREFAULT=1`).
+    /// Non-blocking background `ple_ngram` warmer completion flag
+    /// (`FERRITE_BG_PREFAULT`, default enabled unless `FERRITE_BG_PREFAULT=0`).
     ple_warmed: Option<Arc<AtomicBool>>,
     /// Keeps the per-slot DFlash2 scratch VRAM allocations alive for the
     /// lifetime of `runners`.
@@ -1445,12 +1564,24 @@ impl Drop for HostPinnedGuard {
     }
 }
 
+fn validate_paged_serve_kv_dtype(dtype: ferrite_kv::KvDtype) -> Result<(), String> {
+    if dtype == ferrite_kv::KvDtype::I4R {
+        return Err(
+            "FAIL-CLOSED: FERRITE_QSA_KV_DTYPE=i4r is not supported in paged serve mode (only i8 paged QSA is supported)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Wave 77A: build the live serve engine — the SAME gate order and setup as
 /// the one-shot `--prompt --live-gpu --dflash2` path (ADR 0004: env guard
 /// (checked in `main`) -> flock -> device select -> Gate 4 VRAM preflight ->
 /// open `.rad` -> exact backend -> weights -> DFlash2), kept warm across
 /// requests.
 fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
+    // Fail closed before touching any lock or GPU device if an unsupported KV dtype is requested.
+    validate_paged_serve_kv_dtype(ferrite_kv::KvDtype::from_env())?;
     // Gate 2: exclusive non-blocking flock (AGENTS.md §1.4).
     let lock = acquire_gfx1201_lock()?;
     // Gate 3: HIP runtime + gfx1201 device selection (PCI 0x7551).
@@ -1526,9 +1657,9 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     )
     .map_err(|e| format!("live backend: {e}"))?;
     let pool_pages = backend.qsa_pool_pages();
-    // Tier 3A completion: `FERRITE_QSA_KV_DTYPE=i4r` doubles the serving
-    // pool capacity (the exact tapes switch via rewrite_for_paged_qsa).
-    let kv_dtype = ferrite_kv::KvDtype::from_env();
+    // Paged QSA serve mode runs i8 paged kernels (`i4r` is rejected fail-closed
+    // at startup by `validate_paged_serve_kv_dtype`).
+    let kv_dtype = ferrite_kv::KvDtype::I8;
     let mut kv_pool = ferrite_kv::PagedKvPool::new(
         ferrite_kv::QsaKvGeometry::qwen4_35b_a3b(kv_dtype),
         kv_dtype,
@@ -1539,19 +1670,19 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         kv_pool.ensure_seq_slot(s as u32);
     }
     let ple_gatherer: PleNgramGatherer<'static> = PleNgramGatherer::new(rad);
-    // Wave 47B warmers: token_embd synchronously (small), the multi-GiB PLE
-    // n-gram table on a background thread joined before the first request.
-    // Wave 83: `FERRITE_BG_PREFAULT=1` warms token_embd synchronously (page-cache
-    // read-only, no mlock) and launches a low-priority non-blocking background
-    // thread to warm ple_ngram without delaying startup or pinning RAM.
-    let bg_prefault = std::env::var("FERRITE_BG_PREFAULT")
-        .map(|v| v == "1")
-        .unwrap_or(false);
-    let prefault_on = !bg_prefault && std::env::var_os("FERRITE_NO_PREFAULT").is_none();
+    // Warm `token_embd` synchronously across 8 threads (page-cache read-only,
+    // no mlock) and launch a low-priority non-blocking background thread to warm
+    // `ple_ngram` without delaying startup (default ON unless `FERRITE_BG_PREFAULT=0`).
+    let no_prefault = std::env::var_os("FERRITE_NO_PREFAULT").is_some();
+    let bg_prefault = !no_prefault
+        && std::env::var("FERRITE_BG_PREFAULT")
+            .map(|v| v != "0")
+            .unwrap_or(true);
+    let prefault_on = !no_prefault && !bg_prefault;
     let mut token_embd_pin: Option<HostPinnedGuard> = None;
     if bg_prefault || prefault_on {
         if let Some(plane) = lookup.codes_plane_bytes(rad) {
-            let rep = ferrite_runtime::ple_exact::prefault_plane_opts(plane, 1, true);
+            let rep = ferrite_runtime::ple_exact::prefault_plane_opts(plane, 8, true);
             let mem_avail = ferrite_runtime::ple_exact::mem_available_bytes();
             eprintln!(
                 "ferrited serve: prefault token_embd: {:.2} GiB in {:.0} ms ({})",
@@ -1766,8 +1897,17 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     lookup
         .embed_token_bf16(rad, MASK_TOKEN, &mut mask_row)
         .map_err(|e| format!("mask embedding: {e}"))?;
-    // Rows 1..7 of the verify block stay MASK: one upload per slot/request.
-    let mask_block: Vec<u16> = mask_row.repeat(DF_BLOCK - 1);
+    // Rows 1..7 of the verify block stay MASK: pinned host staging avoids pageable bounce on cold start.
+    let mut mask_block = PinnedHost::alloc(&rt, (DF_BLOCK - 1) * DF_HIDDEN * 2)
+        .map_err(|e| format!("mask pinned staging: {e}"))?;
+    {
+        let row_bytes = DF_HIDDEN * 2;
+        let dst = mask_block.as_mut_bytes();
+        let src = unsafe { std::slice::from_raw_parts(mask_row.as_ptr().cast::<u8>(), row_bytes) };
+        for chunk in dst.chunks_exact_mut(row_bytes) {
+            chunk.copy_from_slice(src);
+        }
+    }
     let arow_pinned = PinnedHost::alloc(&rt, max_seqs * DF_HIDDEN * 2)
         .map_err(|e| format!("anchor pinned staging: {e}"))?;
     if let Some(h) = ple_warmer {
@@ -1853,9 +1993,14 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         serve_max: serve_max_tokens(),
         max_prompt: serve_max_prompt_tokens(),
         mid_ckpt_step: serve_mid_ckpt_step(),
-        // Wave 78B / Wave 93 / v0.2: 32 host-RAM + paged-VRAM checkpoint slots
-        // with bounded host-RAM QSA KV backup (`FERRITE_PREFIX_KV_RAM_GIB`, default 16 GiB).
-        prefix: PrefixCheckpointCache::with_kv_ram_budget(32, serve_prefix_kv_ram_bytes()),
+        // Wave 78B / Wave 93 / v0.2: 64 host-RAM + paged-VRAM checkpoint slots
+        // with bounded host-RAM checkpoint (`FERRITE_CKPT_RAM_MIB`, default 4096 MiB)
+        // and QSA KV backup (`FERRITE_PREFIX_KV_RAM_GIB`, default 16 GiB).
+        prefix: PrefixCheckpointCache::with_budgets(
+            DEFAULT_PREFIX_CACHE_SLOTS,
+            serve_prefix_kv_ram_bytes(),
+            serve_ckpt_ram_bytes(),
+        ),
         suffix_drafters,
         think_open_id,
         think_close_id,
@@ -2047,24 +2192,45 @@ fn sample_from_topk(
     sample_from_topk_with_buf(candidates, params, seen, exclude, rng, fallback, &mut buf)
 }
 
-enum TokenChunk {
+enum ReplyMsg {
     One(u32),
     Batch(Vec<u32>),
+    Finish { status: u8, detail: String },
 }
 
-struct ReplySender<'a>(&'a mpsc::Sender<TokenChunk>);
+struct SeqReplyTx {
+    tx: mpsc::Sender<ReplyMsg>,
+    cancel_flag: Arc<AtomicBool>,
+}
 
-impl ReplySender<'_> {
+impl SeqReplyTx {
+    fn is_cancelled(&self) -> bool {
+        self.cancel_flag.load(Ordering::Acquire)
+    }
+
     fn send(&self, tok: u32) -> Result<(), ()> {
-        self.0.send(TokenChunk::One(tok)).map_err(|_| ())
+        if self.is_cancelled() {
+            return Err(());
+        }
+        self.tx.send(ReplyMsg::One(tok)).map_err(|_| ())
     }
 
     fn send_batch(&self, tokens: &[u32]) -> Result<(), ()> {
+        if self.is_cancelled() {
+            return Err(());
+        }
         match tokens.len() {
             0 => Ok(()),
             1 => self.send(tokens[0]),
-            _ => self.0.send(TokenChunk::Batch(tokens.to_vec())).map_err(|_| ()),
+            _ => self.tx.send(ReplyMsg::Batch(tokens.to_vec())).map_err(|_| ()),
         }
+    }
+
+    fn finish(&self, status: u8, detail: impl Into<String>) {
+        let _ = self.tx.send(ReplyMsg::Finish {
+            status,
+            detail: detail.into(),
+        });
     }
 }
 
@@ -2081,21 +2247,34 @@ struct DraftPlan {
 
 /// Estimate the number of newly allocated physical QSA KV pages needed to admit
 /// a request of `prompt_len` tokens given `shared_pages` already resident in
-/// VRAM via zero-copy prefix adoption, plus a 64-page decode headroom reserve.
-fn estimate_needed_new_pages(prompt_len: usize, shared_pages: usize) -> usize {
-    prompt_len.div_ceil(4).saturating_sub(shared_pages) + 64
+/// VRAM via zero-copy prefix adoption, plus decode headroom
+/// (`max_tokens.min(2048) / 4 + 64` pages, clamped when `!any_slot_active` so
+/// large valid prompts still fit on an idle pool).
+fn estimate_needed_new_pages(
+    prompt_len: usize,
+    shared_pages: usize,
+    max_tokens: usize,
+    available_pages: usize,
+    any_slot_active: bool,
+) -> usize {
+    let prompt_pages = prompt_len.div_ceil(4).saturating_sub(shared_pages);
+    let raw_headroom = max_tokens.min(2048) / 4 + 64;
+    let headroom = if any_slot_active {
+        raw_headroom
+    } else {
+        raw_headroom.min(available_pages.saturating_sub(prompt_pages))
+    };
+    prompt_pages + headroom
 }
 
-/// Backpressure admission decision (pure, unit-tested): always admit when no
-/// slot is currently active so a single large prompt never deadlocks against
-/// itself; when at least one slot is already active, require enough available
-/// physical pages in `PagedKvPool` to cover `needed_new_pages`.
+/// Backpressure admission decision (pure, unit-tested): always verify
+/// `available_pages >= needed_new_pages` even when `!any_slot_active`.
 fn can_admit_request(
     available_pages: usize,
     needed_new_pages: usize,
-    any_slot_active: bool,
+    _any_slot_active: bool,
 ) -> bool {
-    !any_slot_active || available_pages >= needed_new_pages
+    available_pages >= needed_new_pages
 }
 
 /// Shared per-sequence speculative block verifier for BOTH `C=1` (`row_base = 0`)
@@ -2260,6 +2439,7 @@ fn verify_sequence_block<'a>(
         }
     } else {
         let mut broke = false;
+        let soft_start = think_budget.saturating_mul(3) / 4;
         while k < drafts.len() {
             if sim_in_think
                 && think_budget > 0
@@ -2276,7 +2456,27 @@ fn verify_sequence_block<'a>(
                     break;
                 }
             }
-            let t_out = out[row_base + k].0;
+            let t_out = if sim_in_think
+                && think_budget > 0
+                && sim_think_tokens >= soft_start
+                && let Some(close_id) = think_close_id
+            {
+                fill_topk(row_base + k, cands_buf);
+                let at_boundary = is_think_boundary_token(token_text(block[k]));
+                apply_think_exit_bias(
+                    cands_buf,
+                    close_id,
+                    sim_think_tokens,
+                    think_budget,
+                    at_boundary,
+                );
+                cands_buf
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map_or(out[row_base + k].0, |&(id, _)| id)
+            } else {
+                out[row_base + k].0
+            };
             step_emitted.push(t_out);
             advance_think_state(
                 t_out,
@@ -2299,6 +2499,25 @@ fn verify_sequence_block<'a>(
                 && let Some(close_id) = think_close_id
             {
                 step_emitted.push(close_id);
+            } else if sim_in_think
+                && think_budget > 0
+                && sim_think_tokens >= soft_start
+                && let Some(close_id) = think_close_id
+            {
+                fill_topk(row_base + k, cands_buf);
+                let at_boundary = is_think_boundary_token(token_text(block[k]));
+                apply_think_exit_bias(
+                    cands_buf,
+                    close_id,
+                    sim_think_tokens,
+                    think_budget,
+                    at_boundary,
+                );
+                let bonus = cands_buf
+                    .iter()
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map_or(out[row_base + k].0, |&(id, _)| id);
+                step_emitted.push(bonus);
             } else {
                 step_emitted.push(out[row_base + k].0);
             }
@@ -2314,7 +2533,8 @@ fn verify_sequence_block<'a>(
 struct PendingRequest {
     prompt_ids: Vec<u32>,
     params: SamplingParams,
-    reply_tx: mpsc::Sender<TokenChunk>,
+    reply_tx: SeqReplyTx,
+    skips: u32,
 }
 
 /// Lifecycle phase of an admitted request occupying a hardware slot (`0..max_seqs`).
@@ -2330,7 +2550,7 @@ struct ActiveSeq {
     phase: SeqPhase,
     prompt_ids: Vec<u32>,
     params: SamplingParams,
-    reply_tx: mpsc::Sender<TokenChunk>,
+    reply_tx: SeqReplyTx,
 
     serve_max: usize,
     use_sampling: bool,
@@ -2369,6 +2589,8 @@ struct ActiveSeq {
     // Prefill progression & double-buffered PLE overlap state.
     prefill_cursor: usize,
     last_ckpt_at: usize,
+    split_checkpoint_at: Option<usize>,
+    next_split_checkpoint_at: Option<usize>,
     prefill_ple_cold: bool,
     cur_ple: Vec<u16>,
     cur_ple_len: usize,
@@ -2545,6 +2767,36 @@ struct PrefixApplyOutcome {
     first_token: Option<u32>,
 }
 
+/// Restore DFlash2 sliding KV window on a prefix hit ONLY when `hit_len >=
+/// df_window_start` (`prompt_len.saturating_sub(DF_WINDOW)`), preventing stale
+/// mid-prefill `df_kv` entries from being appended across a multi-thousand-token gap.
+fn restore_slot_dflash_kv(
+    runners: &mut [ferrite_runtime::dflash2_runner::Dflash2Runner<'_>],
+    slot: usize,
+    df_kv: Option<&ferrite_runtime::dflash2_runner::DflashKvWindow>,
+    hit_len: usize,
+    prompt_len: usize,
+    other_active: bool,
+) -> Result<(), SchedulerError> {
+    use ferrite_runtime::dflash2_runner::{DF_WINDOW, Dflash2Runner};
+    let df_window_start = prompt_len.saturating_sub(DF_WINDOW);
+    if hit_len >= df_window_start
+        && let Some(df_kv) = df_kv
+    {
+        let res = if other_active {
+            runners[slot].restore_kv_window_preserving_vocab(df_kv)
+        } else {
+            runners[slot].restore_kv_window(df_kv)
+        };
+        res.map_err(|e| SchedulerError::Global(format!("restore_kv_window slot {slot}: {e}")))?;
+    } else {
+        Dflash2Runner::reset_slot_context_state(runners, slot, other_active).map_err(|e| {
+            SchedulerError::Global(format!("reset_slot_context_state {slot}: {e}"))
+        })?;
+    }
+    Ok(())
+}
+
 /// Apply the best VRAM or Host-RAM prefix hit to hardware `slot` (or reset
 /// `slot` cleanly on a cold miss). Never clones the 60 MiB recurrent checkpoint
 /// or 10 MiB DFlash2 KV snapshot.
@@ -2598,23 +2850,14 @@ fn apply_prefix_hit_to_slot(
                                 "restore_recurrent_checkpoint_slot {slot}: {e}"
                             ))
                         })?;
-                    if let Some(ref df_kv) = ckpt_slot.df_kv {
-                        let res = if other_active {
-                            st.runners[slot].restore_kv_window_preserving_vocab(df_kv)
-                        } else {
-                            st.runners[slot].restore_kv_window(df_kv)
-                        };
-                        res.map_err(|e| {
-                            SchedulerError::Global(format!("restore_kv_window slot {slot}: {e}"))
-                        })?;
-                    } else {
-                        Dflash2Runner::reset_slot_context_state(&mut st.runners, slot, other_active)
-                            .map_err(|e| {
-                                SchedulerError::Global(format!(
-                                    "reset_slot_context_state {slot}: {e}"
-                                ))
-                            })?;
-                    }
+                    restore_slot_dflash_kv(
+                        &mut st.runners,
+                        slot,
+                        ckpt_slot.df_kv.as_ref(),
+                        hit_len,
+                        prompt_ids.len(),
+                        other_active,
+                    )?;
                     return Ok(PrefixApplyOutcome {
                         hit_len,
                         hit_kind: "vram",
@@ -2691,29 +2934,14 @@ fn apply_prefix_hit_to_slot(
                                     "restore_recurrent_checkpoint_slot ram {slot}: {e}"
                                 ))
                             })?;
-                        if let Some(ref df_kv) = ckpt_slot.df_kv {
-                            let res = if other_active {
-                                st.runners[slot].restore_kv_window_preserving_vocab(df_kv)
-                            } else {
-                                st.runners[slot].restore_kv_window(df_kv)
-                            };
-                            res.map_err(|e| {
-                                SchedulerError::Global(format!(
-                                    "restore_kv_window ram slot {slot}: {e}"
-                                ))
-                            })?;
-                        } else {
-                            Dflash2Runner::reset_slot_context_state(
-                                &mut st.runners,
-                                slot,
-                                other_active,
-                            )
-                            .map_err(|e| {
-                                SchedulerError::Global(format!(
-                                    "reset_slot_context_state ram {slot}: {e}"
-                                ))
-                            })?;
-                        }
+                        restore_slot_dflash_kv(
+                            &mut st.runners,
+                            slot,
+                            ckpt_slot.df_kv.as_ref(),
+                            hit_len,
+                            prompt_ids.len(),
+                            other_active,
+                        )?;
                         return Ok(PrefixApplyOutcome {
                             hit_len,
                             hit_kind: "ram",
@@ -2760,7 +2988,7 @@ fn apply_prefix_hit_to_slot(
 
 /// Drain any immediately queued requests from the IPC channel into `pending_queue`.
 fn drain_incoming_requests(
-    req_rx: &mpsc::Receiver<(Vec<u32>, SamplingParams, mpsc::Sender<TokenChunk>)>,
+    req_rx: &mpsc::Receiver<(Vec<u32>, SamplingParams, SeqReplyTx)>,
     pending_queue: &mut std::collections::VecDeque<PendingRequest>,
     channel_closed: &mut bool,
 ) {
@@ -2771,6 +2999,7 @@ fn drain_incoming_requests(
                     prompt_ids,
                     params,
                     reply_tx,
+                    skips: 0,
                 });
             }
             Err(mpsc::TryRecvError::Empty) => break,
@@ -2797,8 +3026,123 @@ fn drain_inflight_draft(st: &mut ServeState, seq: &mut ActiveSeq) -> Result<(), 
     Ok(())
 }
 
+const MAX_HOL_SKIPS: u32 = 4;
+
+fn reject_pending_if_invalid(
+    req: &PendingRequest,
+    max_prompt: usize,
+    pool_pages: usize,
+    block_size: usize,
+) -> Option<(u8, String)> {
+    if req.reply_tx.is_cancelled() {
+        return Some((
+            ferrite_api::protocol::FINISH_CANCELLED,
+            "client cancelled".to_string(),
+        ));
+    }
+    if req.prompt_ids.is_empty() || req.prompt_ids.len() > max_prompt {
+        return Some((
+            ferrite_api::protocol::FINISH_BAD_REQUEST,
+            format!(
+                "prompt token count {} out of range (1..={})",
+                req.prompt_ids.len(),
+                max_prompt
+            ),
+        ));
+    }
+    let prompt_pages = req.prompt_ids.len().div_ceil(block_size.max(1));
+    if prompt_pages > pool_pages {
+        return Some((
+            ferrite_api::protocol::FINISH_BAD_REQUEST,
+            format!(
+                "prompt exceeds KV pool capacity (needs {prompt_pages} pages, pool has {pool_pages})"
+            ),
+        ));
+    }
+    None
+}
+
+fn pop_next_admittable_request(
+    pending_queue: &mut std::collections::VecDeque<PendingRequest>,
+    available_pages: usize,
+    pool_pages: usize,
+    block_size: usize,
+    max_prompt: usize,
+    serve_max: usize,
+    any_active: bool,
+    mut shared_pages_for: impl FnMut(&[u32]) -> usize,
+) -> Option<(PendingRequest, usize)> {
+    while let Some(front) = pending_queue.front() {
+        if let Some((status, detail)) =
+            reject_pending_if_invalid(front, max_prompt, pool_pages, block_size)
+        {
+            let bad = pending_queue.pop_front().expect("front exists");
+            eprintln!("ferrited serve: rejecting pending request: {detail}");
+            bad.reply_tx.finish(status, detail);
+            continue;
+        }
+        break;
+    }
+
+    let front = pending_queue.front()?;
+    let front_shared = shared_pages_for(&front.prompt_ids);
+    let front_max_tokens = if front.params.max_tokens > 0 {
+        (front.params.max_tokens as usize).min(serve_max)
+    } else {
+        serve_max
+    };
+    let front_needed = estimate_needed_new_pages(
+        front.prompt_ids.len(),
+        front_shared,
+        front_max_tokens,
+        available_pages,
+        any_active,
+    );
+    if can_admit_request(available_pages, front_needed, any_active) {
+        let req = pending_queue.pop_front().expect("front exists");
+        return Some((req, front_needed));
+    }
+    if front.skips >= MAX_HOL_SKIPS {
+        return None;
+    }
+
+    let mut idx = 1usize;
+    while idx < pending_queue.len() {
+        if let Some((status, detail)) =
+            reject_pending_if_invalid(&pending_queue[idx], max_prompt, pool_pages, block_size)
+        {
+            let bad = pending_queue.remove(idx).expect("idx valid");
+            eprintln!("ferrited serve: rejecting pending request: {detail}");
+            bad.reply_tx.finish(status, detail);
+            continue;
+        }
+        let cand = &pending_queue[idx];
+        let cand_shared = shared_pages_for(&cand.prompt_ids);
+        let cand_max_tokens = if cand.params.max_tokens > 0 {
+            (cand.params.max_tokens as usize).min(serve_max)
+        } else {
+            serve_max
+        };
+        let cand_needed = estimate_needed_new_pages(
+            cand.prompt_ids.len(),
+            cand_shared,
+            cand_max_tokens,
+            available_pages,
+            any_active,
+        );
+        if can_admit_request(available_pages, cand_needed, any_active) {
+            pending_queue[0].skips += 1;
+            let req = pending_queue.remove(idx).expect("idx valid");
+            return Some((req, cand_needed));
+        }
+        idx += 1;
+    }
+    None
+}
+
 /// Admit pending requests into free hardware slots subject to `PagedKvPool`
-/// backpressure and lazy Host-RAM offload protection.
+/// backpressure, HoL unblocking (capped at `MAX_HOL_SKIPS`), and lazy Host-RAM
+/// offload protection.
 fn admit_pending_requests(
     st: &mut ServeState,
     slots: &mut [Option<ActiveSeq>],
@@ -2808,40 +3152,42 @@ fn admit_pending_requests(
     use ferrite_runtime::dflash2_runner::DF_BLOCK;
 
     loop {
+        if STOPPING.load(Ordering::Relaxed) {
+            break;
+        }
         let Some(free_slot) = slots.iter().position(|s| s.is_none()) else {
             break;
         };
-        let Some(front) = pending_queue.front() else {
-            break;
-        };
-        // Reject invalid prompts immediately so they never stall backpressure.
-        if front.prompt_ids.is_empty() || front.prompt_ids.len() > st.max_prompt {
-            let bad = pending_queue.pop_front().expect("front exists");
-            eprintln!(
-                "ferrited serve: rejecting invalid prompt of {} tokens (cap={})",
-                bad.prompt_ids.len(),
-                st.max_prompt
-            );
-            drop(bad.reply_tx);
-            continue;
-        }
         let any_active = slots.iter().any(|s| s.is_some());
-        let peek_hit = st.prefix.peek_best_paged(&front.prompt_ids, &st.kv_pool);
-        let shared_pages = match peek_hit {
-            Some(PagedPrefixHit::Vram { hit_len, .. }) => hit_len / st.kv_pool.block_size(),
-            _ => 0,
-        };
-        let needed_new_pages = estimate_needed_new_pages(front.prompt_ids.len(), shared_pages);
-        if !can_admit_request(st.kv_pool.n_pages_available(), needed_new_pages, any_active) {
+        let available_pages = st.kv_pool.n_pages_available();
+        let pool_pages = st.kv_pool.n_pages();
+        let block_size = st.kv_pool.block_size();
+        let max_prompt = st.max_prompt;
+        let serve_max = st.serve_max;
+        let prefix = &st.prefix;
+        let kv_pool = &st.kv_pool;
+        let Some((req, needed_new_pages)) = pop_next_admittable_request(
+            pending_queue,
+            available_pages,
+            pool_pages,
+            block_size,
+            max_prompt,
+            serve_max,
+            any_active,
+            |prompt_ids| match prefix.peek_best_paged(prompt_ids, kv_pool) {
+                Some(PagedPrefixHit::Vram { hit_len, .. }) => hit_len / block_size,
+                _ => 0,
+            },
+        ) else {
             break;
-        }
+        };
+
         // Drain any C=1 inflight draft before admission GPU ops (H2D/D2H/reset).
         for s in slots.iter_mut().flatten() {
             drain_inflight_draft(st, s)?;
         }
         maybe_offload_oldest_vram_prefix(st, needed_new_pages)?;
 
-        let req = pending_queue.pop_front().expect("front exists");
         let t0 = std::time::Instant::now();
         let other_active = slots.iter().any(|s| s.is_some());
         let outcome = apply_prefix_hit_to_slot(st, free_slot, &req.prompt_ids, other_active, false)?;
@@ -2923,6 +3269,8 @@ fn admit_pending_requests(
             ple_evict_cooldown: 0,
             prefill_cursor: outcome.hit_len,
             last_ckpt_at: outcome.hit_len,
+            split_checkpoint_at: None,
+            next_split_checkpoint_at: None,
             prefill_ple_cold: !st.backend.ple_prefaulted(),
             cur_ple: Vec::new(),
             cur_ple_len: 0,
@@ -2970,15 +3318,15 @@ fn finish_prefill_to_decode(
             &mut seq.in_think,
             &mut seq.think_tokens,
         );
-        let reply = ReplySender(&seq.reply_tx);
-        if reply.send(first).is_ok() {
+        if seq.reply_tx.send(first).is_ok() {
             seq.eos = is_stop_token_id(st.tok.eos(), st.tok.eot(), st.tok.token_text(first), first);
         } else {
             seq.cancelled = true;
         }
         let hi = seq.pos;
         let should_ckpt = hi > seq.last_ckpt_at;
-        let need_decode = !seq.eos && !seq.cancelled && seq.generated < seq.serve_max;
+        let need_decode =
+            !seq.eos && !seq.cancelled && !STOPPING.load(Ordering::Relaxed) && seq.generated < seq.serve_max;
         (hi, should_ckpt, need_decode, seq.prompt_ids.len())
     };
 
@@ -3006,6 +3354,8 @@ fn finish_prefill_to_decode(
             df_kv: None,
             qsa_kv: None,
             vram_pages,
+            hits: 0,
+            is_boundary: false,
         });
     }
 
@@ -3034,6 +3384,7 @@ fn finish_prefill_to_decode(
                 && ckpt_slot.df_kv.is_none()
             {
                 ckpt_slot.df_kv = st.runners[slot].save_kv_window().ok();
+                st.prefix.enforce_ckpt_ram_budget_preserving_back();
             }
         }
         let seq = slots[slot].as_mut().expect("active slot");
@@ -3047,7 +3398,8 @@ fn finish_prefill_to_decode(
         seq.phase = SeqPhase::Decode;
         Ok(())
     } else {
-        retire_slot(st, slots, slot, None)
+        let stop_override = STOPPING.load(Ordering::Relaxed).then_some("shutdown");
+        retire_slot(st, slots, slot, stop_override)
     }
 }
 
@@ -3087,6 +3439,18 @@ fn step_prefill_chunk(
 ) -> Result<(), SchedulerError> {
     use ferrite_runtime::dflash2_runner::{DF_K_FC, DF_WINDOW, INGEST_PREFILL_MAX_T};
 
+    {
+        let seq = slots[slot].as_mut().expect("active slot");
+        let stopping = STOPPING.load(Ordering::Relaxed);
+        if stopping || seq.reply_tx.is_cancelled() {
+            if seq.reply_tx.is_cancelled() {
+                seq.cancelled = true;
+            }
+            let stop_override = stopping.then_some("shutdown");
+            return retire_slot(st, slots, slot, stop_override);
+        }
+    }
+
     if !st.backend.ple_prefaulted()
         && st.ple_warmed.as_ref().is_some_and(|w| w.load(Ordering::Acquire))
     {
@@ -3120,6 +3484,8 @@ fn step_prefill_chunk(
                     seq.pos = outcome.hit_len;
                     seq.prefill_cursor = outcome.hit_len;
                     seq.last_ckpt_at = outcome.hit_len;
+                    seq.split_checkpoint_at = None;
+                    seq.next_split_checkpoint_at = None;
                     seq.ple_state.ids = outcome.ple_ids;
                     seq.cur_ple_post_ids = outcome.ple_ids;
                     if outcome.hit_len == seq.prompt_ids.len() {
@@ -3168,6 +3534,7 @@ fn step_prefill_chunk(
         if seq.cur_ple_len == 0 {
             let cap_len = rem.min(chunk_cap);
             let len = cur_split_target.map_or(cap_len, |sp| sp - start);
+            seq.split_checkpoint_at = cur_split_target;
             gather_chunk_ple(
                 &st.ple_gatherer,
                 &mut seq.ple_state,
@@ -3355,6 +3722,7 @@ fn step_prefill_chunk(
         };
         let (next_len, next_post_ids, cur_post_ids) = {
             let seq = slots[slot].as_mut().expect("active slot");
+            seq.next_split_checkpoint_at = next_split_target;
             let cur_post = seq.cur_ple_post_ids;
             let next_cap = (seq.prompt_ids.len() - hi).min(chunk_cap);
             let next_len = next_split_target.map_or(next_cap, |sp| sp - hi);
@@ -3385,6 +3753,20 @@ fn step_prefill_chunk(
         st.backend
             .finish_async_prefill_chunk()
             .map_err(|e| SchedulerError::Global(format!("prefill chunk sync slot {slot}: {e}")))?;
+
+        {
+            let seq = slots[slot].as_mut().expect("active slot");
+            seq.prefill_cursor = hi;
+            seq.pos = hi;
+            let stopping = STOPPING.load(Ordering::Relaxed);
+            if stopping || seq.reply_tx.is_cancelled() {
+                if seq.reply_tx.is_cancelled() {
+                    seq.cancelled = true;
+                }
+                let stop_override = stopping.then_some("shutdown");
+                return retire_slot(st, slots, slot, stop_override);
+            }
+        }
 
         let df_window_start = prompt_len.saturating_sub(DF_WINDOW);
         if should_ingest_prefill_chunk(hi, prompt_len, DF_WINDOW) {
@@ -3423,14 +3805,16 @@ fn step_prefill_chunk(
             is_prefix_split_boundary(&seq.prompt_ids, hi, st.im_end_id, &peers)
         };
         let eff_ckpt_step = mid_ckpt_step_for_pos(hi, st.mid_ckpt_step);
-        let save_mid_ckpt = {
+        let (save_mid_ckpt, is_boundary) = {
             let seq = slots[slot].as_ref().expect("active slot");
-            let boundary_ckpt =
-                hit_boundary && hi > seq.last_ckpt_at && hi + 4 < seq.prompt_ids.len();
+            let split_ckpt =
+                seq.split_checkpoint_at == Some(hi) && hi > seq.last_ckpt_at && hi + 4 < seq.prompt_ids.len();
+            let boundary_ckpt = split_ckpt
+                || (hit_boundary && hi > seq.last_ckpt_at && hi + MIN_SPLIT_TAIL < seq.prompt_ids.len());
             let step_ckpt = eff_ckpt_step > 0
                 && hi + 64 < seq.prompt_ids.len()
                 && hi / eff_ckpt_step > seq.last_ckpt_at / eff_ckpt_step;
-            boundary_ckpt || step_ckpt
+            (boundary_ckpt || step_ckpt, boundary_ckpt)
         };
         if save_mid_ckpt {
             let ckpt = st
@@ -3463,6 +3847,8 @@ fn step_prefill_chunk(
                 df_kv,
                 qsa_kv: None,
                 vram_pages,
+                hits: 0,
+                is_boundary,
             });
         }
 
@@ -3470,8 +3856,7 @@ fn step_prefill_chunk(
         std::mem::swap(&mut seq.cur_ple, &mut seq.next_ple);
         seq.cur_ple_len = next_len;
         seq.cur_ple_post_ids = next_post_ids;
-        seq.prefill_cursor = hi;
-        seq.pos = hi;
+        seq.split_checkpoint_at = seq.next_split_checkpoint_at.take();
         Ok(())
     }
 }
@@ -3606,7 +3991,7 @@ fn prepare_next_draft_slot(
             st.rt
                 .memcpy_htod_async(
                     (blk + (DF_HIDDEN * 2) as u64) as *mut std::os::raw::c_void,
-                    st.mask_block.as_ptr() as *const std::os::raw::c_void,
+                    st.mask_block.as_ptr(),
                     (DF_BLOCK - 1) * DF_HIDDEN * 2,
                     st.backend.stream_handle(),
                 )
@@ -3643,12 +4028,25 @@ fn step_decode_c1(
     slots: &mut [Option<ActiveSeq>],
     slot: usize,
     has_prefill_slot: bool,
-    req_rx: &mpsc::Receiver<(Vec<u32>, SamplingParams, mpsc::Sender<TokenChunk>)>,
+    req_rx: &mpsc::Receiver<(Vec<u32>, SamplingParams, SeqReplyTx)>,
     pending_queue: &mut std::collections::VecDeque<PendingRequest>,
     channel_closed: &mut bool,
     scratch: &mut ServeScratch,
 ) -> Result<(), SchedulerError> {
     use ferrite_runtime::dflash2_runner::{Dflash2Runner, DF_BLOCK, DF_HIDDEN};
+
+    {
+        let seq = slots[slot].as_mut().expect("active c=1 slot");
+        let stopping = STOPPING.load(Ordering::Relaxed);
+        if stopping || seq.reply_tx.is_cancelled() {
+            if seq.reply_tx.is_cancelled() {
+                seq.cancelled = true;
+            }
+            drain_inflight_draft(st, seq)?;
+            let stop_override = stopping.then_some("shutdown");
+            return retire_slot(st, slots, slot, stop_override);
+        }
+    }
 
     if !st.backend.ple_prefaulted()
         && st.ple_warmed.as_ref().is_some_and(|w| w.load(Ordering::Acquire))
@@ -4053,18 +4451,20 @@ fn step_decode_c1(
         )?);
     }
 
-    let reply = ReplySender(&seq.reply_tx);
-    if reply.send_batch(&scratch.to_send).is_err() {
+    let reply_ok = seq.reply_tx.send_batch(&scratch.to_send).is_ok();
+    if !reply_ok {
         seq.cancelled = true;
         drain_inflight_draft(st, seq)?;
     }
 
-    let done = seq.eos || seq.cancelled || seq.generated >= seq.serve_max;
+    let stopping = STOPPING.load(Ordering::Relaxed);
+    let done = seq.eos || seq.cancelled || stopping || seq.generated >= seq.serve_max;
     if done {
         if seq.inflight_draft.is_some() {
             drain_inflight_draft(st, seq)?;
         }
-        retire_slot(st, slots, slot, None)?;
+        let stop_override = stopping.then_some("shutdown");
+        retire_slot(st, slots, slot, stop_override)?;
     }
     Ok(())
 }
@@ -4080,6 +4480,24 @@ fn step_decode_batch(
     scratch: &mut ServeScratch,
 ) -> Result<(), SchedulerError> {
     use ferrite_runtime::dflash2_runner::{Dflash2Runner, DF_BLOCK, DF_HIDDEN};
+
+    let stopping = STOPPING.load(Ordering::Relaxed);
+    let mut cancelled_any = false;
+    for &s in active_slots {
+        if let Some(seq) = slots[s].as_mut()
+            && (stopping || seq.reply_tx.is_cancelled())
+        {
+            if seq.reply_tx.is_cancelled() {
+                seq.cancelled = true;
+            }
+            drain_inflight_draft(st, seq)?;
+            retire_slot(st, slots, s, stopping.then_some("shutdown"))?;
+            cancelled_any = true;
+        }
+    }
+    if stopping || cancelled_any {
+        return Ok(());
+    }
 
     if !st.backend.ple_prefaulted()
         && st.ple_warmed.as_ref().is_some_and(|w| w.load(Ordering::Acquire))
@@ -4237,7 +4655,7 @@ fn step_decode_batch(
                 st.rt
                     .memcpy_htod_async(
                         (blk + (DF_HIDDEN * 2) as u64) as *mut std::os::raw::c_void,
-                        st.mask_block.as_ptr() as *const std::os::raw::c_void,
+                        st.mask_block.as_ptr(),
                         (DF_BLOCK - 1) * DF_HIDDEN * 2,
                         st.backend.stream_handle(),
                     )
@@ -4479,8 +4897,7 @@ fn step_decode_batch(
             );
         }
         seq.pos += n_commits[bi];
-        let reply = ReplySender(&seq.reply_tx);
-        if reply.send_batch(&scratch.to_send).is_err() {
+        if seq.reply_tx.send_batch(&scratch.to_send).is_err() {
             seq.cancelled = true;
         }
         if seq.eos || seq.cancelled || seq.generated >= seq.serve_max {
@@ -4549,6 +4966,14 @@ fn retire_slot(
         ram_swap_note,
     );
 
+    let (finish_status, finish_detail): (u8, &str) = match stop_override {
+        Some("shutdown") => (ferrite_api::protocol::FINISH_ERROR, "server shutting down"),
+        Some(other) => (ferrite_api::protocol::FINISH_ERROR, other),
+        None if seq.cancelled => (ferrite_api::protocol::FINISH_CANCELLED, "client cancelled"),
+        None if seq.eos => (ferrite_api::protocol::FINISH_OK, ""),
+        None => (ferrite_api::protocol::FINISH_LENGTH, ""),
+    };
+    seq.reply_tx.finish(finish_status, finish_detail);
     let retain_in_cache = stop_override.is_none();
     drop(seq.reply_tx);
     let _ = st.kv_pool.free_seq(slot as u32, retain_in_cache);
@@ -4565,13 +4990,19 @@ fn retire_slot(
 
 /// Cleanly retire a single failed slot (non-fatal error) while keeping all
 /// sibling active slots undisturbed.
-fn retire_failed_slot(st: &mut ServeState, slots: &mut [Option<ActiveSeq>], slot: usize) {
+fn retire_failed_slot(
+    st: &mut ServeState,
+    slots: &mut [Option<ActiveSeq>],
+    slot: usize,
+    reason: &str,
+) {
     use ferrite_runtime::dflash2_runner::Dflash2Runner;
 
     if let Some(mut seq) = slots[slot].take() {
         if seq.inflight_draft.take().is_some() {
             let _ = st.runners[slot].finish_draft_7_tokens();
         }
+        seq.reply_tx.finish(ferrite_api::protocol::FINISH_ERROR, reason);
         drop(seq.reply_tx);
     }
     let _ = st.kv_pool.free_seq(slot as u32, false);
@@ -4582,17 +5013,23 @@ fn retire_failed_slot(st: &mut ServeState, slots: &mut [Option<ActiveSeq>], slot
     }
 }
 
-/// Wave 94 fail-stop: drop all active and queued client channels cleanly and
-/// exit with status 70 without running GPU teardown destructors on a poisoned
-/// device context.
+/// Wave 94 fail-stop: report `FINISH_ERROR` to all active and queued client
+/// channels cleanly and exit with status 70 without running GPU teardown
+/// destructors on a poisoned device context.
 fn fail_stop_gpu_fault(
     slots: &mut [Option<ActiveSeq>],
     pending_queue: &mut std::collections::VecDeque<PendingRequest>,
 ) -> ! {
     for slot in slots.iter_mut() {
-        drop(slot.take());
+        if let Some(seq) = slot.take() {
+            seq.reply_tx
+                .finish(ferrite_api::protocol::FINISH_ERROR, "fatal GPU/AQL fault");
+        }
     }
-    pending_queue.clear();
+    while let Some(req) = pending_queue.pop_front() {
+        req.reply_tx
+            .finish(ferrite_api::protocol::FINISH_ERROR, "fatal GPU/AQL fault");
+    }
     eprintln!(
         "ferrited serve: FATAL unrecoverable GPU/AQL fault — exiting with status 70 for clean supervisor restart"
     );
@@ -4604,25 +5041,85 @@ fn fail_stop_gpu_fault(
 /// continuous-batching decode over a shared dynamic paged QSA KV pool.
 fn run_live_serve(args: &Args) -> Result<(), String> {
     let mut st = setup_live_serve(args)?;
-    let (req_tx, req_rx) = mpsc::channel::<(Vec<u32>, SamplingParams, mpsc::Sender<TokenChunk>)>();
-    let generator: BatchGeneratorWithParams = std::sync::Arc::new(
-        move |prompt: &[u32], params: SamplingParams, sink: &mut dyn FnMut(&[u32]) -> bool| {
-            let (reply_tx, reply_rx) = mpsc::channel::<TokenChunk>();
-            if req_tx.send((prompt.to_vec(), params, reply_tx)).is_err() {
-                return; // worker gone
+    let (req_tx, req_rx) = mpsc::channel::<(Vec<u32>, SamplingParams, SeqReplyTx)>();
+    let generator: ferrite_api::uds::ReplyGenerator = std::sync::Arc::new(
+        move |prompt: &[u32], params: SamplingParams, reply: &ferrite_api::uds::ReplySender| {
+            if STOPPING.load(Ordering::Relaxed) {
+                reply.set_finish(ferrite_api::protocol::FINISH_ERROR, "server shutting down");
+                return;
             }
-            for chunk in reply_rx {
-                let ok = match chunk {
-                    TokenChunk::One(t) => sink(std::slice::from_ref(&t)),
-                    TokenChunk::Batch(ref batch) => sink(batch),
-                };
-                if !ok {
-                    return; // cancelled or peer gone: drop the relay sender
+            if reply.is_cancelled() {
+                reply.set_finish(ferrite_api::protocol::FINISH_CANCELLED, "client cancelled");
+                return;
+            }
+            let (tx, rx) = mpsc::channel::<ReplyMsg>();
+            let cancel_flag = Arc::new(AtomicBool::new(false));
+            let seq_reply = SeqReplyTx {
+                tx,
+                cancel_flag: cancel_flag.clone(),
+            };
+            if req_tx.send((prompt.to_vec(), params, seq_reply)).is_err() {
+                reply.set_finish(
+                    ferrite_api::protocol::FINISH_ERROR,
+                    "inference scheduler unavailable",
+                );
+                return;
+            }
+            loop {
+                match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                    Ok(ReplyMsg::One(t)) => {
+                        if reply.send(t).is_err() {
+                            cancel_flag.store(true, Ordering::Release);
+                            reply.set_finish(
+                                ferrite_api::protocol::FINISH_CANCELLED,
+                                "client cancelled",
+                            );
+                            return;
+                        }
+                    }
+                    Ok(ReplyMsg::Batch(batch)) => {
+                        if reply.send_batch(&batch).is_err() {
+                            cancel_flag.store(true, Ordering::Release);
+                            reply.set_finish(
+                                ferrite_api::protocol::FINISH_CANCELLED,
+                                "client cancelled",
+                            );
+                            return;
+                        }
+                    }
+                    Ok(ReplyMsg::Finish { status, detail }) => {
+                        reply.set_finish(status, detail);
+                        return;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        if reply.is_cancelled() {
+                            cancel_flag.store(true, Ordering::Release);
+                            reply.set_finish(
+                                ferrite_api::protocol::FINISH_CANCELLED,
+                                "client cancelled",
+                            );
+                            return;
+                        }
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        if reply.is_cancelled() {
+                            reply.set_finish(
+                                ferrite_api::protocol::FINISH_CANCELLED,
+                                "client cancelled",
+                            );
+                        } else {
+                            reply.set_finish(
+                                ferrite_api::protocol::FINISH_ERROR,
+                                "inference scheduler stopped",
+                            );
+                        }
+                        return;
+                    }
                 }
             }
         },
     );
-    let server = FerriteIpcServer::with_batch_generator_with_params(&args.socket, generator)
+    let server = FerriteIpcServer::with_reply_generator(&args.socket, generator)
         .map_err(|e| format!("bind {}: {e}", args.socket.display()))?;
     install_signal_handlers();
     eprintln!(
@@ -4643,7 +5140,7 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
     );
     let watchdog = std::thread::spawn(move || {
         while !STOPPING.load(Ordering::Relaxed) {
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            std::thread::sleep(std::time::Duration::from_millis(25));
         }
         eprintln!("ferrited: shutting down");
         server.shutdown().map_err(|e| format!("shutdown: {e}"))
@@ -4667,19 +5164,21 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
             if channel_closed {
                 break;
             }
-            match req_rx.recv() {
+            match req_rx.recv_timeout(std::time::Duration::from_millis(50)) {
                 Ok((prompt_ids, params, reply_tx)) => {
                     if STOPPING.load(Ordering::Relaxed) {
-                        drop(reply_tx);
+                        reply_tx.finish(ferrite_api::protocol::FINISH_ERROR, "server shutting down");
                         break;
                     }
                     pending_queue.push_back(PendingRequest {
                         prompt_ids,
                         params,
                         reply_tx,
+                        skips: 0,
                     });
                 }
-                Err(_) => {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
                     break;
                 }
             }
@@ -4761,7 +5260,7 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
                 if is_fatal_gpu_error(&msg) {
                     fail_stop_gpu_fault(&mut slots, &mut pending_queue);
                 }
-                retire_failed_slot(&mut st, &mut slots, slot);
+                retire_failed_slot(&mut st, &mut slots, slot, &msg);
             }
             Err(SchedulerError::Global(msg)) => {
                 eprintln!("ferrited serve: step failed: {msg}");
@@ -4770,19 +5269,30 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
                 }
                 for s in 0..slots.len() {
                     if slots[s].is_some() {
-                        retire_failed_slot(&mut st, &mut slots, s);
+                        retire_failed_slot(&mut st, &mut slots, s, &msg);
                     }
                 }
             }
         }
     }
 
+    let mut notified_shutdown = false;
     for s in 0..slots.len() {
         if slots[s].is_some() {
-            retire_failed_slot(&mut st, &mut slots, s);
+            notified_shutdown = true;
+            if retire_slot(&mut st, &mut slots, s, Some("shutdown")).is_err() {
+                retire_failed_slot(&mut st, &mut slots, s, "server shutting down");
+            }
         }
     }
-    pending_queue.clear();
+    while let Some(req) = pending_queue.pop_front() {
+        notified_shutdown = true;
+        req.reply_tx
+            .finish(ferrite_api::protocol::FINISH_ERROR, "server shutting down");
+    }
+    if notified_shutdown {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
     watchdog.join().map_err(|_| "watchdog panicked".to_string())?
 }
 
@@ -6799,6 +7309,8 @@ mod tests {
             df_kv: None,
             qsa_kv: None,
             vram_pages: Vec::new(),
+            hits: 0,
+            is_boundary: false,
         }
     }
 
@@ -6915,6 +7427,8 @@ mod tests {
             df_kv: None,
             qsa_kv: None,
             vram_pages: Vec::new(),
+            hits: 0,
+            is_boundary: false,
         };
         c2.store(mid);
         c2.set_active_kv(p.clone());
@@ -7177,7 +7691,7 @@ mod tests {
     fn serve_mid_ckpt_step_parses_env_with_default() {
         // SAFETY: only this test touches FERRITE_MID_CKPT_STEP.
         unsafe { std::env::remove_var("FERRITE_MID_CKPT_STEP") };
-        assert_eq!(DEFAULT_MID_CKPT_STEP, 2_048);
+        assert_eq!(DEFAULT_MID_CKPT_STEP, 4_096);
         assert_eq!(serve_mid_ckpt_step(), DEFAULT_MID_CKPT_STEP, "unset -> default");
         unsafe { std::env::set_var("FERRITE_MID_CKPT_STEP", "0") };
         assert_eq!(serve_mid_ckpt_step(), 0, "zero -> disabled");
@@ -7193,9 +7707,9 @@ mod tests {
         assert_eq!(mid_ckpt_step_for_pos(2_048, 0), 0);
         assert_eq!(mid_ckpt_step_for_pos(100_000, 0), 0);
 
-        // <= 16K uses base_step (2048 default)
-        assert_eq!(mid_ckpt_step_for_pos(2_048, DEFAULT_MID_CKPT_STEP), 2_048);
-        assert_eq!(mid_ckpt_step_for_pos(16_384, DEFAULT_MID_CKPT_STEP), 2_048);
+        // <= 16K uses base_step (4096 default)
+        assert_eq!(mid_ckpt_step_for_pos(2_048, DEFAULT_MID_CKPT_STEP), 4_096);
+        assert_eq!(mid_ckpt_step_for_pos(16_384, DEFAULT_MID_CKPT_STEP), 4_096);
 
         // <= 32K uses max(base_step, 4096)
         assert_eq!(mid_ckpt_step_for_pos(16_385, DEFAULT_MID_CKPT_STEP), 4_096);
@@ -7217,7 +7731,7 @@ mod tests {
     fn next_prefix_split_target_handles_short_chatml_and_peer_lcp() {
         const IM_END: u32 = 248046;
 
-        // 1. Short prompts (< 512 tokens, or <= 516 total) never split.
+        // 1. Short prompts (< 256+16 tokens) never split.
         let mut short = vec![10u32; 500];
         short[490] = IM_END;
         assert_eq!(
@@ -7225,45 +7739,53 @@ mod tests {
             None
         );
 
-        // 2. ChatML system-prompt boundary (skips early `<|im_end|>` < 512, hits first >= 512)
-        //    and multi-turn second-to-last `<|im_end|>` boundary.
+        // 2. ChatML system-prompt boundary (skips early `<|im_end|>` < 512, hits ONLY first >= 512).
+        //    Second-to-last `<|im_end|>` is NOT split for a single cold request!
         let mut chatml: Vec<u32> = (1000..4000).collect();
         chatml[200] = IM_END; // 201 < 512 -> ignored
         chatml[900] = IM_END; // 901 -> first valid system boundary
         chatml[1500] = IM_END; // intermediate turn
-        chatml[2400] = IM_END; // 2401 -> second-to-last turn boundary
-        chatml[2990] = IM_END; // last user turn (only 9 tokens before end, not second-to-last)
+        chatml[2400] = IM_END; // 2401 -> second-to-last turn boundary (must NOT split!)
+        chatml[2990] = IM_END; // last user turn
         assert_eq!(
             next_prefix_split_target(&chatml, 0, 2048, Some(IM_END), &[]),
             Some(901)
         );
         assert!(is_prefix_split_boundary(&chatml, 901, Some(IM_END), &[]));
-        // Once start is at 901, next chunk (901..2949) targets second-to-last <|im_end|> + 1 = 2401.
+        // If `start` is within < 256 tokens of 901, suppress tiny split.
         assert_eq!(
-            next_prefix_split_target(&chatml, 901, 2949, Some(IM_END), &[]),
-            Some(2401)
-        );
-        assert!(is_prefix_split_boundary(&chatml, 2401, Some(IM_END), &[]));
-        // Once start is past all boundaries, returns None.
-        assert_eq!(
-            next_prefix_split_target(&chatml, 2401, chatml.len(), Some(IM_END), &[]),
+            next_prefix_split_target(&chatml, 700, 2048, Some(IM_END), &[]),
             None
         );
+        // Once start is at 901, next chunk (901..2949) does NOT split on second-to-last <|im_end|>.
+        assert_eq!(
+            next_prefix_split_target(&chatml, 901, 2949, Some(IM_END), &[]),
+            None
+        );
+        assert!(!is_prefix_split_boundary(&chatml, 2401, Some(IM_END), &[]));
 
-        // 3. Peer LCP splitting across non-ChatML prompts (e.g. 9242 vs 9230 shared prefix).
-        let prompt_a: Vec<u32> = (0..9242).collect();
-        let mut prompt_b: Vec<u32> = (0..9250).collect();
+        // 3. Peer LCP splitting across non-ChatML prompts (>= 256, >= start+256, +16 < len).
+        let prompt_a: Vec<u32> = (0..9250).collect();
+        let mut prompt_b: Vec<u32> = (0..9260).collect();
         prompt_b[9230..].fill(99_999);
         assert_eq!(
-            next_prefix_split_target(&prompt_a, 7344, 9242, None, &[&prompt_b]),
+            next_prefix_split_target(&prompt_a, 7344, 9250, None, &[&prompt_b]),
             Some(9230)
         );
         assert!(is_prefix_split_boundary(&prompt_a, 9230, None, &[&prompt_b]));
-        // Boundary with <= 4 suffix tokens left is suppressed.
-        let mut prompt_near_end: Vec<u32> = (0..9242).collect();
-        prompt_near_end[9238..].fill(88_888);
+        // Short peer LCP down to 256 tokens works when start=0.
+        let mut prompt_short_peer = vec![0u32; 600];
+        prompt_short_peer[300..].fill(77_777);
+        let prompt_short_a: Vec<u32> = vec![0u32; 600];
         assert_eq!(
-            next_prefix_split_target(&prompt_a, 7344, 9242, None, &[&prompt_near_end]),
+            next_prefix_split_target(&prompt_short_a, 0, 600, None, &[&prompt_short_peer]),
+            Some(300)
+        );
+        // Boundary with <= 16 suffix tokens left is suppressed.
+        let mut prompt_near_end: Vec<u32> = (0..9250).collect();
+        prompt_near_end[9234..].fill(88_888);
+        assert_eq!(
+            next_prefix_split_target(&prompt_a, 7344, 9250, None, &[&prompt_near_end]),
             None
         );
     }
@@ -7887,22 +8409,27 @@ mod tests {
         // 200-page pool (800 tokens).
         let mut pool = PagedKvPool::new(QsaKvGeometry::qwen4_35b_a3b(KvDtype::I8), KvDtype::I8, 200, 64);
         pool.ensure_seq_slot(0);
-        // Idle server admits even if needed_new_pages > available (no deadlock).
-        let needed_huge = estimate_needed_new_pages(800, 0); // 200 + 64 = 264 > 200
-        assert_eq!(needed_huge, 264);
+        // Idle server admits a large valid prompt (800 tokens = 200 pages) by clamping headroom.
+        let needed_huge = estimate_needed_new_pages(800, 0, 2048, pool.n_pages_available(), false);
+        assert_eq!(needed_huge, 200);
         assert!(can_admit_request(pool.n_pages_available(), needed_huge, false));
+
+        // Idle server rejects a prompt whose prompt pages alone exceed available pool!
+        let needed_over = estimate_needed_new_pages(804, 0, 2048, pool.n_pages_available(), false);
+        assert_eq!(needed_over, 201);
+        assert!(!can_admit_request(pool.n_pages_available(), needed_over, false));
 
         // Slot 0 consumes 120 pages (480 tokens) -> 80 pages available.
         pool.ensure_writable_range(0, 0, 480).unwrap();
         assert_eq!(pool.n_pages_available(), 80);
 
         // Cold 200-token request needs 50 + 64 = 114 pages -> blocked by backpressure!
-        let needed_cold = estimate_needed_new_pages(200, 0);
+        let needed_cold = estimate_needed_new_pages(200, 0, 0, pool.n_pages_available(), true);
         assert_eq!(needed_cold, 114);
         assert!(!can_admit_request(pool.n_pages_available(), needed_cold, true));
 
         // Same 200-token request sharing 40 VRAM pages needs 10 + 64 = 74 <= 80 -> ADMITTED!
-        let needed_shared = estimate_needed_new_pages(200, 40);
+        let needed_shared = estimate_needed_new_pages(200, 40, 0, pool.n_pages_available(), true);
         assert_eq!(needed_shared, 74);
         assert!(can_admit_request(pool.n_pages_available(), needed_shared, true));
 
@@ -7910,5 +8437,181 @@ mod tests {
         pool.free_seq(0, true).unwrap();
         assert_eq!(pool.n_pages_available(), 200);
         assert!(can_admit_request(pool.n_pages_available(), needed_cold, true));
+    }
+
+    #[test]
+    fn prefix_cache_boundary_protection_and_ram_cap_eviction() {
+        // Test 1: Boundary checkpoint with hits > 0 survives 26+ turn churn.
+        let mut c = PrefixCheckpointCache::with_budgets(8, 10_000_000, 10_000_000);
+        let mut sys = ckpt_at(vec![1; 100]);
+        sys.is_boundary = true;
+        c.store(sys);
+        c.set_active_kv(vec![1; 100]);
+        assert_eq!(c.lookup_hit(&vec![1; 100]), Some(100)); // hits == 1
+
+        // Insert 26 non-boundary turn checkpoints.
+        for t in 1..=26u32 {
+            let p = vec![t + 10; (t as usize) + 10];
+            c.store(ckpt_at(p));
+        }
+        assert_eq!(c.slots.len(), 8);
+        assert!(
+            c.slots.iter().any(|s| s.prefix_tokens == vec![1; 100]),
+            "boundary + hit system prompt must NEVER be evicted by non-boundary turns"
+        );
+
+        // Test 2: Host-RAM cap (`max_ckpt_ram_bytes`) evicts lowest-priority entries.
+        let mut ram_c = PrefixCheckpointCache::with_budgets(64, 10_000_000, 120);
+        // Each `dummy_ckpt()` is 32 B; with 4 tokens (16 B) = 48 B total.
+        let mut b = ckpt_at(vec![10, 11, 12, 13]); // 48 B
+        b.is_boundary = true;
+        ram_c.store(b);
+        ram_c.store(ckpt_at(vec![20, 21, 22, 23])); // 48 B -> total 96 B
+        assert_eq!(ram_c.slots.len(), 2);
+        assert!(ram_c.total_ckpt_bytes() <= 120);
+        // Adding a 3rd 48 B ckpt (96 + 48 = 144 > 120) must evict the non-boundary one.
+        ram_c.store(ckpt_at(vec![30, 31, 32, 33]));
+        assert_eq!(ram_c.slots.len(), 2);
+        assert!(ram_c.total_ckpt_bytes() <= 120);
+        assert!(
+            ram_c.slots.iter().any(|s| s.prefix_tokens == vec![10, 11, 12, 13]),
+            "boundary checkpoint preserved under RAM cap eviction"
+        );
+    }
+
+    #[test]
+    fn verify_sequence_block_greedy_applies_think_exit_bias_before_argmax() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+        let greedy_params = SamplingParams {
+            temperature: 0.0,
+            top_p: 1.0,
+            top_k: 0,
+            min_p: 0.0,
+            presence_penalty: 0.0,
+            thinking_token_budget: 100,
+            max_tokens: 0,
+            seed: 1,
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut rng = 1u64;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+
+        // Raw argmax in `out[0]` is token 10 (logit 12.0), while `close` (151668) has logit 10.0.
+        // At think_tokens = 99/100 on a boundary ("done.\n"), greedy exit bias boosts `close` > 12.0!
+        let out = vec![(10u32, 12.0f32), (20, 11.0)];
+        let block = [50u32, 151668];
+        let (k_acc, n_commit) = verify_sequence_block(
+            &block,
+            &out,
+            0,
+            false,
+            &greedy_params,
+            false,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            99,
+            16,
+            |row, buf| {
+                buf.clear();
+                if row == 0 {
+                    buf.push((10, 12.0));
+                    buf.push((151668, 10.0));
+                } else {
+                    buf.push((77, 15.0));
+                }
+            },
+            |tid| if tid == 50 { Some("done.\n") } else { Some("word") },
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert_eq!(k_acc, 1);
+        assert_eq!(n_commit, 2);
+        assert_eq!(emitted, vec![151668, 20]);
+    }
+
+    #[test]
+    fn hol_queue_unblocking_and_pool_overflow_rejection() {
+        use ferrite_api::protocol::FINISH_BAD_REQUEST;
+        use std::collections::VecDeque;
+
+        let make_req = |len: usize, max_tokens: u32| {
+            let (tx, rx) = mpsc::channel();
+            let req = PendingRequest {
+                prompt_ids: vec![7u32; len],
+                params: SamplingParams {
+                    max_tokens,
+                    ..SamplingParams::default()
+                },
+                reply_tx: SeqReplyTx {
+                    tx,
+                    cancel_flag: Arc::new(AtomicBool::new(false)),
+                },
+                skips: 0,
+            };
+            (req, rx)
+        };
+
+        let mut q = VecDeque::new();
+        // 1. Oversized request exceeding pool capacity (pool = 200 pages = 800 tokens)
+        let (r_bad, rx_bad) = make_req(804, 16);
+        // 2. Large fitting request (needs 400/4 + 80 = 180 pages, blocked while available=100)
+        let (r_large, _rx_large) = make_req(400, 0);
+        // 3. Five small requests (need 40/4 + 80 = 90 <= 100 when serve_max=64)
+        let mut small_rxs = Vec::new();
+        q.push_back(r_bad);
+        q.push_back(r_large);
+        for _ in 0..5 {
+            let (r_small, rx_small) = make_req(40, 0);
+            small_rxs.push(rx_small);
+            q.push_back(r_small);
+        }
+
+        // First 4 calls skip `r_large` to admit 4 small requests; `r_bad` is rejected immediately!
+        for _ in 0..MAX_HOL_SKIPS {
+            let (admitted, _) = pop_next_admittable_request(
+                &mut q,
+                100,
+                200,
+                4,
+                655_360,
+                64,
+                true,
+                |_| 0,
+            )
+            .expect("small request should unblock past large head");
+            assert_eq!(admitted.prompt_ids.len(), 40);
+        }
+        // `r_bad` received FINISH_BAD_REQUEST
+        match rx_bad.try_recv().unwrap() {
+            ReplyMsg::Finish { status, detail } => {
+                assert_eq!(status, FINISH_BAD_REQUEST);
+                assert!(detail.contains("exceeds KV pool capacity"), "{detail}");
+            }
+            _ => panic!("expected Finish"),
+        }
+        // After MAX_HOL_SKIPS = 4 skips, the 5th small request is held so `r_large` isn't starved!
+        assert!(
+            pop_next_admittable_request(&mut q, 100, 200, 4, 655_360, 64, true, |_| 0).is_none()
+        );
+        // Once pool frees up (available = 200, serve_max = 64 -> headroom = 80, 100+80=180 <= 200),
+        // `r_large` is admitted first!
+        let (admitted_large, _) =
+            pop_next_admittable_request(&mut q, 200, 200, 4, 655_360, 64, true, |_| 0)
+                .expect("large request admitted once pool frees");
+        assert_eq!(admitted_large.prompt_ids.len(), 400);
+    }
+
+    #[test]
+    fn paged_serve_rejects_i4r_kv_dtype_fail_closed() {
+        assert!(validate_paged_serve_kv_dtype(ferrite_kv::KvDtype::I8).is_ok());
+        let err = validate_paged_serve_kv_dtype(ferrite_kv::KvDtype::I4R).unwrap_err();
+        assert!(err.contains("i4r"), "{err}");
     }
 }

@@ -73,7 +73,7 @@ void ferrite_qsa_qk_proj_bf16(
     uint32_t in_dim,
     uint32_t out_dim
 ) {
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t wave = threadIdx.x >> 5; // 0..7
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t row = blockIdx.x * 8u + wave;
@@ -126,7 +126,7 @@ void ferrite_qsa_qk_proj_bf16_wmma(
     uint32_t t_total
 ) {
     const uint32_t n0 = blockIdx.x * 16u;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     if (n0 >= out_dim || t0 >= t_total) return;
 
     const uint32_t t_cnt = min(16u, t_total - t0);
@@ -197,7 +197,7 @@ void ferrite_w83_qsa_qk_proj_bf16_wmma_t64(
     uint32_t out_dim,                       // 640 (multiple of 16)
     uint32_t t_total
 ) {
-    const uint32_t t0 = blockIdx.y * 64u;
+    const uint32_t t0 = ferrite_block_y() * 64u;
     const uint32_t n_blk = blockIdx.x * 32u;
     if (t0 >= t_total || n_blk >= out_dim) return;
 
@@ -344,7 +344,7 @@ void ferrite_qsa_index_qnorm_rope_bf16(
     float eps
 ) {
     const uint32_t tok = blockIdx.x;
-    const uint32_t head = blockIdx.y;
+    const uint32_t head = ferrite_block_y();
     const uint32_t lane = threadIdx.x; // 0..31, owns dims [lane*4 .. lane*4+3]
     const uint32_t pos = __builtin_amdgcn_readfirstlane(positions[tok]);
 
@@ -562,7 +562,7 @@ void ferrite_qsa_score_pages_bf16(
     float* __restrict__ scores_f32,           // [T, max_pages]
     uint32_t max_pages
 ) {
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t pos = __builtin_amdgcn_readfirstlane(positions[tok]);
     const uint32_t n_complete = (pos + 1u) >> 2;
     const uint32_t b0 = blockIdx.x * 32u;
@@ -644,7 +644,7 @@ void ferrite_qsa_score_pages_bf16_wmma(
     const uint32_t wave = threadIdx.x >> 5;   // 0..3
     const uint32_t col = lane & 15u;          // query index in 16-row tile (B axis)
     const uint32_t half = lane >> 4;          // 0 or 1 (8 blocks / 8 K dims per half)
-    const uint32_t m0 = blockIdx.y * 16u;
+    const uint32_t m0 = ferrite_block_y() * 16u;
     if (m0 >= t_total) return;
 
     const uint32_t wb0 = (blockIdx.x * 4u + wave) * tpw * 16u;
@@ -1528,7 +1528,7 @@ void ferrite_w83_qsa_select_top512_local(
 ) {
     if (n_chunks == 0u) return;
     const uint32_t chunk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     if (chunk >= n_chunks) return;
 
@@ -1975,7 +1975,7 @@ void ferrite_w92_qsa_select_chunk_top512(
     uint32_t n_keep
 ) {
     const uint32_t chunk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     if (tok >= seq_t || n_chunks == 0u || chunk >= n_chunks || n_keep == 0u) return;
 
@@ -2751,7 +2751,7 @@ void ferrite_w92_qsa_score_pages_bf16_wmma_lds_q(
     const uint32_t wave = tid >> 5;           // 0..3
     const uint32_t col = lane & 15u;          // 0..15
     const uint32_t half = lane >> 4;          // 0..1
-    const uint32_t m0 = blockIdx.y * 16u;
+    const uint32_t m0 = ferrite_block_y() * 16u;
     if (m0 >= t_total) return;
 
     const uint32_t row = m0 + col;
@@ -2873,7 +2873,7 @@ void ferrite_w92_qsa_score_pages_bf16_wmma_m64(
     const uint32_t wave = tid >> 5;           // 0..3 (M-tile 0..3 -> 64 query rows)
     const uint32_t col = lane & 15u;
     const uint32_t half = lane >> 4;
-    const uint32_t cta_m0 = blockIdx.y * 64u;
+    const uint32_t cta_m0 = ferrite_block_y() * 64u;
     if (cta_m0 >= t_total) return;
 
     const uint32_t row = cta_m0 + wave * 16u + col;
@@ -3075,7 +3075,7 @@ void ferrite_w97_qsa_index_bkey_update_paged_bf16(
     const uint32_t d = threadIdx.x; // 0..127
     const uint32_t wave = d >> 5;   // 0..3
     const uint32_t lane = d & 31u;
-    const uint32_t batch_idx = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t batch_idx = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     const uint32_t slot = __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, batch_idx));
     const uint64_t tok_base = static_cast<uint64_t>(batch_idx) * n_tokens_per_seq;
     const uint16_t* __restrict__ qk_s = qk_bf16 + tok_base * kQsaIdxQkWidth;
@@ -3181,7 +3181,7 @@ void ferrite_w97_qsa_score_pages_paged_bf16_wmma(
     const uint32_t wave = threadIdx.x >> 5;   // 0..3
     const uint32_t col = lane & 15u;          // 0..15
     const uint32_t half = lane >> 4;          // 0..1
-    const uint32_t m0 = blockIdx.y * 16u;
+    const uint32_t m0 = ferrite_block_y() * 16u;
     if (tok_per_seq == 0u || m0 >= tok_per_seq) return;
 
     const uint32_t batch_idx = __builtin_amdgcn_readfirstlane(blockIdx.z);
@@ -3294,7 +3294,7 @@ void ferrite_w97_qsa_score_pages_paged_bf16_wmma_lds_q(
     const uint32_t wave = tid >> 5;           // 0..3
     const uint32_t col = lane & 15u;          // 0..15
     const uint32_t half = lane >> 4;          // 0..1
-    const uint32_t m0 = blockIdx.y * 16u;
+    const uint32_t m0 = ferrite_block_y() * 16u;
     if (tok_per_seq == 0u || m0 >= tok_per_seq) return;
 
     const uint32_t batch_idx = __builtin_amdgcn_readfirstlane(blockIdx.z);
@@ -3425,7 +3425,7 @@ void ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64(
     const uint32_t wave = tid >> 5;           // 0..3
     const uint32_t col = lane & 15u;
     const uint32_t half = lane >> 4;
-    const uint32_t cta_m0 = blockIdx.y * 64u;
+    const uint32_t cta_m0 = ferrite_block_y() * 64u;
     if (cta_m0 >= t_total) return;
 
     const uint32_t slot = __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, 0u));

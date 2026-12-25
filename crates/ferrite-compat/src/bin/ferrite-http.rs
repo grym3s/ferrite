@@ -165,12 +165,13 @@ fn main() {
     }
 
     eprintln!(
-        "ferrite-http: listening on {} (ipc {}, model {}, aliases {}, tokenizer {})",
+        "ferrite-http: listening on {} (ipc {}, model {}, aliases {}, tokenizer {}, max_conns {})",
         args.listen,
         args.socket,
         args.model_name,
         args.model_aliases.join(","),
-        if args.model_rad.is_some() { "rad-bpe" } else { "byte-fallback" }
+        if args.model_rad.is_some() { "rad-bpe" } else { "byte-fallback" },
+        openai::max_http_conns()
     );
     while !STOPPING.load(Ordering::Relaxed) {
         std::thread::sleep(std::time::Duration::from_millis(100));

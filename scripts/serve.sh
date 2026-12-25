@@ -24,7 +24,7 @@
 #   FERRITE_ADAPTIVE_DRAFT=1    Adaptive DFlash2 draft depth
 #   FERRITE_ADAPTIVE_HOLD=4     Adaptive draft depth hold window
 #   FERRITE_DF_DRAFT_VOCAB=1    Reduced DFlash2 draft vocabulary
-#   FERRITE_MID_CKPT_STEP=2048  Tiered mid-prefill checkpoint interval (tokens)
+#   FERRITE_MID_CKPT_STEP=4096  Tiered mid-prefill checkpoint interval (tokens)
 #   FERRITE_PREFILL_CHUNK=2048  Prefill chunk width (tokens)
 #   FERRITE_WIDE_HIP_GRAPH=1    Enable HIP graph capture for wide prefill chunks
 #   FERRITE_QSA_SPLITKV4=1      Split-KV QSA attention for long context
@@ -95,7 +95,7 @@ export FERRITE_DF_FORK_JOIN="${FERRITE_DF_FORK_JOIN:-0}"
 export FERRITE_QSA_SPLITKV4="${FERRITE_QSA_SPLITKV4:-1}"
 export FERRITE_WIDE_HIP_GRAPH="${FERRITE_WIDE_HIP_GRAPH:-1}"
 export FERRITE_PREFILL_CHUNK="${FERRITE_PREFILL_CHUNK:-2048}"
-export FERRITE_MID_CKPT_STEP="${FERRITE_MID_CKPT_STEP:-2048}"
+export FERRITE_MID_CKPT_STEP="${FERRITE_MID_CKPT_STEP:-4096}"
 
 # Auto-detect ROCm if ROCM_PATH is not explicitly set
 if [[ -z "${ROCM_PATH:-}" ]]; then
@@ -122,28 +122,108 @@ fi
 
 FERRITED_PID=""
 FERRITE_HTTP_PID=""
+FERRITED_STARTED=0
+STOPPING=0
+
+is_proc_alive() {
+    local pid="$1"
+    kill -0 "${pid}" 2>/dev/null || return 1
+    if [[ -r "/proc/${pid}/stat" ]]; then
+        local stat_line state
+        stat_line="$(<"/proc/${pid}/stat")" || return 1
+        state="${stat_line##*) }"
+        state="${state%% *}"
+        [[ "${state}" != "Z" ]] || return 1
+    fi
+    return 0
+}
+
+on_stop_signal() {
+    STOPPING=1
+    exit 0
+}
 
 cleanup() {
     local code=$?
     trap - EXIT INT TERM
-    if [[ -n "${FERRITE_HTTP_PID}" ]] && kill -0 "${FERRITE_HTTP_PID}" 2>/dev/null; then
+
+    local pids=()
+    if [[ -n "${FERRITE_HTTP_PID}" ]] && is_proc_alive "${FERRITE_HTTP_PID}"; then
         kill -TERM "${FERRITE_HTTP_PID}" 2>/dev/null || true
+        pids+=("${FERRITE_HTTP_PID}")
     fi
-    if [[ -n "${FERRITED_PID}" ]] && kill -0 "${FERRITED_PID}" 2>/dev/null; then
+    if [[ -n "${FERRITED_PID}" ]] && is_proc_alive "${FERRITED_PID}"; then
         kill -TERM "${FERRITED_PID}" 2>/dev/null || true
+        pids+=("${FERRITED_PID}")
     fi
+
+    if (( ${#pids[@]} > 0 )); then
+        local stop_deadline=$((SECONDS + 15))
+        while :; do
+            local alive=0
+            local pid
+            for pid in "${pids[@]}"; do
+                if is_proc_alive "${pid}"; then
+                    alive=1
+                    break
+                fi
+            done
+            if (( alive == 0 )) || (( SECONDS >= stop_deadline )); then
+                break
+            fi
+            sleep 0.25
+        done
+        local pid
+        for pid in "${pids[@]}"; do
+            if is_proc_alive "${pid}"; then
+                kill -KILL "${pid}" 2>/dev/null || true
+            fi
+        done
+    fi
+
     if [[ -n "${FERRITE_HTTP_PID}" ]]; then
         wait "${FERRITE_HTTP_PID}" 2>/dev/null || true
     fi
     if [[ -n "${FERRITED_PID}" ]]; then
         wait "${FERRITED_PID}" 2>/dev/null || true
     fi
-    rm -f "${FERRITE_SOCKET}"
+
+    if [[ "${FERRITED_STARTED}" == "1" ]]; then
+        rm -f "${FERRITE_SOCKET}"
+    fi
+
+    if [[ "${STOPPING}" == "1" ]]; then
+        exit 0
+    fi
     exit "${code}"
 }
-trap cleanup EXIT INT TERM
+trap on_stop_signal INT TERM
+trap cleanup EXIT
 
-rm -f "${FERRITE_SOCKET}"
+# Wait up to 30s for ROCm KFD and DRM render nodes (prevents cold-boot hipGetDeviceCount code 100 race)
+gpu_deadline=$((SECONDS + 30))
+while ! { [ -r /dev/kfd ] && ls /dev/dri/renderD* >/dev/null 2>&1; }; do
+    if (( SECONDS >= gpu_deadline )); then
+        echo "error: timed out after 30s waiting for /dev/kfd and /dev/dri/renderD*" >&2
+        exit 1
+    fi
+    sleep 0.5
+done
+
+PRE_SOCK_ID=""
+if [[ -e "${FERRITE_SOCKET}" || -L "${FERRITE_SOCKET}" ]]; then
+    PRE_SOCK_ID="$(stat -c '%i:%z' "${FERRITE_SOCKET}" 2>/dev/null || true)"
+fi
+
+is_socket_ready() {
+    [[ -S "${FERRITE_SOCKET}" ]] || return 1
+    if [[ -n "${PRE_SOCK_ID}" ]]; then
+        local cur_id
+        cur_id="$(stat -c '%i:%z' "${FERRITE_SOCKET}" 2>/dev/null || true)"
+        [[ -n "${cur_id}" && "${cur_id}" != "${PRE_SOCK_ID}" ]]
+    fi
+}
+
 echo "Starting ferrited (--live-gpu) on socket ${FERRITE_SOCKET}..."
 "${FERRITED_BIN}" \
     --socket "${FERRITE_SOCKET}" \
@@ -153,8 +233,8 @@ FERRITED_PID=$!
 
 WAIT_SECS="${FERRITE_WAIT_SECS:-180}"
 deadline=$((SECONDS + WAIT_SECS))
-while [[ ! -S "${FERRITE_SOCKET}" ]]; do
-    if ! kill -0 "${FERRITED_PID}" 2>/dev/null; then
+while ! is_socket_ready; do
+    if ! is_proc_alive "${FERRITED_PID}"; then
         wait "${FERRITED_PID}" || true
         echo "error: ferrited exited before creating UDS socket ${FERRITE_SOCKET}" >&2
         exit 1
@@ -165,6 +245,7 @@ while [[ ! -S "${FERRITE_SOCKET}" ]]; do
     fi
     sleep 0.25
 done
+FERRITED_STARTED=1
 
 HTTP_ARGS=(
     --socket "${FERRITE_SOCKET}"

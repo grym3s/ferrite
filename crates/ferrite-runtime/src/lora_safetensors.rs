@@ -120,13 +120,16 @@ impl SafetensorsFile {
             return Err(bad("file shorter than the 8-byte header length".into()));
         }
         let header_len = u64::from_le_bytes(bytes[0..8].try_into().unwrap()) as usize;
-        if header_len == 0 || 8 + header_len > bytes.len() {
-            return Err(bad(format!(
-                "header length {header_len} out of bounds (file {} B)",
-                bytes.len()
-            )));
-        }
-        let header_json = std::str::from_utf8(&bytes[8..8 + header_len])
+        let header_end = match header_len.checked_add(8) {
+            Some(end) if header_len > 0 && end <= bytes.len() => end,
+            _ => {
+                return Err(bad(format!(
+                    "header length {header_len} out of bounds (file {} B)",
+                    bytes.len()
+                )));
+            }
+        };
+        let header_json = std::str::from_utf8(&bytes[8..header_end])
             .map_err(|e| bad(format!("header is not UTF-8: {e}")))?;
         let header: serde_json::Value = serde_json::from_str(header_json)
             .map_err(|e| bad(format!("header JSON parse failed: {e}")))?;
@@ -134,7 +137,7 @@ impl SafetensorsFile {
             .as_object()
             .ok_or_else(|| bad("header JSON is not an object".into()))?;
 
-        let data = &bytes[8 + header_len..];
+        let data = &bytes[header_end..];
         let mut tensors = BTreeMap::new();
         let mut metadata = BTreeMap::new();
 
@@ -183,7 +186,11 @@ impl SafetensorsFile {
                 .ok_or_else(|| bad(format!("tensor {key} has no data_offsets pair")))?;
             let start = offs_v[0].as_u64().unwrap_or(u64::MAX) as usize;
             let end = offs_v[1].as_u64().unwrap_or(u64::MAX) as usize;
-            if end < start || 8 + header_len + end > bytes.len() {
+            if end < start
+                || header_end
+                    .checked_add(end)
+                    .map_or(true, |total| total > bytes.len())
+            {
                 return Err(bad(format!(
                     "tensor {key}: data_offsets [{start}, {end}) out of bounds"
                 )));

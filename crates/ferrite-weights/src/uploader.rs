@@ -25,7 +25,9 @@ use crate::rad::{
     RadFileEntry, RadFilePlane, encoding_scheme, plane_role,
 };
 use crate::relayout::decode_bf16_to_f32;
-use crate::relayout_gpu::{DevicePlaneLayout, U4_CODES_PER_WORD, compute_plane_offsets};
+#[cfg(not(target_endian = "little"))]
+use crate::relayout_gpu::U4_CODES_PER_WORD;
+use crate::relayout_gpu::{DevicePlaneLayout, compute_plane_offsets};
 
 /// VRAM placement granularity, matching the container's `RAD_ALIGN_SUB`.
 pub const VRAM_ALIGN: u64 = 256;
@@ -470,10 +472,25 @@ pub fn prepare_tensor_for_device(
             // stream `pack_trellis_u4_words` produces (4-byte words,
             // zero-padded tail). Written straight into the reused staging
             // buffer: no per-tensor temporary.
-            for part in codes.chunks(U4_CODES_PER_WORD / 2) {
-                let mut chunk = [0u8; 4];
-                chunk[..part.len()].copy_from_slice(part);
-                staging_buf.extend_from_slice(&chunk);
+            staging_buf.reserve(codes.len().next_multiple_of(4));
+            #[cfg(target_endian = "little")]
+            {
+                let full_len = codes.len() & !3usize;
+                staging_buf.extend_from_slice(&codes[..full_len]);
+                let tail = &codes[full_len..];
+                if !tail.is_empty() {
+                    let mut pad = [0u8; 4];
+                    pad[..tail.len()].copy_from_slice(tail);
+                    staging_buf.extend_from_slice(&pad);
+                }
+            }
+            #[cfg(not(target_endian = "little"))]
+            {
+                for part in codes.chunks(U4_CODES_PER_WORD / 2) {
+                    let mut chunk = [0u8; 4];
+                    chunk[..part.len()].copy_from_slice(part);
+                    staging_buf.extend_from_slice(&chunk);
+                }
             }
             // Wave 18: the device stream is exactly [codes][scale] — the
             // scale plane (one f32 per row on the live container) rides
@@ -1387,12 +1404,30 @@ pub(crate) mod tests {
             vram_placements,
             "every VRAM tensor lands in exactly one bucket"
         );
-        // Live IQ4R-V4-DFlash2 census (Wave 24A, verified 2026-12-16):
-        // ALL 20,520 trellis entries are VramResident — 10,240 gate_up +
-        // 10,240 down experts (both `trellis` u4, PackTrellisU4Words) + 40
-        // non-expert u5 trellis — and the container carries ZERO literal
-        // w4nl entries; 840 raw plain/affine entries fill the rest.
-        assert_eq!(summary.trellis_tensors, 20_520, "every trellis entry packs as trellis words");
+        // Live census (Wave 24A):
+        // 20,480 routed experts (10,240 gate_up + 10,240 down, both `trellis`
+        // u4, PackTrellisU4Words) + 0 or 40 `TrellisU5` trunk entries (40 on
+        // legacy containers, 0 when the trunk is `AffineI8Bf16`), and ZERO
+        // literal w4nl entries.
+        let trellis_u5_count = plan
+            .placements
+            .iter()
+            .filter(|p| p.tier == MappingTier::VramResident)
+            .filter(|p| {
+                compute_plane_offsets(&rad, p)
+                    .map(|l| l.encoding_kind == crate::relayout_gpu::EncodingKind::TrellisU5)
+                    .unwrap_or(false)
+            })
+            .count();
+        assert!(
+            trellis_u5_count == 40 || trellis_u5_count == 0,
+            "expected 40 TrellisU5 (legacy trunk) or 0 (AffineI8Bf16 trunk), got {trellis_u5_count}"
+        );
+        assert_eq!(
+            summary.trellis_tensors,
+            20_480 + trellis_u5_count,
+            "every trellis entry (20,480 routed experts + {trellis_u5_count} TrellisU5 trunk) packs as trellis words"
+        );
         assert_eq!(summary.w4nl_tensors, 0, "no literal w4nl scheme in the live container");
         assert!(summary.total_device_bytes > 0);
 
@@ -1623,12 +1658,36 @@ pub(crate) mod tests {
                 _ => assert_eq!(tp.transform, UploadTransform::RawPassthrough, "{}", p.name),
             }
         }
-        assert_eq!(vram, 21_360, "VramResident census (21,685 dir - 1 PLE - 324 MTP)");
-        // Wave 24A: 840 raw + 20,520 trellis (10,240 gate_up + 10,240 down +
-        // 40 u5) + 0 w4nl — the live container has no literal w4nl scheme.
-        assert_eq!(transform_counts, [840, 20_520, 0]);
+        let n_layers = rad.meta_int("n_layers").unwrap_or(40) as i32;
+        let dir_count = rad.header().dir_count as usize;
+        let (mut ple_count, mut vision_count, mut mtp_count) = (0usize, 0usize, 0usize);
+        for i in 0..dir_count {
+            let e = rad.entry_raw(i);
+            let name = rad.get_str(e.name);
+            match rad.classify_tier(name, e.layer, n_layers) {
+                MappingTier::CpuMmapOnly => ple_count += 1,
+                MappingTier::VisionMmap => vision_count += 1,
+                MappingTier::SkippedMtpUnderDflash2 => mtp_count += 1,
+                MappingTier::VramResident => {}
+            }
+        }
+        assert_eq!(
+            vram,
+            dir_count - ple_count - mtp_count - vision_count,
+            "VramResident census ({dir_count} dir - {ple_count} PLE - {mtp_count} MTP - {vision_count} VisionMmap)"
+        );
+        let trellis_u5_count = counts
+            .get(&crate::relayout_gpu::EncodingKind::TrellisU5)
+            .copied()
+            .unwrap_or(0);
+        assert!(
+            trellis_u5_count == 40 || trellis_u5_count == 0,
+            "expected 40 TrellisU5 (legacy trunk) or 0 (AffineI8Bf16 trunk), got {trellis_u5_count}"
+        );
+        let expected_trellis = 20_480 + trellis_u5_count;
+        let expected_raw = vram - expected_trellis;
+        assert_eq!(transform_counts, [expected_raw, expected_trellis, 0]);
         assert_eq!(counts.get(&crate::relayout_gpu::EncodingKind::TrellisU4).copied().unwrap_or(0), 20_480);
-        assert_eq!(counts.get(&crate::relayout_gpu::EncodingKind::TrellisU5).copied().unwrap_or(0), 40);
         assert_eq!(counts.get(&crate::relayout_gpu::EncodingKind::W4Nl64A8H).copied().unwrap_or(0), 0);
         // The 64 MiB pinned-staging DMA ring cap held for every chunk of every
         // tensor (token_embd.weight alone streams as 16 chunks).

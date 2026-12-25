@@ -3,6 +3,15 @@
 #include <hip/hip_bfloat16.h>
 #include <stdint.h>
 
+// Mask blockIdx.y (ttmp7[15:0]) to guard against upper-bit garbage under gfx1201 CWSR preemption.
+// Keep the value opaque across an empty asm barrier so LLVM emits s_and_b32 ..., 0xffff natively
+// with full SCC liveness tracking (never clobbering SCC silently between s_cmp and s_cbranch).
+__device__ __forceinline__ uint32_t ferrite_block_y() {
+    uint32_t y = static_cast<uint32_t>(blockIdx.y);
+    asm("" : "+s"(y));
+    return y & 0xffffu;
+}
+
 // Exact 64-byte match with Rust `ferrite_hal::arena::StepControlSlot`.
 struct alignas(64) StepControlSlot {
     uint32_t step_index;

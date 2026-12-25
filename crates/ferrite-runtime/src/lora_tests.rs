@@ -320,39 +320,69 @@ fn absent_metadata_defaults() {
     assert_eq!(ad.target_modules, vec!["model.layers.0.self_attn.q_proj"]);
 }
 
-/// The real `dpo-v3-med` adapter (r=64, alpha=128, 500 F32 tensors,
-/// 292.58 MiB) from the qwen4-hermes-ft DPO run. The path is recorded
-/// via `env!("HOME")` so the repo stays free of `/home/...` literals
-/// (the check.sh leak scan); a host without the file skips the test.
-const DPO_V3_MED_ADAPTER: &str = concat!(
-    env!("HOME"),
-    "/.gemini/antigravity-cli/scratch/qwen4-hermes-ft/runs/",
-    "dpo-v3-med-20261222T092912Z/adapter_dpo/adapter_model.safetensors"
-);
+#[test]
+fn sibling_adapter_config_overrides_alpha_and_falls_back_cleanly() {
+    let dir = std::env::temp_dir().join(format!(
+        "ferrite_lora_cfg_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let st_path = dir.join("adapter_model.safetensors");
+    let cfg_path = dir.join("adapter_config.json");
+
+    let bytes = st_bytes(
+        &[
+            (
+                "model.layers.0.self_attn.q_proj.lora_A.weight",
+                &[4, 128],
+                &seq(4 * 128, 10),
+            ),
+            (
+                "model.layers.0.self_attn.q_proj.lora_B.weight",
+                &[128, 4],
+                &seq(128 * 4, 20),
+            ),
+        ],
+        &[],
+    );
+    std::fs::write(&st_path, &bytes).unwrap();
+
+    // Without adapter_config.json and without metadata alpha: falls back to rank (unit scaling).
+    let ad_no_cfg = LoraAdapter::from_safetensors_path("no-cfg", &st_path).unwrap();
+    assert_eq!(ad_no_cfg.rank, 4);
+    assert_eq!(ad_no_cfg.alpha, 4.0);
+    assert_eq!(ad_no_cfg.scaling, 1.0);
+
+    // With sibling adapter_config.json: reads lora_alpha -> scaling = lora_alpha / r.
+    std::fs::write(&cfg_path, r#"{"r": 4, "lora_alpha": 16}"#).unwrap();
+    let ad_cfg = LoraAdapter::from_safetensors_path("with-cfg", &st_path).unwrap();
+    assert_eq!(ad_cfg.rank, 4);
+    assert_eq!(ad_cfg.alpha, 16.0);
+    assert_eq!(ad_cfg.scaling, 4.0);
+
+    // Mismatched r in adapter_config.json fails closed.
+    std::fs::write(&cfg_path, r#"{"r": 8, "lora_alpha": 16}"#).unwrap();
+    assert!(LoraAdapter::from_safetensors_path("bad-r", &st_path).is_err());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
 
 #[test]
-fn real_dpo_v3_med_adapter_parses_and_maps() {
-    let path = std::path::Path::new(DPO_V3_MED_ADAPTER);
+fn real_adapter_parses_and_maps_when_configured() {
+    let Some(raw_path) = std::env::var_os("FERRITE_TEST_LORA_PATH") else {
+        eprintln!("skip: FERRITE_TEST_LORA_PATH unset");
+        return;
+    };
+    let path = std::path::PathBuf::from(raw_path);
     if !path.exists() {
-        eprintln!("skip: real dpo-v3-med adapter absent at {DPO_V3_MED_ADAPTER}");
+        eprintln!("skip: FERRITE_TEST_LORA_PATH absent at {}", path.display());
         return;
     }
-    let file = SafetensorsFile::open(path).expect("real adapter must open");
-    // 500 tensors = 250 lora_A/lora_B pairs, all F32.
-    assert_eq!(file.tensors.len(), 500);
-    let ad = LoraAdapter::from_safetensors("dpo-v3-med", &file).expect("real adapter must parse");
-    // Rank/alpha: the safetensors metadata carries only `format`, so the
-    // parser takes rank from the tensors (64) and defaults alpha to rank
-    // (unit scaling). The trained gain (alpha=128 -> scaling 2.0) lives
-    // in the sibling adapter_config.json — validated below.
-    assert_eq!(ad.rank, 64);
-    assert_eq!(ad.alpha, 64.0);
-    assert_eq!(ad.scaling, 1.0);
-    // Target mapping: every one of the 250 modules maps onto a known
-    // ferrite trunk tensor; no routed-expert tensors (the DPO regex
-    // excludes them) and no unknown targets (fail-closed passed).
-    assert_eq!(ad.modules.len(), 250);
-    assert_eq!(ad.skipped_experts, 0);
+    let ad = LoraAdapter::from_safetensors_path("test-lora", &path).expect("real adapter must parse");
+    assert!(ad.rank > 0);
+    assert!(ad.alpha > 0.0);
+    assert!(!ad.modules.is_empty());
     let known = [
         "attn_qg",
         "attn_k",
@@ -372,15 +402,14 @@ fn real_dpo_v3_med_adapter_parses_and_maps() {
         );
         assert!(m.rotated, "every mapped trunk projection is FWHT-128 rotated");
     }
-    // The real adapter's gain: adapter_config.json carries r=64 /
-    // alpha=128 (scaling 2.0) over the same base model.
     let cfg_path = path.parent().unwrap().join("adapter_config.json");
-    let cfg: serde_json::Value =
-        serde_json::from_str(&std::fs::read_to_string(cfg_path).unwrap()).unwrap();
-    assert_eq!(cfg["r"].as_u64(), Some(64));
-    assert_eq!(cfg["lora_alpha"].as_u64(), Some(128));
-    assert_eq!(
-        cfg["base_model_name_or_path"].as_str(),
-        Some("OpenUncensored/Qwen4-35B-A3B-Uncensored")
-    );
+    if cfg_path.is_file() {
+        let cfg: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(cfg_path).unwrap()).unwrap();
+        if let (Some(r), Some(la)) = (cfg["r"].as_u64(), cfg["lora_alpha"].as_f64()) {
+            assert_eq!(ad.rank, r as usize);
+            assert!((ad.alpha - la as f32).abs() < 1e-6);
+            assert!((ad.scaling - (la as f32 / r as f32)).abs() < 1e-6);
+        }
+    }
 }

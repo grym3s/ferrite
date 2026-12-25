@@ -98,7 +98,7 @@ void ferrite_hc_write_residual(
     uint32_t hidden_dim
 ) {
     const uint32_t blk = blockIdx.x;        // 0..15
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
 
     const float b0 = ferrite_readfirstlane_f32(hc_beta[0]);
@@ -140,7 +140,7 @@ void ferrite_hc_write_residual_f32(
     uint32_t hidden_dim
 ) {
     const uint32_t blk = blockIdx.x;        // 0..hidden_dim/128-1
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
 
     const float b0 = ferrite_readfirstlane_f32(hc_beta[0]);
@@ -252,7 +252,7 @@ void ferrite_hc_grouped_rmsnorm_f32(
     uint32_t hn                            // 8192: hc * n
 ) {
     const uint32_t c = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -318,7 +318,7 @@ void ferrite_hc_down_inj_fp8(
     uint32_t hc                             // 4
 ) {
     const uint32_t grp = blockIdx.x;          // 0..32: eight wave slots each
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -439,7 +439,7 @@ void ferrite_hc_down_inj_fp8_batched(
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t slot = grp * 8u + wave;    // 0..263: one row per wave
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
 
     __shared__ __align__(16) uint16_t sN[8192];    // 16 KiB
@@ -606,7 +606,7 @@ void ferrite_hc_up_mix_quant_i8(
     uint32_t lr                             // 256
 ) {
     const uint32_t blk = blockIdx.x;        // 0..15: the 128-channel block
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;         // 0..15: eight channels each
     const uint32_t lane = tid & 31u;
@@ -709,7 +709,7 @@ __device__ __forceinline__ void ferrite_w43a_up_mix_hp_body(
     const uint32_t blk = blockIdx.x;       // 0..15: the 128-channel block
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
-    const uint32_t t0 = blockIdx.y * kTT;
+    const uint32_t t0 = ferrite_block_y() * kTT;
     const uint32_t t_cnt = min(kTT, t_total - t0);
 
     __shared__ float sZ[256];   // 1 KiB per-token z plane
@@ -892,7 +892,7 @@ void ferrite_hc_down_up_fused_fp8_i8(
     uint32_t n                              // 2048
 ) {
     const uint32_t tok = blockIdx.x;
-    const uint32_t grp = blockIdx.y;          // 0..32 down groups; 33..48 up blocks
+    const uint32_t grp = ferrite_block_y();          // 0..32 down groups; 33..48 up blocks
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;           // 0..15
     const uint32_t lane = tid & 31u;
@@ -1115,7 +1115,7 @@ void ferrite_hc_write_residual_tok(
     uint32_t hidden_dim
 ) {
     const uint32_t blk = blockIdx.x;        // 0..15
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
 
     const float g0 = ferrite_readfirstlane_f32(inj_f32[static_cast<uint64_t>(tok) * 4u + 0u]);
@@ -1157,7 +1157,7 @@ void ferrite_hc_write_residual_f32_tok(
     uint32_t hidden_dim
 ) {
     const uint32_t blk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
 
     const float g0 = ferrite_readfirstlane_f32(inj_f32[static_cast<uint64_t>(tok) * 4u + 0u]);
@@ -1231,7 +1231,7 @@ __device__ __forceinline__ void ferrite_w43a_down_inj_hp_body(
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
     const uint32_t slot = blockIdx.x * RPB + wave; // 0..263: one row per wave
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
 
     __shared__ __align__(16) uint16_t sN[8192]; // 16 KiB (the single twin's plane)
@@ -1447,7 +1447,7 @@ void ferrite_w46b_down_inj_splitk2(
     const uint32_t lane = tid & 31u;
     const uint32_t slot = (blockIdx.x * 8u + wave) >> 1u; // 0..263
     const uint32_t half = wave & 1u;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
 
     __shared__ __align__(16) uint16_t sN[8192];    // 16 KiB (the single's plane)
     __shared__ float sRed[8];                      // 4 rows x 2 halves
@@ -1561,7 +1561,7 @@ void ferrite_w46b_up_mix_pair2(
     uint32_t lr                             // 256
 ) {
     const uint32_t blk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
 
     __shared__ float sZ[256];               // 1 KiB
@@ -1682,7 +1682,7 @@ void ferrite_hc_down_up_fused_l2_fp8_i8(
     uint32_t n                              // 2048
 ) {
     const uint32_t tok = blockIdx.x;
-    const uint32_t grp = blockIdx.y;          // 0..32 down groups; 33..48 up blocks
+    const uint32_t grp = ferrite_block_y();          // 0..32 down groups; 33..48 up blocks
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;           // 0..15
     const uint32_t lane = tid & 31u;
@@ -2062,7 +2062,7 @@ void ferrite_hc_down_inj_fp8_wmma(
 ) {
     const uint32_t nt = blockIdx.x;           // 0..16: one 16-row N tile
     const uint32_t n0 = nt * 16u;             // 0..256
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     if (t0 >= t_total) return;
     if (n0 >= lr && (w_inj == nullptr || out_inj == nullptr)) return;
     const uint32_t t_cnt = min(16u, t_total - t0);
@@ -2197,7 +2197,7 @@ void ferrite_w81_hc_down_inj_fp8_wmma_t32(
 ) {
     const uint32_t nt = blockIdx.x;           // 0..16: one 16-row N tile
     const uint32_t n0 = nt * 16u;             // 0..256
-    const uint32_t t0 = blockIdx.y * 32u;
+    const uint32_t t0 = ferrite_block_y() * 32u;
     if (t0 >= t_total) return;
     if (n0 >= lr && (w_inj == nullptr || out_inj == nullptr)) return;
     const uint32_t t_cnt0 = min(16u, t_total - t0);
@@ -2362,7 +2362,7 @@ void ferrite_w81_hc_down_inj_fp8_wmma_lds(
     uint32_t t_total
 ) {
     const uint32_t n0 = blockIdx.x * 64u;   // 0, 64, 128, 192 (< lr), or 256 (w_inj)
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     if (t0 >= t_total) return;
     if (n0 >= lr && (w_inj == nullptr || out_inj == nullptr || hc == 0u)) return;
 
@@ -2583,7 +2583,7 @@ void ferrite_w83_hc_down_inj_fp8_wmma_t64(
     uint32_t t_total
 ) {
     const uint32_t n0 = blockIdx.x * 64u;   // 0, 64, 128, 192 (< lr), or 256 (w_inj)
-    const uint32_t t0 = blockIdx.y * 64u;
+    const uint32_t t0 = ferrite_block_y() * 64u;
     if (t0 >= t_total) return;
     if (n0 >= lr && (w_inj == nullptr || out_inj == nullptr || hc == 0u)) return;
 
@@ -2857,7 +2857,7 @@ void ferrite_hc_up_mix_quant_i8_wmma(
     uint32_t t_total
 ) {
     const uint32_t blk = blockIdx.x;        // 0..15: the 128-channel block
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     if (t0 >= t_total) return;
     const uint32_t t_cnt = min(16u, t_total - t0);
     const uint32_t tid = threadIdx.x;
@@ -3017,7 +3017,7 @@ void ferrite_w81_hc_up_mix_quant_i8_wmma_t32(
     uint32_t t_total
 ) {
     const uint32_t blk = blockIdx.x;        // 0..15: the 128-channel block
-    const uint32_t t0 = blockIdx.y * 32u;
+    const uint32_t t0 = ferrite_block_y() * 32u;
     if (t0 >= t_total) return;
     const uint32_t t_cnt = min(32u, t_total - t0);
     const uint32_t t_cnt0 = min(16u, t_cnt);
@@ -3208,7 +3208,7 @@ void ferrite_w83_hc_up_mix_quant_i8_wmma_t64(
     uint32_t t_total
 ) {
     const uint32_t blk = blockIdx.x;        // 0..15: the 128-channel block
-    const uint32_t t0 = blockIdx.y * 64u;
+    const uint32_t t0 = ferrite_block_y() * 64u;
     if (t0 >= t_total) return;
     const uint32_t t_cnt = min(64u, t_total - t0);
     const uint32_t t_cnt0 = min(16u, t_cnt);
@@ -3510,7 +3510,7 @@ void ferrite_w56_hc_read_fused(
     uint32_t hc,                            // 4
     uint32_t t_total
 ) {
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;           // 0..7
@@ -3613,7 +3613,7 @@ void ferrite_w56_hc_read_fused(
         __syncthreads();
         __threadfence();
         if (tid == 0u) {
-            atomicAdd(&barrier[blockIdx.y * 2u], 1u);
+            atomicAdd(&barrier[ferrite_block_y() * 2u], 1u);
         }
         return;
     }
@@ -3621,7 +3621,7 @@ void ferrite_w56_hc_read_fused(
     // ================= B half: up_mix_quant_i8_wmma =======================
     const uint32_t blk = blockIdx.x - 17u;    // 0..15: the 128-channel block
     if (tid == 0u) {
-        while (atomicAdd(&barrier[blockIdx.y * 2u], 0u) < 17u) {
+        while (atomicAdd(&barrier[ferrite_block_y() * 2u], 0u) < 17u) {
             __builtin_amdgcn_s_sleep(2);
         }
         __threadfence();
@@ -3737,10 +3737,10 @@ void ferrite_w56_hc_read_fused(
     __syncthreads();
     __threadfence();
     if (tid == 0u) {
-        const unsigned d = atomicAdd(&barrier[blockIdx.y * 2u + 1u], 1u);
+        const unsigned d = atomicAdd(&barrier[ferrite_block_y() * 2u + 1u], 1u);
         if (d + 1u == 16u) {
-            __hip_atomic_store(&barrier[blockIdx.y * 2u], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_store(&barrier[blockIdx.y * 2u + 1u], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&barrier[ferrite_block_y() * 2u], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&barrier[ferrite_block_y() * 2u + 1u], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }
@@ -3771,7 +3771,7 @@ void ferrite_w63c_hc_fused_pre(
     uint32_t hc,
     uint32_t t_total
 ) {
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
@@ -3871,14 +3871,14 @@ void ferrite_w63c_hc_fused_pre(
         }
         __threadfence();
         if (tid == 0u) {
-            atomicAdd(&barrier[blockIdx.y * 2u], 1u);
+            atomicAdd(&barrier[ferrite_block_y() * 2u], 1u);
         }
         return;
     }
 
     const uint32_t blk = blockIdx.x - 17u;
     if (tid == 0u) {
-        while (atomicAdd(&barrier[blockIdx.y * 2u], 0u) < 17u) { }
+        while (atomicAdd(&barrier[ferrite_block_y() * 2u], 0u) < 17u) { }
         __threadfence();
     }
     __syncthreads();
@@ -3989,10 +3989,10 @@ void ferrite_w63c_hc_fused_pre(
 
     __threadfence();
     if (tid == 0u) {
-        const unsigned d = atomicAdd(&barrier[blockIdx.y * 2u + 1u], 1u);
+        const unsigned d = atomicAdd(&barrier[ferrite_block_y() * 2u + 1u], 1u);
         if (d + 1u == 16u) {
-            __hip_atomic_store(&barrier[blockIdx.y * 2u], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_store(&barrier[blockIdx.y * 2u + 1u], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&barrier[ferrite_block_y() * 2u], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
+            __hip_atomic_store(&barrier[ferrite_block_y() * 2u + 1u], 0u, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
         }
     }
 }
@@ -4434,14 +4434,14 @@ __device__ __forceinline__ void ferrite_w75_hc_write_bf16_norm_read_body(
     uint32_t pf1_bytes,
     uint32_t t_total
 ) {
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
     const uint32_t bx = blockIdx.x;
     const uint32_t gx = gridDim.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    unsigned int* const bar = barrier + blockIdx.y * 2u;
+    unsigned int* const bar = barrier + ferrite_block_y() * 2u;
 
     __shared__ __align__(16) FerriteW71HcLds lds;
 
@@ -4591,14 +4591,14 @@ __device__ __forceinline__ void ferrite_w75_hc_write_f32_norm_read_body(
     uint32_t pf1_bytes,
     uint32_t t_total
 ) {
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
     const uint32_t bx = blockIdx.x;
     const uint32_t gx = gridDim.x;
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    unsigned int* const bar = barrier + blockIdx.y * 2u;
+    unsigned int* const bar = barrier + ferrite_block_y() * 2u;
 
     __shared__ __align__(16) FerriteW71HcLds lds;
 
@@ -4872,7 +4872,7 @@ void ferrite_w84_hc_down_inj_pf2(
     uint32_t hc,                                 // 4
     uint32_t t_total
 ) {
-    const uint32_t t0 = blockIdx.y * 64u;
+    const uint32_t t0 = ferrite_block_y() * 64u;
     if (t0 >= t_total) return;
 
     const uint32_t bx = __builtin_amdgcn_readfirstlane(blockIdx.x);
@@ -5074,7 +5074,7 @@ void ferrite_w84_hc_up_mix_pf3(
     constexpr uint32_t kKT = 32u;
     constexpr uint32_t kAP = 40u;       // 80 B/row = 16-B aligned
 
-    const uint32_t t0 = blockIdx.y * kRT;
+    const uint32_t t0 = ferrite_block_y() * kRT;
     const uint32_t i0 = blockIdx.x * kCH;
     if (t0 >= t_total || i0 >= n) return;
     const uint32_t t_cnt = min(kRT, t_total - t0);
@@ -5450,7 +5450,7 @@ void ferrite_w85_hc_down_inj_pf2_bal(
     constexpr uint32_t kKST = 4u;                // 64 / 16 = 4 K-steps per slice
 
     const uint32_t t0 = blockIdx.x * kRT;
-    const uint32_t k_blk = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t k_blk = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     if (t0 >= t_total || k_blk >= ks) return;
 
     const uint32_t t_cnt = min(kRT, t_total - t0);
@@ -5729,7 +5729,7 @@ void ferrite_w85_hc_up_mix_pf4_quant_i8(
 
     const uint32_t g = blockIdx.x;
     const uint32_t i0 = g * 128u;
-    const uint32_t t0 = blockIdx.y * kRT;
+    const uint32_t t0 = ferrite_block_y() * kRT;
     if (t0 >= t_total || i0 >= n) return;
 
     const uint32_t tid = threadIdx.x;
@@ -6115,7 +6115,7 @@ void ferrite_w87_hc_down_inj_pf2_bal_nonorm(
     constexpr uint32_t kKST = 4u;                // 64 / 16 = 4 K-steps per slice
 
     const uint32_t t0 = blockIdx.x * kRT;
-    const uint32_t k_blk = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t k_blk = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     if (t0 >= t_total || k_blk >= ks) return;
 
     const uint32_t t_cnt = min(kRT, t_total - t0);
@@ -6369,7 +6369,7 @@ void ferrite_w87_hc_up_mix_pf4_quant_i8_nonorm(
 
     const uint32_t g = blockIdx.x;
     const uint32_t i0 = g * 128u;
-    const uint32_t t0 = blockIdx.y * kRT;
+    const uint32_t t0 = ferrite_block_y() * kRT;
     if (t0 >= t_total || i0 >= n) return;
 
     const uint32_t tid = threadIdx.x;
@@ -6852,7 +6852,7 @@ void ferrite_w88_hc_down_inj_pf2_bal_folded(
     constexpr uint32_t kKST = 4u;
 
     const uint32_t t0 = __builtin_amdgcn_readfirstlane(blockIdx.x * kRT);
-    const uint32_t k_blk = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t k_blk = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     if (t0 >= t_tokens || k_blk >= k_splits || k_splits == 0u || hc == 0u) return;
 
     const uint32_t t_cnt = __builtin_amdgcn_readfirstlane(min(kRT, t_tokens - t0));
@@ -7570,7 +7570,7 @@ void ferrite_w90_hc_write_bf16_norm_read_fused_64cu(
     uint32_t hc,
     uint32_t t_total
 ) {
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     if (t0 >= t_total) return;
     const uint32_t t_cnt = min(16u, t_total - t0);
     const uint32_t bx = blockIdx.x;
@@ -7578,7 +7578,7 @@ void ferrite_w90_hc_write_bf16_norm_read_fused_64cu(
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    unsigned int* const bar = barrier + blockIdx.y * 2u;
+    unsigned int* const bar = barrier + ferrite_block_y() * 2u;
 
     __shared__ __align__(16) FerriteW90HcLds lds;
 
@@ -7653,7 +7653,7 @@ void ferrite_w90_hc_write_f32_norm_read_fused_64cu(
     uint32_t top_k,
     uint32_t t_total
 ) {
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     if (t0 >= t_total) return;
     const uint32_t t_cnt = min(16u, t_total - t0);
     const uint32_t bx = blockIdx.x;
@@ -7661,7 +7661,7 @@ void ferrite_w90_hc_write_f32_norm_read_fused_64cu(
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
-    unsigned int* const bar = barrier + blockIdx.y * 2u;
+    unsigned int* const bar = barrier + ferrite_block_y() * 2u;
 
     __shared__ __align__(16) FerriteW90HcLds lds;
 

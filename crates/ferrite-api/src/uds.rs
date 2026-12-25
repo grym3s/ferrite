@@ -15,9 +15,11 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use crate::protocol::{
-    self, EngineStats, FrameKind, ProtocolError, ProtoResult, SamplingParams, decode_delta,
+    self, EngineStats, FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_OK, FinishInfo, FrameKind,
+    ProtoResult, ProtocolError, SamplingParams, decode_delta, decode_finish,
     decode_submit_with_params, decode_token_batch_into, decode_token_request, encode_delta,
-    encode_submit_with_params, encode_token_batch, encode_token_request, read_frame, write_frame,
+    encode_finish, encode_submit_with_params, encode_token_batch, encode_token_request, read_frame,
+    write_frame,
 };
 
 /// Token generator: given the prompt, stream completion tokens into `sink`.
@@ -35,6 +37,11 @@ pub type GeneratorWithParams =
 /// `TokenDelta` when `len == 1`).
 pub type BatchGeneratorWithParams =
     Arc<dyn Fn(&[u32], SamplingParams, &mut dyn FnMut(&[u32]) -> bool) + Send + Sync>;
+
+/// Token generator that receives per-request [`SamplingParams`] and a
+/// [`ReplySender`] so the caller can poll cancellation during prefill and
+/// report explicit `FinishInfo` status + detail.
+pub type ReplyGenerator = Arc<dyn Fn(&[u32], SamplingParams, &ReplySender) + Send + Sync>;
 
 fn default_generator(prompt: &[u32], sink: &mut dyn FnMut(u32) -> bool) {
     for &t in prompt.iter().rev() {
@@ -81,6 +88,18 @@ impl FerriteIpcServer {
     pub fn with_batch_generator_with_params(
         path: impl AsRef<Path>,
         generator: BatchGeneratorWithParams,
+    ) -> io::Result<Self> {
+        let reply_gen: ReplyGenerator = Arc::new(move |prompt, params, reply| {
+            let mut sink = |batch: &[u32]| -> bool { reply.send_batch(batch).is_ok() };
+            generator(prompt, params, &mut sink);
+        });
+        Self::with_reply_generator(path, reply_gen)
+    }
+
+    /// Bind with a caller-supplied [`ReplyGenerator`] that receives `(&[u32], SamplingParams, &ReplySender)`.
+    pub fn with_reply_generator(
+        path: impl AsRef<Path>,
+        generator: ReplyGenerator,
     ) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         // A stale socket file from a dead daemon would block bind().
@@ -142,9 +161,11 @@ pub struct ReplySender {
     seq: u64,
     tx: Sender<Vec<u8>>,
     cancelled: Arc<Mutex<HashSet<u64>>>,
+    conn_closed: Arc<AtomicBool>,
     stats: Arc<Mutex<EngineStats>>,
     sent: AtomicU32,
     status: AtomicU8,
+    detail: Mutex<String>,
 }
 
 impl ReplySender {
@@ -152,16 +173,33 @@ impl ReplySender {
         seq: u64,
         tx: Sender<Vec<u8>>,
         cancelled: Arc<Mutex<HashSet<u64>>>,
+        conn_closed: Arc<AtomicBool>,
         stats: Arc<Mutex<EngineStats>>,
     ) -> Self {
         Self {
             seq,
             tx,
             cancelled,
+            conn_closed,
             stats,
             sent: AtomicU32::new(0),
-            status: AtomicU8::new(0),
+            status: AtomicU8::new(FINISH_OK),
+            detail: Mutex::new(String::new()),
         }
+    }
+
+    /// Returns `true` when this request was cancelled by `FrameKind::Cancel`
+    /// or the underlying UDS connection closed.
+    pub fn is_cancelled(&self) -> bool {
+        self.conn_closed.load(Ordering::Acquire)
+            || self.cancelled.lock().unwrap().contains(&self.seq)
+    }
+
+    /// Set the `Finish` status code and human-readable detail emitted when
+    /// this request completes.
+    pub fn set_finish(&self, status: u8, detail: impl Into<String>) {
+        self.status.store(status, Ordering::Relaxed);
+        *self.detail.lock().unwrap() = detail.into();
     }
 
     /// Send a single generated token (`FrameKind::TokenDelta`).
@@ -170,14 +208,17 @@ impl ReplySender {
     }
 
     /// Send a batch of generated tokens in one frame (`TokenDelta` if `len == 1`,
-    /// `TokenBatch` if `len > 1`), checking cancellation and updating stats once.
+    /// `TokenBatch` if `len > 1`), checking cancellation and UDS disconnect
+    /// even when `tokens.is_empty()`.
     pub fn send_batch(&self, tokens: &[u32]) -> Result<(), ()> {
+        if self.conn_closed.load(Ordering::Acquire)
+            || self.cancelled.lock().unwrap().contains(&self.seq)
+        {
+            self.status.store(FINISH_CANCELLED, Ordering::Relaxed);
+            return Err(());
+        }
         if tokens.is_empty() {
             return Ok(());
-        }
-        if self.cancelled.lock().unwrap().remove(&self.seq) {
-            self.status.store(1, Ordering::Relaxed);
-            return Err(());
         }
         let res = if tokens.len() == 1 {
             send(&self.tx, FrameKind::TokenDelta, self.seq, &encode_delta(tokens[0]))
@@ -185,6 +226,7 @@ impl ReplySender {
             send(&self.tx, FrameKind::TokenBatch, self.seq, &encode_token_batch(tokens))
         };
         if res.is_err() {
+            self.status.store(FINISH_CANCELLED, Ordering::Relaxed);
             return Err(());
         }
         self.sent.fetch_add(tokens.len() as u32, Ordering::Relaxed);
@@ -192,27 +234,35 @@ impl ReplySender {
         Ok(())
     }
 
-    fn finish(&self) -> (u8, u32) {
-        (self.status.load(Ordering::Relaxed), self.sent.load(Ordering::Relaxed))
+    fn finish(&self) -> (u8, u32, String) {
+        (
+            self.status.load(Ordering::Relaxed),
+            self.sent.load(Ordering::Relaxed),
+            self.detail.lock().unwrap().clone(),
+        )
     }
 }
 
 fn handle_connection(
     stream: UnixStream,
-    generator: BatchGeneratorWithParams,
+    generator: ReplyGenerator,
     stats: Arc<Mutex<EngineStats>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
     let Ok(write_half) = stream.try_clone() else { return };
+    let conn_closed = Arc::new(AtomicBool::new(false));
     let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let writer_closed = conn_closed.clone();
     let writer = std::thread::spawn(move || {
         let mut w = write_half;
         use std::io::Write;
         for bytes in rx {
             if w.write_all(&bytes).is_err() {
+                writer_closed.store(true, Ordering::Release);
                 break;
             }
         }
+        writer_closed.store(true, Ordering::Release);
     });
     let cancelled: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
 
@@ -244,11 +294,27 @@ fn handle_connection(
             }
             FrameKind::SubmitTokens | FrameKind::SubmitWithParams => {
                 let (params, tokens) = if kind == FrameKind::SubmitWithParams {
-                    let Ok(v) = decode_submit_with_params(&payload) else { continue };
-                    v
+                    match decode_submit_with_params(&payload) {
+                        Ok(v) => v,
+                        Err(_) => {
+                            let fin = encode_finish(FINISH_BAD_REQUEST, 0, "malformed submit_with_params payload");
+                            if send(&tx, FrameKind::Finish, seq, &fin).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                 } else {
-                    let Ok(tokens) = decode_token_request(&payload) else { continue };
-                    (SamplingParams::default(), tokens)
+                    match decode_token_request(&payload) {
+                        Ok(tokens) => (SamplingParams::default(), tokens),
+                        Err(_) => {
+                            let fin = encode_finish(FINISH_BAD_REQUEST, 0, "malformed submit_tokens payload");
+                            if send(&tx, FrameKind::Finish, seq, &fin).is_err() {
+                                break;
+                            }
+                            continue;
+                        }
+                    }
                 };
                 {
                     let mut s = stats.lock().unwrap();
@@ -256,19 +322,16 @@ fn handle_connection(
                     s.prompt_tokens += tokens.len() as u64;
                 }
                 let cancelled = cancelled.clone();
+                let conn_closed = conn_closed.clone();
                 let stats = stats.clone();
                 let tx = tx.clone();
                 let generator_fn = generator.clone();
                 std::thread::spawn(move || {
-                    let reply = ReplySender::new(seq, tx.clone(), cancelled, stats);
-                    {
-                        let mut sink = |batch: &[u32]| -> bool { reply.send_batch(batch).is_ok() };
-                        generator_fn(&tokens, params, &mut sink);
-                    }
-                    let (status, sent) = reply.finish();
-                    let mut fin = Vec::with_capacity(5);
-                    fin.push(status);
-                    fin.extend_from_slice(&sent.to_le_bytes());
+                    let reply = ReplySender::new(seq, tx.clone(), cancelled.clone(), conn_closed, stats);
+                    generator_fn(&tokens, params, &reply);
+                    let (status, sent, detail) = reply.finish();
+                    cancelled.lock().unwrap().remove(&seq);
+                    let fin = encode_finish(status, sent, &detail);
                     let _ = send(&tx, FrameKind::Finish, seq, &fin);
                 });
             }
@@ -277,6 +340,7 @@ fn handle_connection(
             }
         }
     }
+    conn_closed.store(true, Ordering::Release);
     drop(tx);
     let _ = writer.join();
 }
@@ -340,6 +404,7 @@ impl FerriteClient {
             seq,
             pending: Vec::new(),
             pending_idx: 0,
+            finish: None,
         })
     }
 
@@ -357,6 +422,7 @@ impl FerriteClient {
             seq,
             pending: Vec::new(),
             pending_idx: 0,
+            finish: None,
         })
     }
 
@@ -372,6 +438,7 @@ pub struct StreamHandle {
     seq: u64,
     pending: Vec<u32>,
     pending_idx: usize,
+    finish: Option<FinishInfo>,
 }
 
 impl StreamHandle {
@@ -380,12 +447,25 @@ impl StreamHandle {
         self.seq
     }
 
+    /// Configure the underlying UDS socket read timeout for this stream.
+    pub fn set_read_timeout(&mut self, timeout: Option<Duration>) -> io::Result<()> {
+        self.stream.set_read_timeout(timeout)
+    }
+
+    /// Metadata from the terminal `FrameKind::Finish` frame once received.
+    pub fn finish_info(&self) -> Option<&FinishInfo> {
+        self.finish.as_ref()
+    }
+
     /// Block for the next token; `None` means the stream finished.
     pub fn next_token(&mut self) -> ProtoResult<Option<u32>> {
         if self.pending_idx < self.pending.len() {
             let tok = self.pending[self.pending_idx];
             self.pending_idx += 1;
             return Ok(Some(tok));
+        }
+        if self.finish.is_some() {
+            return Ok(None);
         }
         loop {
             let (header, payload) = read_frame(&mut self.stream)?;
@@ -404,7 +484,11 @@ impl StreamHandle {
                     self.pending_idx = 1;
                     return Ok(Some(self.pending[0]));
                 }
-                FrameKind::Finish => return Ok(None),
+                FrameKind::Finish => {
+                    let info = decode_finish(&payload)?;
+                    self.finish = Some(info);
+                    return Ok(None);
+                }
                 _ => continue,
             }
         }
@@ -454,6 +538,128 @@ mod tests {
         let stats = client.stats().unwrap();
         assert_eq!(stats.requests, 1);
         assert_eq!(stats.completion_tokens, 7);
+        assert_eq!(
+            stream.finish_info(),
+            Some(&FinishInfo {
+                status: FINISH_OK,
+                sent: 7,
+                detail: String::new(),
+            })
+        );
+        server.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disconnect_triggers_cancel_even_with_empty_batches_and_prefill_poll() {
+        use std::sync::mpsc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-uds-disconnect-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ferrited.sock");
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (done_tx, done_rx) = mpsc::channel::<bool>();
+        let gen_fn: ReplyGenerator = Arc::new(move |_prompt, _params, reply| {
+            let _ = entered_tx.send(());
+            let mut saw_cancel = false;
+            for _ in 0..200 {
+                // Empty send_batch must detect disconnect/cancel too!
+                if reply.is_cancelled() || reply.send_batch(&[]).is_err() {
+                    saw_cancel = true;
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = done_tx.send(saw_cancel);
+        });
+        let server = FerriteIpcServer::with_reply_generator(&sock, gen_fn).unwrap();
+        let mut client = FerriteClient::connect(server.path()).unwrap();
+        let stream = client.submit(&[1, 2, 3]).unwrap();
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        // Drop both client and stream -> closes the UDS connection!
+        drop(stream);
+        drop(client);
+
+        let saw_cancel = done_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(saw_cancel, "UDS disconnect must trigger is_cancelled and empty send_batch Err");
+        server.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reply_generator_propagates_finish_status_and_detail() {
+        use crate::protocol::{FINISH_BAD_REQUEST, FINISH_ERROR, FINISH_LENGTH};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-uds-finish-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ferrited.sock");
+
+        let gen_fn: ReplyGenerator = Arc::new(|prompt, _params, reply| {
+            if prompt.is_empty() {
+                reply.set_finish(FINISH_BAD_REQUEST, "empty prompt");
+                return;
+            }
+            if prompt[0] == 999 {
+                let _ = reply.send(10);
+                reply.set_finish(FINISH_ERROR, "slot failed");
+                return;
+            }
+            let _ = reply.send_batch(&[1, 2, 3]);
+            reply.set_finish(FINISH_LENGTH, "");
+        });
+        let server = FerriteIpcServer::with_reply_generator(&sock, gen_fn).unwrap();
+        let mut client = FerriteClient::connect(server.path()).unwrap();
+
+        let mut s1 = client.submit(&[]).unwrap();
+        s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        assert_eq!(s1.collect_tokens().unwrap(), Vec::<u32>::new());
+        assert_eq!(
+            s1.finish_info(),
+            Some(&FinishInfo {
+                status: FINISH_BAD_REQUEST,
+                sent: 0,
+                detail: "empty prompt".to_string(),
+            })
+        );
+
+        let mut s2 = client.submit(&[999]).unwrap();
+        assert_eq!(s2.collect_tokens().unwrap(), vec![10]);
+        assert_eq!(
+            s2.finish_info(),
+            Some(&FinishInfo {
+                status: FINISH_ERROR,
+                sent: 1,
+                detail: "slot failed".to_string(),
+            })
+        );
+
+        let mut s3 = client.submit(&[1, 2]).unwrap();
+        assert_eq!(s3.collect_tokens().unwrap(), vec![1, 2, 3]);
+        assert_eq!(
+            s3.finish_info(),
+            Some(&FinishInfo {
+                status: FINISH_LENGTH,
+                sent: 3,
+                detail: String::new(),
+            })
+        );
+
         server.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

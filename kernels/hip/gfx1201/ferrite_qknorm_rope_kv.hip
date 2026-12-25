@@ -149,7 +149,7 @@ void ferrite_qknorm_rope_kv_store_i8(
     uint32_t n_kv_heads
 ) {
     const uint32_t tok = blockIdx.x;
-    const uint32_t task = blockIdx.y;
+    const uint32_t task = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t page = __builtin_amdgcn_readfirstlane(slot_to_page[tok]);
     const uint32_t slot = tok & 3u;
@@ -244,7 +244,7 @@ void ferrite_qknorm_rope_kv_store_i4r(
     uint32_t n_kv_heads
 ) {
     const uint32_t tok = blockIdx.x;
-    const uint32_t task = blockIdx.y;
+    const uint32_t task = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t page = __builtin_amdgcn_readfirstlane(slot_to_page[tok]);
     const uint32_t slot = tok & 3u;
@@ -492,7 +492,7 @@ void ferrite_qknorm_rope_kv_store_exact_i8(
     float rope_theta                          // Wave 78A: on-the-fly RoPE theta (pos >= 4096)
 ) {
     const uint32_t tok = blockIdx.x;
-    const uint32_t task = blockIdx.y;
+    const uint32_t task = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t page = __builtin_amdgcn_readfirstlane(slot_to_page[tok]);
     // The page slot follows the POSITION, not the launch row: a T=1 decode
@@ -618,7 +618,7 @@ void ferrite_qknorm_rope_kv_store_exact_i8_multiseq(
     uint64_t tok_row,                          // Wave 40A: row-plane rows per seq
     float rope_theta                           // Wave 78A: on-the-fly RoPE theta (pos >= 4096)
 ) {
-    const uint32_t task = blockIdx.y;
+    const uint32_t task = ferrite_block_y();
     const uint32_t seq = blockIdx.z;
     // Wave 40A: the token dimension. Lockstep batched decode keeps
     // grid.x = 1 and tok_row = 1 (row == seq, the Wave 30B body
@@ -777,7 +777,7 @@ void ferrite_qknorm_rope_kv_store_exact_i4r(
     float rope_theta
 ) {
     const uint32_t tok = blockIdx.x;
-    const uint32_t task = blockIdx.y;
+    const uint32_t task = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t page = __builtin_amdgcn_readfirstlane(slot_to_page[tok]);
     // The page slot follows the POSITION, not the launch row (as the i8 twin).
@@ -879,7 +879,7 @@ void ferrite_qknorm_rope_kv_store_exact_i4r_multiseq(
     uint64_t tok_row,
     float rope_theta
 ) {
-    const uint32_t task = blockIdx.y;
+    const uint32_t task = ferrite_block_y();
     const uint32_t seq = blockIdx.z;
     const uint32_t tok = blockIdx.x;
     const uint32_t row = seq * tok_row + tok;

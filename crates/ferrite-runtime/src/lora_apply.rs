@@ -1,15 +1,15 @@
 //! Ferrite v0.3 Tier 2 — LoRA side-branch math: the VRAM delta over the
 //! frozen base weights.
 //!
-//! Every mapped trunk projection lives in the FWHT-128-rotated plane, so
-//! the adapter's logical-basis A / B matrices are pre-rotated at load time
-//! with the trunk's own [`fwht_128_inplace`] math
-//! ([`precompute_side_branch`]: A_rot = A H / 128 per 128-group of rows,
-//! B_rot = H B per 128-group of columns). The runtime apply is then two
-//! GEMVs — `down = A_rot @ x_rot`, `delta = scaling * (B_rot @ down)` —
-//! with the delta landing in the rotated plane exactly like the base
-//! weights it folds into. With H H = 128 I this equals
-//! `H (scaling * B A x)`, i.e. the logical-basis delta rotated.
+//! Every mapped trunk projection reads FWHT-128-rotated inputs (`W_rot * x_rot = W * x`
+//! produces unrotated logical-basis trunk outputs), so the adapter's
+//! logical-basis A matrix is pre-rotated at load time with the trunk's own
+//! [`fwht_128_inplace`] math ([`precompute_side_branch`]: A_rot = A H / 128 per
+//! 128-group of rows) while `B` stays in the unrotated logical basis. The
+//! runtime apply is then two GEMVs — `down = A_rot @ x_rot`,
+//! `delta = scaling * (B @ down)` — yielding `scaling * B A x` directly in
+//! the unrotated output space alongside the trunk output. With H H = 128 I,
+//! `A_rot @ (H x) = (A H / 128) (H x) = A x`.
 
 use ferrite_weights::fwht_128_inplace;
 
@@ -41,9 +41,9 @@ pub struct RotatedSideBranch {
     pub b_rot: LoraMatrix,
 }
 
-/// Pre-rotate one module's logical-basis A / B into the trunk's
-/// FWHT-128-rotated plane. The 1/128 inverse-rotation factor (H H = 128 I)
-/// is folded into A_rot here, so the runtime apply is a plain GEMV pair.
+/// Pre-rotate one module's logical-basis A into the trunk's FWHT-128-rotated
+/// input plane (`A_rot = A H / 128`), while keeping `B` unrotated because
+/// `W_rot * x_rot = W * x` produces unrotated logical-basis trunk outputs.
 /// Non-rotated modules pass through unchanged.
 pub fn precompute_side_branch(module: &LoraModule) -> RotatedSideBranch {
     if !module.rotated {
@@ -59,25 +59,16 @@ pub fn precompute_side_branch(module: &LoraModule) -> RotatedSideBranch {
             *v /= 128.0;
         }
     }
-    let mut b_rot = module.b.clone();
-    for c in 0..module.b.cols {
-        // Rotate column c (length out) in place.
-        let mut col = vec![0f32; module.b.rows];
-        for r in 0..module.b.rows {
-            col[r] = module.b.data[r * module.b.cols + c];
-        }
-        rotate_128_groups(&mut col);
-        for r in 0..module.b.rows {
-            b_rot.data[r * module.b.cols + c] = col[r];
-        }
+    RotatedSideBranch {
+        a_rot,
+        b_rot: module.b.clone(),
     }
-    RotatedSideBranch { a_rot, b_rot }
 }
 
 /// Apply the side branch: `down = A_rot @ x_rot`,
-/// `delta = scaling * (B_rot @ down)`. `x_rot` is the rotated input
-/// activation (length = A.cols); `out_delta` receives the rotated delta
-/// (length = B.rows) and is accumulated into.
+/// `delta = scaling * (B @ down)`. `x_rot` is the rotated input
+/// activation (length = A.cols); `out_delta` receives the unrotated
+/// logical-basis delta (length = B.rows) and is accumulated into.
 pub fn apply_side_branch(
     branch: &RotatedSideBranch,
     scaling: f32,
@@ -105,7 +96,7 @@ pub fn apply_side_branch(
 
 /// Reference side branch in the logical basis:
 /// `delta = scaling * B @ (A @ x)`. Used by the tests to validate the
-/// rotated path (the rotated delta must equal H applied to this).
+/// rotated-input path (`apply_side_branch(A_rot, B, x_rot)` must match).
 pub fn apply_reference(module: &LoraModule, scaling: f32, x: &[f32], out_delta: &mut [f32]) {
     debug_assert_eq!(x.len(), module.a.cols);
     debug_assert_eq!(out_delta.len(), module.b.rows);

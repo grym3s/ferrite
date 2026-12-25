@@ -408,23 +408,22 @@ fn real_rad_tokenizer_honors_openai_stop_strings() {
     let chatml = ferrite_compat::openai::format_qwen_chat_prompt_with_tools(
         msgs.as_array().unwrap(),
         None,
-        None,
+        Some("off"),
     );
     let full = reversed_decode(&h.tok, &h.tok.encode(&chatml));
-    let stripped = full.strip_prefix("<think>").unwrap_or(&full);
-    // Stop on a real substring of the generated text, mid-stream.
-    let marker: String = stripped.chars().skip(2).take(3).collect();
+    // Stop on a real substring of the generated text outside `<think>`, mid-stream.
+    let marker: String = full.chars().skip(2).take(3).collect();
     let resp = http_post(
         h.addr(),
         "/v1/chat/completions",
-        &serde_json::json!({"messages": msgs, "stop": [marker]}).to_string(),
+        &serde_json::json!({"messages": msgs, "reasoning_effort": "off", "stop": [marker]}).to_string(),
     );
     let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
-    let text = body["choices"][0]["message"]["reasoning_content"].as_str().unwrap();
+    let text = body["choices"][0]["message"]["content"].as_str().unwrap();
     assert!(!text.contains(&marker), "stop string must not leak: {text:?}");
-    assert!(stripped.starts_with(text), "prefix of full text: {text:?} vs {stripped:?}");
-    assert!(text.len() < stripped.len(), "must have stopped early");
+    assert!(full.starts_with(text), "prefix of full text: {text:?} vs {full:?}");
+    assert!(text.len() < full.len(), "must have stopped early");
     h.shutdown();
 }
 
@@ -537,22 +536,21 @@ fn stop_string_form_strips_stop_token() {
     let chatml = ferrite_compat::openai::format_qwen_chat_prompt_with_tools(
         msgs.as_array().unwrap(),
         None,
-        None,
+        Some("off"),
     );
     let full = reversed_decode(&h.tok, &h.tok.encode(&chatml));
-    let stripped = full.strip_prefix("<think>").unwrap_or(&full);
-    // `stop` as a plain string (not an array) behaves the same.
-    let marker: String = stripped.chars().skip(2).take(3).collect();
+    // `stop` as a plain string (not an array) behaves the same outside `<think>`.
+    let marker: String = full.chars().skip(2).take(3).collect();
     let resp = http_post(
         h.addr(),
         "/v1/chat/completions",
-        &serde_json::json!({"messages": msgs, "stop": marker}).to_string(),
+        &serde_json::json!({"messages": msgs, "reasoning_effort": "off", "stop": marker}).to_string(),
     );
     let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
     assert_eq!(body["choices"][0]["finish_reason"], "stop");
-    let text = body["choices"][0]["message"]["reasoning_content"].as_str().unwrap();
+    let text = body["choices"][0]["message"]["content"].as_str().unwrap();
     assert!(!text.contains(&marker), "stop string must not leak: {text:?}");
-    assert!(stripped.starts_with(text), "prefix of full text: {text:?} vs {stripped:?}");
+    assert!(full.starts_with(text), "prefix of full text: {text:?} vs {full:?}");
     h.shutdown();
 }
 
@@ -1242,6 +1240,435 @@ fn literal_im_end_string_is_stripped_in_rad_mode() {
     let fin: serde_json::Value =
         serde_json::from_str(events[events.len() - 2].strip_prefix("data: ").unwrap()).unwrap();
     assert_eq!(fin["choices"][0]["finish_reason"], "stop");
+
+    compat.shutdown();
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn content_length_over_64mib_returns_413_and_chunked_decoding_works() {
+    let h = ScriptHarness::new("ok", None);
+
+    // 1. Content-Length > 64 MiB -> 413 Payload Too Large immediately (without reading body).
+    let huge = ferrite_compat::openai::MAX_HTTP_BODY_BYTES + 1;
+    let resp = http_request(
+        h.addr(),
+        &format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {huge}\r\nConnection: close\r\n\r\n"
+        ),
+    );
+    assert!(resp.starts_with("HTTP/1.1 413 Payload Too Large"), "{resp}");
+
+    // 2. Transfer-Encoding: chunked decodes cleanly across multiple chunks.
+    let payload = r#"{"model":"qwen4-script","messages":[{"role":"user","content":"hi"}]}"#;
+    let (p1, p2) = payload.split_at(24);
+    let chunked_req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x};ext=1\r\n{}\r\n{:x}\r\n{}\r\n0\r\n\r\n",
+        p1.len(),
+        p1,
+        p2.len(),
+        p2
+    );
+    let resp = http_request(h.addr(), &chunked_req);
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "ok");
+
+    h.shutdown();
+}
+
+#[test]
+fn malformed_and_unclosed_tool_calls_preserved_streaming_and_non_streaming() {
+    let script = "pre <tool_call>\n{bad json\n</tool_call> mid <tool_call>\n{\"name\":\"cut\"";
+    let h = ScriptHarness::new(script, None);
+    let req = serde_json::json!({
+        "model": "qwen4-script",
+        "messages": [{"role": "user", "content": "hi"}]
+    });
+
+    // Non-streaming.
+    let resp = http_post(h.addr(), "/v1/chat/completions", &req.to_string());
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], script);
+    assert!(body["choices"][0]["message"]["tool_calls"].is_null());
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+
+    // Streaming SSE.
+    let mut req_s = req;
+    req_s["stream"] = serde_json::json!(true);
+    let resp = http_post(h.addr(), "/v1/chat/completions", &req_s.to_string());
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body = body_of(&resp);
+    let events: Vec<&str> = body.split("\n\n").filter(|e| e.starts_with("data: ")).collect();
+    let mut streamed = String::new();
+    for ev in &events[..events.len() - 2] {
+        let chunk: serde_json::Value =
+            serde_json::from_str(ev.strip_prefix("data: ").unwrap()).unwrap();
+        streamed.push_str(chunk["choices"][0]["delta"]["content"].as_str().unwrap_or(""));
+    }
+    assert_eq!(streamed, script);
+
+    h.shutdown();
+}
+
+#[test]
+fn stop_splitter_flush_tail_emitted_in_streaming() {
+    // Ends with partial prefix "ST" of stop string "STOP" -> must NOT be dropped in SSE.
+    let h = ScriptHarness::new("hello ST", None);
+    let req = serde_json::json!({
+        "model": "qwen4-script",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stop": ["STOP"],
+        "stream": true
+    });
+    let resp = http_post(h.addr(), "/v1/chat/completions", &req.to_string());
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body = body_of(&resp);
+    let events: Vec<&str> = body.split("\n\n").filter(|e| e.starts_with("data: ")).collect();
+    let mut streamed = String::new();
+    for ev in &events[..events.len() - 2] {
+        let chunk: serde_json::Value =
+            serde_json::from_str(ev.strip_prefix("data: ").unwrap()).unwrap();
+        streamed.push_str(chunk["choices"][0]["delta"]["content"].as_str().unwrap_or(""));
+    }
+    assert_eq!(streamed, "hello ST");
+    let fin: serde_json::Value =
+        serde_json::from_str(events[events.len() - 2].strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(fin["choices"][0]["finish_reason"], "stop");
+    h.shutdown();
+}
+
+#[test]
+fn stop_sequences_ignored_inside_think_and_matched_outside() {
+    let h = ScriptHarness::new("<think>a STOP b</think>c STOP d", None);
+    let req = serde_json::json!({
+        "model": "qwen4-script",
+        "messages": [{"role": "user", "content": "hi"}],
+        "stop": ["STOP"]
+    });
+    let resp = http_post(h.addr(), "/v1/chat/completions", &req.to_string());
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+    assert_eq!(body["choices"][0]["message"]["reasoning_content"], "a STOP b");
+    assert_eq!(body["choices"][0]["message"]["content"], "c ");
+    assert_eq!(body["choices"][0]["finish_reason"], "stop");
+    h.shutdown();
+}
+
+#[test]
+fn response_format_null_text_json_object_and_prefix_overlapping_enum() {
+    let h = ScriptHarness::new("12", None);
+
+    // 1. response_format: null, {"type":"text"}, {"type":"json_object"} all succeed cleanly.
+    for rf in [
+        serde_json::Value::Null,
+        serde_json::json!({"type": "text"}),
+        serde_json::json!({"type": "json_object"}),
+    ] {
+        let req = serde_json::json!({
+            "model": "qwen4-script",
+            "messages": [{"role": "user", "content": "hi"}],
+            "response_format": rf
+        });
+        let resp = http_post(h.addr(), "/v1/chat/completions", &req.to_string());
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "rf={rf}: {resp}");
+        let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+        assert_eq!(body["choices"][0]["message"]["content"], "12");
+    }
+
+    // 2. json_schema with prefix-overlapping enum [1, 12] must NOT truncate "12" to "1".
+    let req = serde_json::json!({
+        "model": "qwen4-script",
+        "messages": [{"role": "user", "content": "pick"}],
+        "response_format": {
+            "type": "json_schema",
+            "json_schema": {"name": "num", "schema": {"enum": [1, 12]}}
+        }
+    });
+    let resp = http_post(h.addr(), "/v1/chat/completions", &req.to_string());
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "12");
+
+    // 3. When Rad mode uses response_format=json_schema, prompt does NOT prefill <think>.
+    if let Some(rh) = RadHarness::new() {
+        let req = serde_json::json!({
+            "model": "qwen4-test",
+            "messages": [{"role": "user", "content": "pick"}],
+            "response_format": {
+                "type": "json_schema",
+                "json_schema": {"name": "num", "schema": {"enum": ["ok", "no"]}}
+            }
+        });
+        let resp = http_post(rh.addr(), "/v1/chat/completions", &req.to_string());
+        assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+        let expected_prompt = ferrite_compat::openai::format_qwen_chat_prompt_with_tools(
+            &[serde_json::json!({"role": "user", "content": "pick"})],
+            None,
+            Some("off"),
+        );
+        assert!(expected_prompt.ends_with("<|im_start|>assistant\n<think></think>"));
+        assert_eq!(received_ids(&rh.state), rh.tok.encode(&expected_prompt));
+        rh.shutdown();
+    }
+
+    h.shutdown();
+}
+
+#[test]
+fn max_tokens_le_zero_and_empty_or_oversized_prompt_return_400() {
+    let h = Harness::new();
+
+    for bad_req in [
+        r#"{"prompt":"hi","max_tokens":0}"#,
+        r#"{"prompt":"hi","max_tokens":-5}"#,
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":0}"#,
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_completion_tokens":-1}"#,
+        r#"{"prompt":""}"#,
+        r#"{"messages":[]}"#,
+    ] {
+        let path = if bad_req.contains("messages") {
+            "/v1/chat/completions"
+        } else {
+            "/v1/completions"
+        };
+        let resp = http_post(h.addr(), path, bad_req);
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "req={bad_req}: {resp}");
+    }
+
+    // Oversized prompt (> advertised_max_context()) -> 400 context_length_exceeded.
+    let huge_prompt = "a".repeat(ferrite_compat::openai::DEFAULT_MAX_CONTEXT + 1);
+    let oversized_req = serde_json::json!({"prompt": huge_prompt}).to_string();
+    let resp = http_post(h.addr(), "/v1/completions", &oversized_req);
+    assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
+    assert!(resp.contains("context_length_exceeded"), "{resp}");
+
+    h.shutdown();
+}
+
+#[test]
+fn effort_off_streaming_vs_non_streaming_parity() {
+    let script = "<think>\n\n</think>Final answer.";
+    let h = ScriptHarness::new(script, None);
+    let req = serde_json::json!({
+        "model": "qwen4-script",
+        "messages": [{"role": "user", "content": "hi"}],
+        "reasoning_effort": "off"
+    });
+    let ns_resp = http_post(h.addr(), "/v1/chat/completions", &req.to_string());
+    assert!(ns_resp.starts_with("HTTP/1.1 200 OK"), "{ns_resp}");
+    let ns_body: serde_json::Value = serde_json::from_str(body_of(&ns_resp)).unwrap();
+
+    let mut req_s = req;
+    req_s["stream"] = serde_json::json!(true);
+    let s_resp = http_post(h.addr(), "/v1/chat/completions", &req_s.to_string());
+    assert!(s_resp.starts_with("HTTP/1.1 200 OK"), "{s_resp}");
+    let body = body_of(&s_resp);
+    let events: Vec<&str> = body.split("\n\n").filter(|e| e.starts_with("data: ")).collect();
+    let mut s_reasoning = String::new();
+    let mut s_content = String::new();
+    for ev in &events[..events.len() - 2] {
+        let chunk: serde_json::Value =
+            serde_json::from_str(ev.strip_prefix("data: ").unwrap()).unwrap();
+        let delta = &chunk["choices"][0]["delta"];
+        s_reasoning.push_str(delta["reasoning_content"].as_str().unwrap_or(""));
+        s_content.push_str(delta["content"].as_str().unwrap_or(""));
+    }
+    assert_eq!(s_content, ns_body["choices"][0]["message"]["content"].as_str().unwrap());
+    assert_eq!(
+        s_reasoning,
+        ns_body["choices"][0]["message"]["reasoning_content"].as_str().unwrap_or("")
+    );
+    h.shutdown();
+}
+
+#[test]
+fn empty_stream_still_emits_sse_headers_finish_and_done_zero_0_byte_streams() {
+    let h = ScriptHarness::new("", None);
+    let resp = http_post(
+        h.addr(),
+        "/v1/chat/completions",
+        r#"{"model":"qwen4-script","messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    assert!(resp.contains("Content-Type: text/event-stream"));
+    let body = body_of(&resp);
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body:?}");
+    let events: Vec<&str> = body.split("\n\n").filter(|e| e.starts_with("data: ")).collect();
+    assert_eq!(events.len(), 2);
+    let fin: serde_json::Value = serde_json::from_str(events[0].strip_prefix("data: ").unwrap()).unwrap();
+    assert_eq!(fin["choices"][0]["finish_reason"], "stop");
+    assert_eq!(fin["usage"]["completion_tokens"], 0);
+    h.shutdown();
+}
+
+#[test]
+fn client_disconnect_cancels_daemon_and_stats_tracks_waiting_and_conns_limit_503() {
+    use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+
+    let sock = TempSock::new("cancel-stats");
+    let cancelled_seen = Arc::new(AtomicBool::new(false));
+    let cancelled_clone = cancelled_seen.clone();
+    let release = Arc::new(AtomicBool::new(false));
+    let release_clone = release.clone();
+    let entered = Arc::new(AtomicBool::new(false));
+    let entered_clone = entered.clone();
+
+    let generator: ferrite_api::uds::Generator =
+        Arc::new(move |_prompt: &[u32], sink: &mut dyn FnMut(u32) -> bool| {
+            entered_clone.store(true, Ordering::Release);
+            while !release_clone.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            if !sink(b'x' as u32) {
+                cancelled_clone.store(true, Ordering::Release);
+                return;
+            }
+            for _ in 0..1000 {
+                if !sink(b'y' as u32) {
+                    cancelled_clone.store(true, Ordering::Release);
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        });
+    let server = FerriteIpcServer::with_generator(&sock.0, generator).unwrap();
+    let compat = CompatServer::bind_with_aliases_and_limit(
+        "127.0.0.1:0",
+        server.path(),
+        "qwen4-test",
+        None,
+        None,
+        2,
+    )
+    .unwrap();
+    let addr = compat.local_addr();
+
+    // Start a slow streaming request that blocks before token 1.
+    let mut s1 = TcpStream::connect(addr).unwrap();
+    let body = r#"{"messages":[{"role":"user","content":"wait"}],"stream":true}"#;
+    let req = format!(
+        "POST /v1/chat/completions HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    s1.write_all(req.as_bytes()).unwrap();
+    while !entered.load(Ordering::Acquire) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    // While s1 is waiting for first token, /stats must show in_flight=1, waiting=1, running=0.
+    let stats_resp = http_get(addr, "/stats");
+    assert!(stats_resp.starts_with("HTTP/1.1 200 OK"), "{stats_resp}");
+    let stats: serde_json::Value = serde_json::from_str(body_of(&stats_resp)).unwrap();
+    assert_eq!(stats["in_flight"], 1);
+    assert_eq!(stats["waiting"], 1);
+    assert_eq!(stats["running"], 0);
+
+    // Concurrency limit = 2: hold two connections open, third gets 503 with Retry-After: 1.
+    let s2 = TcpStream::connect(addr).unwrap();
+    std::thread::sleep(Duration::from_millis(20));
+    let mut s3 = TcpStream::connect(addr).unwrap();
+    s3.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+    let mut resp3 = String::new();
+    let _ = s3.read_to_string(&mut resp3);
+    assert!(resp3.starts_with("HTTP/1.1 503 Service Unavailable"), "{resp3}");
+    assert!(resp3.contains("Retry-After: 1"), "{resp3}");
+    drop(s2);
+
+    // Drop s1 before releasing tokens -> daemon must observe cancellation!
+    drop(s1);
+    release.store(true, Ordering::Release);
+    for _ in 0..100 {
+        if cancelled_seen.load(Ordering::Acquire) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(cancelled_seen.load(Ordering::Acquire), "daemon must receive cancel on client disconnect");
+
+    compat.shutdown();
+    server.shutdown().unwrap();
+}
+
+#[test]
+fn finish_info_maps_bad_request_error_and_length_for_streaming_and_non_streaming() {
+    use std::sync::{Arc, atomic::{AtomicU8, Ordering}};
+    use ferrite_api::protocol::{FINISH_BAD_REQUEST, FINISH_ERROR, FINISH_LENGTH};
+
+    let sock = TempSock::new("finish-info");
+    // Mode 0: FINISH_BAD_REQUEST (0 tokens)
+    // Mode 1: FINISH_ERROR (0 tokens)
+    // Mode 2: FINISH_ERROR (after 1 token)
+    // Mode 3: FINISH_LENGTH (after 2 tokens, below request max_tokens)
+    let mode = Arc::new(AtomicU8::new(0));
+    let mode_clone = mode.clone();
+    let generator: ferrite_api::uds::ReplyGenerator = Arc::new(move |_prompt, _params, reply| {
+        match mode_clone.load(Ordering::Acquire) {
+            0 => reply.set_finish(FINISH_BAD_REQUEST, "bad prompt length"),
+            1 => reply.set_finish(FINISH_ERROR, "kv cache failed"),
+            2 => {
+                let _ = reply.send(b'a' as u32);
+                reply.set_finish(FINISH_ERROR, "midstream boom");
+            }
+            _ => {
+                let _ = reply.send_batch(&[b'h' as u32, b'i' as u32]);
+                reply.set_finish(FINISH_LENGTH, "serve_max reached");
+            }
+        }
+    });
+    let server = FerriteIpcServer::with_reply_generator(&sock.0, generator).unwrap();
+    let compat = CompatServer::bind("127.0.0.1:0", server.path()).unwrap();
+    let addr = compat.local_addr();
+
+    // 1. FINISH_BAD_REQUEST before token 1 -> HTTP 400 (non-stream & stream).
+    mode.store(0, Ordering::Release);
+    for stream in [false, true] {
+        let resp = http_post(
+            addr,
+            "/v1/chat/completions",
+            &serde_json::json!({"messages":[{"role":"user","content":"hi"}],"stream":stream}).to_string(),
+        );
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "stream={stream}: {resp}");
+        assert!(resp.contains("bad prompt length"), "{resp}");
+    }
+
+    // 2. FINISH_ERROR before token 1 -> HTTP 500 (non-stream & stream).
+    mode.store(1, Ordering::Release);
+    for stream in [false, true] {
+        let resp = http_post(
+            addr,
+            "/v1/chat/completions",
+            &serde_json::json!({"messages":[{"role":"user","content":"hi"}],"stream":stream}).to_string(),
+        );
+        assert!(resp.starts_with("HTTP/1.1 500 Internal Server Error"), "stream={stream}: {resp}");
+        assert!(resp.contains("kv cache failed"), "{resp}");
+    }
+
+    // 3. FINISH_ERROR after token 1 (streaming) -> SSE error event + [DONE].
+    mode.store(2, Ordering::Release);
+    let resp = http_post(
+        addr,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"hi"}],"stream":true}"#,
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body = body_of(&resp);
+    assert!(body.contains("midstream boom"), "{body}");
+    assert!(body.contains(r#""type":"server_error""#), "{body}");
+    assert!(body.ends_with("data: [DONE]\n\n"), "{body}");
+
+    // 4. FINISH_LENGTH -> finish_reason: "length" even with generated < max_tokens.
+    mode.store(3, Ordering::Release);
+    let resp = http_post(
+        addr,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":100}"#,
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+    assert_eq!(body["choices"][0]["message"]["content"], "hi");
+    assert_eq!(body["choices"][0]["finish_reason"], "length");
 
     compat.shutdown();
     server.shutdown().unwrap();

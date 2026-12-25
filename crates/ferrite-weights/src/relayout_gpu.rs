@@ -507,12 +507,6 @@ mod tests {
             // nibble codes + the per-row f32 scale plane verbatim (2048 * 4 B).
             ("blk.0.ffn_down_exps.0.weight", EncodingKind::TrellisU4,
              524_288, Some(524_288), 8_192, 532_480),
-            // GDN layer-0 input projection: u5 trellis stream, byte-identical.
-            ("blk.0.ssm_inz.weight", EncodingKind::TrellisU5,
-             15_728_640, Some(15_728_640), 49_152, 15_777_792),
-            // QSA layer-3 query gate: u5 trellis stream, byte-identical.
-            ("blk.3.attn_qg.weight", EncodingKind::TrellisU5,
-             10_485_760, Some(10_485_760), 32_768, 10_518_528),
             // Hyper-Connection down/up: fp8_e4m3 codes + f32 group scales.
             ("blk.0.attn_hc_down.weight", EncodingKind::AffineFp8F32,
              2_097_152, Some(2_097_152), 65_536, 2_162_688),
@@ -546,24 +540,69 @@ mod tests {
             ("blk.0.ssm_conv1d.weight", EncodingKind::Plain,
              65_536, None, 0, 65_536),
         ];
+        let assert_geometry =
+            |name: &str,
+             kind: EncodingKind,
+             codes_bytes: u64,
+             scales_offset: Option<u64>,
+             scales_bytes: u64,
+             device_bytes: u64| {
+                let p = placement_of(&rad, name);
+                let l = compute_plane_offsets(&rad, &p).unwrap_or_else(|e| panic!("{name}: {e}"));
+                assert_eq!(l.encoding_kind, kind, "{name} kind");
+                assert_eq!(l.codes_offset, 0, "{name} codes_offset (codes plane always leads)");
+                assert_eq!(l.codes_bytes, codes_bytes, "{name} codes_bytes");
+                assert_eq!(l.scales_offset, scales_offset, "{name} scales_offset");
+                assert_eq!(l.scales_bytes, scales_bytes, "{name} scales_bytes");
+                assert_eq!(l.device_bytes, device_bytes, "{name} device_bytes");
+                // The layout never overlaps: device_bytes >= codes + scales, and
+                // for the contiguous raw kinds the planes fill the entry exactly.
+                assert!(l.device_bytes >= l.codes_bytes + l.scales_bytes, "{name} overlap");
+                match kind {
+                    EncodingKind::Plain
+                    | EncodingKind::AffineI8Bf16
+                    | EncodingKind::AffineFp8F32
+                    | EncodingKind::AffineFp8Bf16 => {
+                        assert_eq!(
+                            l.device_bytes,
+                            l.codes_bytes + l.scales_bytes,
+                            "{name} raw contiguous"
+                        );
+                    }
+                    _ => {}
+                }
+            };
         for &(name, kind, codes_bytes, scales_offset, scales_bytes, device_bytes) in pinned {
+            assert_geometry(name, kind, codes_bytes, scales_offset, scales_bytes, device_bytes);
+        }
+        // Dense trunk projections may be either TrellisU5 (legacy) or
+        // AffineI8Bf16 (i8-trunk containers); check exact geometry for the
+        // encoding present.
+        let trunk_variants: &[(&str, (u64, u64, u64), (u64, u64, u64))] = &[
+            (
+                "blk.0.ssm_inz.weight",
+                (15_728_640, 49_152, 15_777_792),
+                (25_165_824, 393_216, 25_559_040),
+            ),
+            (
+                "blk.3.attn_qg.weight",
+                (10_485_760, 32_768, 10_518_528),
+                (16_777_216, 262_144, 17_039_360),
+            ),
+        ];
+        for &(name, u5_geom, i8_geom) in trunk_variants {
             let p = placement_of(&rad, name);
             let l = compute_plane_offsets(&rad, &p).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!(l.encoding_kind, kind, "{name} kind");
-            assert_eq!(l.codes_offset, 0, "{name} codes_offset (codes plane always leads)");
-            assert_eq!(l.codes_bytes, codes_bytes, "{name} codes_bytes");
-            assert_eq!(l.scales_offset, scales_offset, "{name} scales_offset");
-            assert_eq!(l.scales_bytes, scales_bytes, "{name} scales_bytes");
-            assert_eq!(l.device_bytes, device_bytes, "{name} device_bytes");
-            // The layout never overlaps: device_bytes >= codes + scales, and
-            // for the contiguous raw kinds the planes fill the entry exactly.
-            assert!(l.device_bytes >= l.codes_bytes + l.scales_bytes, "{name} overlap");
-            match kind {
-                EncodingKind::Plain | EncodingKind::AffineI8Bf16 | EncodingKind::AffineFp8F32
-                | EncodingKind::AffineFp8Bf16 => {
-                    assert_eq!(l.device_bytes, l.codes_bytes + l.scales_bytes, "{name} raw contiguous");
+            match l.encoding_kind {
+                EncodingKind::TrellisU5 => {
+                    let (cb, sb, db) = u5_geom;
+                    assert_geometry(name, EncodingKind::TrellisU5, cb, Some(cb), sb, db);
                 }
-                _ => {}
+                EncodingKind::AffineI8Bf16 => {
+                    let (cb, sb, db) = i8_geom;
+                    assert_geometry(name, EncodingKind::AffineI8Bf16, cb, Some(cb), sb, db);
+                }
+                other => panic!("{name}: expected TrellisU5 or AffineI8Bf16, got {other:?}"),
             }
         }
         // The DFlash2 draft head carries a trailing `zero` plane: the one raw
@@ -609,8 +648,16 @@ mod tests {
         // Wave 24A: the live container carries no literal w4nl scheme — the
         // 10,240 down experts are trellis u4 and count under TrellisU4 above.
         assert_eq!(counts.get(&EncodingKind::W4Nl64A8H).copied().unwrap_or(0), 0);
-        assert_eq!(counts.get(&EncodingKind::TrellisU5).copied().unwrap_or(0), 40);
-        assert_eq!(counts.get(&EncodingKind::AffineI8Bf16).copied().unwrap_or(0), 174);
+        let trellis_u5_count = counts.get(&EncodingKind::TrellisU5).copied().unwrap_or(0);
+        assert!(
+            trellis_u5_count == 40 || trellis_u5_count == 0,
+            "expected 40 TrellisU5 (legacy trunk) or 0 (AffineI8Bf16 trunk), got {trellis_u5_count}"
+        );
+        let expected_affine_i8 = if trellis_u5_count == 0 { 174 + 40 } else { 174 };
+        assert_eq!(
+            counts.get(&EncodingKind::AffineI8Bf16).copied().unwrap_or(0),
+            expected_affine_i8
+        );
         assert_eq!(counts.get(&EncodingKind::AffineFp8F32).copied().unwrap_or(0), 162);
         assert_eq!(counts.get(&EncodingKind::AffineFp8Bf16).copied().unwrap_or(0), 1);
         assert_eq!(counts.get(&EncodingKind::AffineU2F16).copied().unwrap_or(0), 1);

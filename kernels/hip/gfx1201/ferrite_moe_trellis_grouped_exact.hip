@@ -113,7 +113,7 @@ void ferrite_moe_trellis_u4_gate_up_grouped_m16_exact(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..3
     const uint32_t h = lane >> 4;                   // K half: 8 of the 16 K per WMMA step
@@ -322,7 +322,7 @@ __device__ __forceinline__ void ferrite_w58_dn_body(
     // 64-row tiles); the n128 twin passes 128 and the persistent twin
     // passes its loop variable.
     uint32_t ntile = 64u,
-    uint32_t group = blockIdx.y
+    uint32_t group = ferrite_block_y()
 );
 
 extern "C" __global__ __launch_bounds__(128)
@@ -396,7 +396,7 @@ void ferrite_moe_trellis_u4_gate_up_grouped_m16_exact_8w(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..7
     const uint32_t h = lane >> 4;                   // K half: 8 of the 16 K per WMMA step
@@ -885,7 +885,7 @@ __device__ __forceinline__ void ferrite_w44_gu_body(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t h = lane >> 4;
@@ -1185,7 +1185,7 @@ __device__ __forceinline__ void ferrite_w44_dn_body(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t h = lane >> 4;
@@ -1351,7 +1351,7 @@ void ferrite_moe_trellis_u4_down_grouped_m16_exact_2w(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..1
     const uint32_t h = lane >> 4;
@@ -1466,7 +1466,7 @@ void ferrite_moe_trellis_u4_gate_up_grouped_m16_exact_8w_l2(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..7
     const uint32_t h = lane >> 4;                   // K half of the WMMA step
@@ -1634,7 +1634,7 @@ void ferrite_moe_trellis_u4_down_grouped_m16_exact_4w(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..7
     const uint32_t h = lane >> 4;                   // K half of the WMMA step
@@ -1807,7 +1807,7 @@ void ferrite_moe_trellis_u4_gate_up_grouped_m16_exact_nm4(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..3
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
@@ -1965,7 +1965,7 @@ void ferrite_moe_trellis_u4_gate_up_grouped_m16_exact_nm8(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..7
     const uint32_t q = wave >> 1;                   // 32-column quarter 0..3
@@ -2135,7 +2135,7 @@ void ferrite_moe_trellis_u4_down_grouped_m16_exact_nm4(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..3
     const uint32_t h = lane >> 4;                   // K half
@@ -2331,7 +2331,7 @@ __device__ __forceinline__ void ferrite_w50_gu_wide_body(
     // Wave 60A D2-A: the group index as a parameter (default = the
     // fixed-grid launch's blockIdx.y) so the persistent twin can call the
     // body verbatim once per loop iteration.
-    uint32_t group = blockIdx.y
+    uint32_t group = ferrite_block_y()
 ) {
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;          // 0..3
@@ -2874,7 +2874,7 @@ void ferrite_w56_gu_dot(
     uint16_t* __restrict__ out_bf16,
     uint32_t k_dim, uint32_t inter_dim, uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t wave = threadIdx.x >> 5;          // 0..3
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t colw = wave & 1u;                 // the wave's 16-column group
@@ -3283,7 +3283,7 @@ __device__ __forceinline__ void ferrite_w58_dn_body_u32(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;         // 0..3
     const uint32_t h = lane >> 4;                   // K half
@@ -3474,7 +3474,7 @@ __device__ __forceinline__ void ferrite_w58_dn_body_nu(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t h = lane >> 4;
@@ -3626,7 +3626,7 @@ __device__ __forceinline__ void ferrite_w58_gu_trim_body(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t h = lane >> 4;
@@ -3848,7 +3848,7 @@ void ferrite_moe_trellis_u4_gate_up_grouped_m16_exact_wg32_persist(
     uint32_t k_dim, uint32_t inter_dim, uint64_t exp_stride_bytes
 ) {
     const uint32_t stride = gridDim.y;
-    for (uint32_t g = blockIdx.y; ; g += stride) {
+    for (uint32_t g = ferrite_block_y(); ; g += stride) {
         const uint32_t m = __builtin_amdgcn_readfirstlane(grp_counts[g]);
         if (m == 0u) break;   // dense packing: the first zero ends the range
         __syncthreads();
@@ -3876,7 +3876,7 @@ void ferrite_moe_trellis_u4_down_grouped_m16_exact_persist(
     uint64_t exp_stride_bytes
 ) {
     const uint32_t stride = gridDim.y;
-    for (uint32_t g = blockIdx.y; ; g += stride) {
+    for (uint32_t g = ferrite_block_y(); ; g += stride) {
         const uint32_t m = __builtin_amdgcn_readfirstlane(grp_counts[g]);
         if (m == 0u) break;   // dense packing: the first zero ends the range
         __syncthreads();
@@ -4031,7 +4031,7 @@ void ferrite_w65_repack_trellis_u4_unit(
     uint64_t src_exp_stride_bytes,
     uint64_t dst_exp_stride_bytes
 ) {
-    const uint32_t exp_id = blockIdx.y;
+    const uint32_t exp_id = ferrite_block_y();
     if (exp_id >= n_experts) return;
     const uint32_t n_rt = out_dim >> 4;
     const uint32_t nkb = k_dim >> 7;
@@ -4286,7 +4286,7 @@ __device__ __forceinline__ void ferrite_w65_gu_body(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -4524,7 +4524,7 @@ __device__ __forceinline__ void ferrite_w65_dn_body(
     uint64_t exp_stride_bytes
 ) {
     (void)grp_tok_ids;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -4919,7 +4919,7 @@ __device__ __forceinline__ void ferrite_w66_dn_nol_body(
     uint64_t exp_stride_bytes
 ) {
     (void)grp_tok_ids;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -4993,7 +4993,7 @@ __device__ __forceinline__ void ferrite_w66_dn_regwmma_body(
     uint64_t exp_stride_bytes
 ) {
     (void)grp_tok_ids;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -5199,7 +5199,7 @@ __device__ __forceinline__ void ferrite_w66_gu_body(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -5481,7 +5481,7 @@ void ferrite_w66_moe_dotrun_gu_fwht_i8(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -5647,7 +5647,7 @@ void ferrite_w66_moe_dotrun_gu_fwht_i8_ldswmma(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -5829,7 +5829,7 @@ __device__ __forceinline__ void ferrite_w66_gu_fwht_kw2_body(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -6378,7 +6378,7 @@ __device__ __forceinline__ void ferrite_w69b_dn_4blk_body(
     uint64_t exp_stride_bytes
 ) {
     (void)grp_tok_ids;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -6656,7 +6656,7 @@ __device__ __forceinline__ void ferrite_w69b_gu_c12_body(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -7636,7 +7636,7 @@ __device__ __forceinline__ void ferrite_w81_gu_kw1_body(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -7890,7 +7890,7 @@ void ferrite_w82_moe_dotrun_gu_m64(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -8108,7 +8108,7 @@ void ferrite_w82_moe_dotrun_dn_m64(
     uint64_t exp_stride_bytes
 ) {
     (void)grp_tok_ids;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -8421,7 +8421,7 @@ void ferrite_w83_moe_dotrun_gu_m128(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -8693,7 +8693,7 @@ void ferrite_w83_moe_dotrun_dn_m128(
     uint64_t exp_stride_bytes
 ) {
     (void)grp_tok_ids;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -9001,7 +9001,7 @@ __device__ __forceinline__ void ferrite_w84_gu_split_bf16_body(
     uint64_t exp_stride_bytes
 ) {
     constexpr uint32_t M_GRP = NT * 16u;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -9226,7 +9226,7 @@ __device__ __forceinline__ void ferrite_w84_dn_atomic_body(
     uint64_t exp_stride_bytes
 ) {
     constexpr uint32_t M_GRP = NT * 16u;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -9416,7 +9416,7 @@ __device__ __forceinline__ void ferrite_w85_dn_bf16_body(
     uint64_t exp_stride_bytes
 ) {
     constexpr uint32_t M_GRP = NT * 16u;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -9737,7 +9737,7 @@ __device__ __forceinline__ void ferrite_w88_gu_split_bf16_body(
     uint64_t exp_stride_bytes
 ) {
     constexpr uint32_t M_GRP = NT * 16u;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -9934,7 +9934,7 @@ __device__ __forceinline__ void ferrite_w88_dn_pk_bf16_atomic_body(
     uint64_t exp_stride_bytes
 ) {
     constexpr uint32_t M_GRP = NT * 16u;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -10290,7 +10290,7 @@ void ferrite_w92_moe_dotrun_gate_up(
     uint32_t inter_dim,
     uint64_t exp_stride_bytes
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;
@@ -10475,7 +10475,7 @@ void ferrite_w92_moe_dotrun_down(
     uint64_t exp_stride_bytes
 ) {
     (void)grp_tok_ids;
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t exp_id = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(grp_exp_ids[group])) & 255u;
     const uint32_t m_cnt = __builtin_amdgcn_readfirstlane(grp_counts[group]);
     if (m_cnt == 0u) return;

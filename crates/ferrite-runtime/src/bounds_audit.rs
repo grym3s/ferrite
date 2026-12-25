@@ -5246,4 +5246,297 @@ mod tests {
         assert!(is_write_span(s_fb[10].what));
         assert_eq!(s_fb[12].hi - s_fb[12].lo, pt_stride64 * 4);
     }
+
+    #[test]
+    fn affine_i8_in_proj_all_widths_bounds_clean() {
+        use crate::forward_plan::{DecodeGraphPlan, ForwardPlanOptions, PlanPhase};
+        use ferrite_weights::rad::{RAD_ENC_MAX_PLANES, RAD_ENC_STR};
+        use ferrite_weights::{RadEncPlane, RadEncoding, RadFileEntry, RadFilePlane};
+
+        // Build a synthetic 40-layer .rad where ssm_inz.weight and attn_qg.weight
+        // use EncodingKind::AffineI8Bf16 (affine i8 codes + bf16 scale plane).
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        let mut names: Vec<String> = Vec::new();
+        for l in 0..cfg.n_layers {
+            for s in [
+                "attn_hc_inject.weight",
+                "attn_hc_norm.weight",
+                "attn_hc_down.weight",
+                "attn_hc_up.weight",
+                "ffn_hc_inject.weight",
+                "ffn_hc_norm.weight",
+                "ffn_hc_down.weight",
+                "ffn_hc_up.weight",
+                "ffn_gate_inp.weight",
+                "ffn_gate_up_exps.0.weight",
+                "ffn_down_exps.0.weight",
+                "ffn_gate_up_shexp.weight",
+                "ffn_down_shexp.weight",
+                "ffn_gate_shexp.weight",
+            ] {
+                names.push(format!("blk.{l}.{s}"));
+            }
+            if l % 4 == 3 {
+                for s in [
+                    "attn_qg.weight",
+                    "attn_k.weight",
+                    "attn_v.weight",
+                    "attn_output.weight",
+                    "attn_q_norm.weight",
+                    "attn_k_norm.weight",
+                    "qsa_qk.weight",
+                    "qsa_q_norm.weight",
+                    "qsa_k_norm.weight",
+                ] {
+                    names.push(format!("blk.{l}.{s}"));
+                }
+            } else {
+                for s in [
+                    "ssm_inz.weight",
+                    "ssm_ab.weight",
+                    "ssm_conv1d.weight",
+                    "ssm_a_log",
+                    "ssm_dt.bias",
+                    "ssm_norm.weight",
+                    "ssm_out.weight",
+                ] {
+                    names.push(format!("blk.{l}.{s}"));
+                }
+            }
+        }
+        for s in [
+            "blk.1.ple_key.weight",
+            "blk.1.ple_value.weight",
+            "blk.1.ple_norm_key.weight",
+            "blk.1.ple_norm_query.weight",
+            "blk.1.ple_norm_conv.weight",
+            "blk.1.ple_conv.weight",
+            "token_embd.weight",
+            "output.weight",
+            "output_hc_norm.weight",
+            "output_hc_up.weight",
+            "output_hc_down.weight",
+        ] {
+            names.push(s.to_owned());
+        }
+
+        const ENTRY_BYTES: u64 = 4096;
+        let mut blob: Vec<u8> = vec![0];
+        let mut name_offs = Vec::with_capacity(names.len());
+        for n in &names {
+            name_offs.push(blob.len() as u64);
+            blob.extend_from_slice(n.as_bytes());
+            blob.push(0);
+        }
+        let key_nl = blob.len() as u64;
+        blob.extend_from_slice(b"n_layers\0");
+
+        fn enc_family(name: &str) -> (&'static str, u32, u32) {
+            if name.contains("ffn_gate_up_exps.") || name.contains("ffn_down_exps.") {
+                ("trellis", 19, 0)
+            } else if name.ends_with("ssm_inz.weight")
+                || name.ends_with("attn_qg.weight")
+                || name.ends_with("ssm_out.weight")
+                || name.ends_with("attn_k.weight")
+                || name.ends_with("attn_v.weight")
+                || name.ends_with("attn_output.weight")
+                || name.ends_with("ffn_gate_up_shexp.weight")
+                || name.ends_with("ffn_down_shexp.weight")
+                || name.ends_with("ple_key.weight")
+                || name.ends_with("ple_value.weight")
+                || name == "output.weight"
+            {
+                ("affine", 8, 3)
+            } else {
+                ("plain", 3, 0)
+            }
+        }
+        let has_scale = |name: &str| enc_family(name).2 != 0;
+        let n_planes_total: u64 = names.iter().map(|n| if has_scale(n) { 2 } else { 1 }).sum();
+        let mut plane_firsts = Vec::with_capacity(names.len());
+        let mut pcursor = 0u64;
+        for n in &names {
+            plane_firsts.push(pcursor);
+            pcursor += if has_scale(n) { 2 } else { 1 };
+        }
+        let header_size = std::mem::size_of::<ferrite_weights::RadFileHeader>() as u64;
+        let str_off = header_size;
+        let meta_off = str_off + blob.len() as u64;
+        let dir_off = meta_off + 24;
+        let plane_off = dir_off + names.len() as u64 * 136;
+        let enc_off = plane_off + n_planes_total * 16;
+        let data_off = (enc_off + names.len() as u64 * 568 + 7) / 8 * 8;
+        let file_bytes = data_off + names.len() as u64 * ENTRY_BYTES;
+        fn bytes_of<T>(v: &T) -> &[u8] {
+            unsafe {
+                std::slice::from_raw_parts((v as *const T).cast::<u8>(), std::mem::size_of::<T>())
+            }
+        }
+        let header = ferrite_weights::RadFileHeader {
+            magic: ferrite_weights::RAD_MAGIC,
+            version: ferrite_weights::RAD_FORMAT_VER,
+            file_bytes,
+            arch_id: 0,
+            model_name: 0,
+            quant: 0,
+            recipe: 0,
+            created_by: 0,
+            str_off,
+            str_bytes: blob.len() as u64,
+            meta_off,
+            meta_count: 1,
+            dir_off,
+            dir_count: names.len() as u64,
+            plane_off,
+            plane_count: n_planes_total,
+            enc_off,
+            enc_count: names.len() as u64,
+            vocab_off: 0,
+            vocab_bytes: 0,
+            prof_off: 0,
+            prof_count: 0,
+            data_off,
+            data_bytes: names.len() as u64 * ENTRY_BYTES,
+            aux_vocab_off: 0,
+            aux_vocab_bytes: 0,
+            reserved: [0; 6],
+        };
+        let mut file: Vec<u8> = Vec::new();
+        file.extend_from_slice(bytes_of(&header));
+        file.extend_from_slice(&blob);
+        let kv = ferrite_weights::RadFileKv {
+            key: key_nl,
+            kv_type: ferrite_weights::rad::RAD_P_INT,
+            pad: 0,
+            raw_val: cfg.n_layers as u64,
+        };
+        file.extend_from_slice(bytes_of(&kv));
+        for (i, name_off) in name_offs.iter().enumerate() {
+            let layer_num = names[i]
+                .strip_prefix("blk.")
+                .and_then(|r| r.split('.').next())
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(-1);
+            let entry = RadFileEntry {
+                name: *name_off,
+                quantizer: 0,
+                options: 0,
+                enc: i as u32,
+                rank: 2,
+                shape: [2048, 2, 0, 0, 0, 0],
+                layer: layer_num,
+                expert: if names[i].contains("exps.0") { 0 } else { -1 },
+                slot: 0,
+                n_planes: if has_scale(&names[i]) { 2 } else { 1 },
+                plane_first: plane_firsts[i],
+                offset: data_off + i as u64 * ENTRY_BYTES,
+                bytes: ENTRY_BYTES,
+                reserved: [0; 2],
+            };
+            file.extend_from_slice(bytes_of(&entry));
+        }
+        for (i, name) in names.iter().enumerate() {
+            let base = data_off + i as u64 * ENTRY_BYTES;
+            let (_, _, scale_dtype) = enc_family(name);
+            let codes_bytes = if scale_dtype != 0 {
+                ENTRY_BYTES - 1024
+            } else {
+                ENTRY_BYTES
+            };
+            file.extend_from_slice(bytes_of(&RadFilePlane {
+                offset: base,
+                bytes: codes_bytes,
+            }));
+            if scale_dtype != 0 {
+                file.extend_from_slice(bytes_of(&RadFilePlane {
+                    offset: base + codes_bytes,
+                    bytes: 1024,
+                }));
+            }
+        }
+        for name in &names {
+            let (scheme, codes_dtype, scale_dtype) = enc_family(name);
+            let mut enc = RadEncoding {
+                scheme: [0; RAD_ENC_STR],
+                transform: [0; RAD_ENC_STR],
+                n_planes: if scale_dtype != 0 { 2 } else { 1 },
+                reserved: 0,
+                plane: [RadEncPlane {
+                    role: [0; RAD_ENC_STR],
+                    dtype: codes_dtype,
+                    kind: 0,
+                    block: [0, 0],
+                    extent: [0, 0],
+                }; RAD_ENC_MAX_PLANES],
+            };
+            enc.scheme[..scheme.len()].copy_from_slice(scheme.as_bytes());
+            enc.plane[0].role[..5].copy_from_slice(b"codes");
+            if scale_dtype != 0 {
+                enc.plane[1].role[..5].copy_from_slice(b"scale");
+                enc.plane[1].dtype = scale_dtype;
+            }
+            file.extend_from_slice(bytes_of(&enc));
+        }
+        file.resize(file_bytes as usize, 0x5A);
+        let path = std::env::temp_dir().join(format!(
+            "ferrite_bounds_audit_affine_i8_{}.rad",
+            std::process::id()
+        ));
+        std::fs::write(&path, &file).unwrap();
+        let rad = RadContainer::open(&path).expect("open synthetic affine .rad");
+        let plan = WeightUploadPlan::build(&rad, R9700_PROFILE.vram_bytes).expect("plan");
+
+        let opts = ForwardPlanOptions {
+            gdn_in_proj_affine_i8: true,
+            qsa_qg_proj_affine_i8: true,
+            ..ForwardPlanOptions::default()
+        };
+        for &t in &[1usize, 8, 16, 24, 32, 64, 128, 256, 512, 2048] {
+            let mut geo = build_geometry(&rad, &cfg, &plan, t, 1).expect("geometry");
+            assert!(geo.bindings.gdn_in_proj_affine_i8);
+            assert!(geo.bindings.qsa_qg_proj_affine_i8);
+            // Synthetic 4 KiB entries stand in for full weight tensors; keep
+            // write-slice checks strict while sizing total read capacity for
+            // 248K vocab LM-head / dense reads.
+            geo.capacity = geo.capacity.max(4u64 << 30);
+            let tape = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+                &cfg,
+                t,
+                0,
+                cfg.n_layers,
+                true,
+                false,
+                false,
+                false,
+                true,
+                true,
+                false,
+                true,
+                false,
+                opts,
+            );
+            if t == 8 || t == 16 {
+                assert!(tape.steps.iter().any(|s| {
+                    matches!(s.phase, PlanPhase::ExactGdnInProj | PlanPhase::ExactQsaQgProj)
+                        && s.kernel == "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
+                }));
+            }
+            if t == 256 || t == 512 || t == 2048 {
+                assert!(tape.steps.iter().any(|s| {
+                    matches!(s.phase, PlanPhase::ExactGdnInProj | PlanPhase::ExactQsaQgProj)
+                        && s.kernel == "ferrite_w83_dense_i8_proj_bf16_t128"
+                }));
+            }
+            let audit = audit_tape_with_options(
+                &rad, &cfg, &plan, "exact", t, &tape, &geo, 1, 0, 0, false, false,
+            )
+            .expect("audit");
+            assert!(
+                audit.violations.is_empty(),
+                "T={t} affine_i8 bounds violations: {:?}",
+                audit.violations.first()
+            );
+        }
+        let _ = std::fs::remove_file(&path);
+    }
 }

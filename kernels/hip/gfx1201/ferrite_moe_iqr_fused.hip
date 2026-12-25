@@ -25,7 +25,7 @@ void ferrite_moe_iqr_gate_up_silu_had_i8(
     uint32_t inter_dim
 ) {
     const uint32_t grp128 = blockIdx.x;
-    const uint32_t slot = blockIdx.y;
+    const uint32_t slot = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
 
     // Wave 21 belt: clamp the expert id to 0..255 (1-cycle bitwise AND,
@@ -172,7 +172,7 @@ void ferrite_moe_w4nl_down_i8(
     uint32_t inter_dim
 ) {
     const uint32_t row = blockIdx.x * 32u + (threadIdx.x & 31u);
-    const uint32_t slot = blockIdx.y;
+    const uint32_t slot = ferrite_block_y();
     if (row >= hidden_dim) return;
 
     // Wave 21 belt: clamp the expert id to 0..255 (1-cycle bitwise AND,

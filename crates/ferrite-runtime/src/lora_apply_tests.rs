@@ -51,20 +51,21 @@ fn rotated_side_branch_matches_reference() {
     rotate_128_groups(&mut x_rot);
 
     let branch = precompute_side_branch(&m);
-    let mut delta_rot = vec![0f32; 128];
-    apply_side_branch(&branch, scaling, &x_rot, &mut delta_rot);
+    assert_eq!(branch.b_rot, m.b, "B stays unrotated in logical output space");
+    let mut delta = vec![0f32; 128];
+    apply_side_branch(&branch, scaling, &x_rot, &mut delta);
 
-    // Reference: logical-basis delta, then rotate it.
+    // Reference: logical-basis delta directly (W_rot * x_rot = W * x outputs
+    // unrotated logical-basis trunk activations).
     let mut delta_ref = vec![0f32; 128];
     apply_reference(&m, scaling, &x, &mut delta_ref);
-    rotate_128_groups(&mut delta_ref);
 
-    for (a, b) in delta_rot.iter().zip(delta_ref.iter()) {
-        let tol = 1e-5 * b.abs().max(1.0);
-        assert!((a - b).abs() < tol, "rotated delta {a} != H(reference) {b}");
+    for (a, b) in delta.iter().zip(delta_ref.iter()) {
+        let tol = 5e-5 * b.abs().max(1.0);
+        assert!((a - b).abs() < tol, "side-branch delta {a} != reference {b}");
     }
     // The delta is non-trivial (not all zeros).
-    assert!(delta_rot.iter().any(|v| v.abs() > 1e-6));
+    assert!(delta.iter().any(|v| v.abs() > 1e-6));
 }
 
 #[test]

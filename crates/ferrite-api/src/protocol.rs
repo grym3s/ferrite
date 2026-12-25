@@ -17,6 +17,21 @@ pub const HEADER_LEN: usize = 20;
 /// Payloads larger than this are rejected before allocation (16 MiB).
 pub const MAX_PAYLOAD_LEN: u32 = 16 * 1024 * 1024;
 
+/// `Finish` frame status codes.
+pub const FINISH_OK: u8 = 0;
+pub const FINISH_CANCELLED: u8 = 1;
+pub const FINISH_LENGTH: u8 = 2;
+pub const FINISH_BAD_REQUEST: u8 = 3;
+pub const FINISH_ERROR: u8 = 4;
+
+/// Decoded `FrameKind::Finish` payload (`status` + `sent` token count + optional UTF-8 `detail`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FinishInfo {
+    pub status: u8,
+    pub sent: u32,
+    pub detail: String,
+}
+
 /// Frame kinds for protocol v1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u16)]
@@ -322,6 +337,29 @@ pub fn decode_delta(p: &[u8]) -> ProtoResult<u32> {
     Ok(u32::from_le_bytes(b))
 }
 
+/// Encode a `Finish` payload: `status (1 B) + sent (4 B LE u32) + detail UTF-8 bytes`.
+pub fn encode_finish(status: u8, sent: u32, detail: &str) -> Vec<u8> {
+    let mut v = Vec::with_capacity(5 + detail.len());
+    v.push(status);
+    v.extend_from_slice(&sent.to_le_bytes());
+    v.extend_from_slice(detail.as_bytes());
+    v
+}
+
+/// Decode a `Finish` payload (`status + sent + optional UTF-8 detail`),
+/// backward-compatible with legacy 5-byte `Finish` payloads.
+pub fn decode_finish(p: &[u8]) -> ProtoResult<FinishInfo> {
+    if p.len() < 5 {
+        return Err(ProtocolError::BadPayload("finish"));
+    }
+    let status = p[0];
+    let sent = u32::from_le_bytes(p[1..5].try_into().unwrap());
+    let detail = std::str::from_utf8(&p[5..])
+        .map_err(|_| ProtocolError::BadPayload("finish"))?
+        .to_string();
+    Ok(FinishInfo { status, sent, detail })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +507,53 @@ mod tests {
         assert!(matches!(
             decode_token_batch(&[2, 0, 0, 0, 1, 0, 0, 0]),
             Err(ProtocolError::BadPayload("token_batch"))
+        ));
+    }
+
+    #[test]
+    fn finish_info_roundtrip_and_backward_compat() {
+        // Legacy 5-byte Finish payload (empty detail)
+        let mut legacy = vec![FINISH_OK];
+        legacy.extend_from_slice(&42u32.to_le_bytes());
+        assert_eq!(
+            decode_finish(&legacy).unwrap(),
+            FinishInfo {
+                status: FINISH_OK,
+                sent: 42,
+                detail: String::new(),
+            }
+        );
+
+        for (status, sent, detail) in [
+            (FINISH_OK, 128, ""),
+            (FINISH_CANCELLED, 7, "client cancelled"),
+            (FINISH_LENGTH, 2048, "max_tokens reached"),
+            (FINISH_BAD_REQUEST, 0, "prompt token count out of range"),
+            (FINISH_ERROR, 3, "kv pool overflow"),
+        ] {
+            let enc = encode_finish(status, sent, detail);
+            assert_eq!(enc.len(), 5 + detail.len());
+            let dec = decode_finish(&enc).unwrap();
+            assert_eq!(
+                dec,
+                FinishInfo {
+                    status,
+                    sent,
+                    detail: detail.to_string(),
+                }
+            );
+        }
+
+        // Truncated payload rejected
+        assert!(matches!(
+            decode_finish(&[0u8; 4]),
+            Err(ProtocolError::BadPayload("finish"))
+        ));
+        // Invalid UTF-8 in detail rejected
+        let bad_utf8 = [FINISH_ERROR, 0, 0, 0, 0, 0xFF, 0xFE];
+        assert!(matches!(
+            decode_finish(&bad_utf8),
+            Err(ProtocolError::BadPayload("finish"))
         ));
     }
 }

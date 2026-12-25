@@ -297,6 +297,34 @@ mod tests {
             return;
         };
         let rad = crate::rad::RadContainer::open(&path).expect("open live .rad");
+        let idx = (0..rad.header().dir_count as usize)
+            .find(|&i| rad.get_str(rad.entry_raw(i).name) == "blk.0.ssm_inz.weight")
+            .expect("entry blk.0.ssm_inz.weight present");
+        let e = rad.entry_raw(idx);
+        let placement = crate::uploader::WeightPlacement {
+            entry_idx: idx,
+            name: "blk.0.ssm_inz.weight".to_owned(),
+            layer: e.layer,
+            expert: e.expert,
+            tier: crate::rad::MappingTier::VramResident,
+            file_offset: e.offset,
+            bytes: e.bytes,
+            vram_offset: Some(0),
+        };
+        let layout = crate::relayout_gpu::compute_plane_offsets(&rad, &placement)
+            .expect("layout for blk.0.ssm_inz.weight");
+        if layout.encoding_kind == crate::relayout_gpu::EncodingKind::AffineI8Bf16 {
+            eprintln!(
+                "skipping trellis_u5_ssm_inz_matches_libref_on_real_rad: \
+                 blk.0.ssm_inz.weight is AffineI8Bf16 (not TrellisU5)"
+            );
+            return;
+        }
+        assert_eq!(
+            layout.encoding_kind,
+            crate::relayout_gpu::EncodingKind::TrellisU5,
+            "blk.0.ssm_inz.weight expected TrellisU5"
+        );
         let ssm = decode_run0_logical(&rad, "blk.0.ssm_inz.weight");
         check_run0(&ssm, &GT_SSM_INZ_SAMPLES, GT_SSM_INZ_RUN_SUM);
         let qg = decode_run0_logical(&rad, "blk.3.attn_qg.weight");

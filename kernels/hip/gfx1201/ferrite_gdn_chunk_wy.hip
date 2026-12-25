@@ -310,7 +310,7 @@ void ferrite_w81_gdn_wy_prep_c64(
     float sp_thr                             // 20.0
 ) {
     const uint32_t t_count = ctrl->batch_tokens;
-    const uint32_t ci = blockIdx.y;
+    const uint32_t ci = ferrite_block_y();
     const uint32_t c0 = ci * static_cast<uint32_t>(kWyBT);
     if (t_count == 0u || c0 >= t_count) return;
 
@@ -510,7 +510,7 @@ void ferrite_w81_gdn_wy_kkt_c64(
 ) {
     const uint32_t t_count = ctrl->batch_tokens;
     const uint32_t ci = blockIdx.x;
-    const uint32_t hk = blockIdx.y;
+    const uint32_t hk = ferrite_block_y();
     const uint32_t t0 = ci * static_cast<uint32_t>(kWyBT);
     if (t_count == 0u || t0 >= t_count || hk >= n_k_heads) return;
 
@@ -757,7 +757,7 @@ void ferrite_w81_gdn_wy_scan_c64(
 ) {
     const uint32_t t_count = ctrl->batch_tokens;
     const uint32_t bv = blockIdx.x;          // 0 or 1 (64 V-rows per CTA)
-    const uint32_t hv = blockIdx.y;          // 0..n_v_heads-1
+    const uint32_t hv = ferrite_block_y();          // 0..n_v_heads-1
     if (t_count == 0u || bv >= 2u || hv >= n_v_heads) return;
 
     __shared__ __attribute__((aligned(16))) FerriteWyScanSmem s;
@@ -1213,7 +1213,7 @@ void ferrite_w88_gdn_wy_scan_c64_v4(
 ) {
     const uint32_t t_count = ctrl->batch_tokens;
     const uint32_t bv = blockIdx.x;          // 0..3 (32 V-rows per CTA)
-    const uint32_t hv = blockIdx.y;          // 0..n_v_heads-1
+    const uint32_t hv = ferrite_block_y();          // 0..n_v_heads-1
     if (t_count == 0u || bv >= 4u || hv >= n_v_heads) return;
 
     __shared__ __attribute__((aligned(16))) FerriteWyScanV4Smem s;

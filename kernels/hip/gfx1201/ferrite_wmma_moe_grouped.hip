@@ -96,7 +96,7 @@ void ferrite_wmma_moe_trellis_grouped_m16(
     uint32_t k_dim,
     uint32_t inter_dim
 ) {
-    const uint32_t group = blockIdx.y;          // 0..n_active_groups-1
+    const uint32_t group = ferrite_block_y();          // 0..n_active_groups-1
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;     // 0..3
     const uint32_t h = lane >> 4;               // K half: 8 of the 16 K per WMMA step
@@ -300,7 +300,7 @@ void ferrite_wmma_moe_w4nl_down_grouped_m16(
     uint32_t hidden_dim,
     uint32_t inter_dim
 ) {
-    const uint32_t group = blockIdx.y;
+    const uint32_t group = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;     // 0..3
     const uint32_t h = lane >> 4;               // K half

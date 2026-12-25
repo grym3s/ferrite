@@ -6028,6 +6028,54 @@ pub struct Gfx1201LiveBackend {
     steps: u64,
 }
 
+/// Zero-fill `[start..end)` at device address `base` using GPU-speed
+/// `hipMemsetAsync` when available, falling back to 4 MiB pageable H2D
+/// chunks when `hipMemsetAsync` is absent (e.g. unit-test fake shims).
+fn zero_device_span(
+    rt: &HipRuntime,
+    stream: &HipStreamGuard,
+    base: u64,
+    start: usize,
+    end: usize,
+) -> Result<(), EngineError> {
+    if end <= start {
+        return Ok(());
+    }
+    if rt.has_memset_async() {
+        rt.memset_async(
+            (base + start as u64) as *mut std::ffi::c_void,
+            0,
+            end - start,
+            stream.handle(),
+        )?;
+        return Ok(());
+    }
+    let zero_chunk = vec![0u8; 4 * 1024 * 1024];
+    let mut off = start;
+    while off < end {
+        let n = (end - off).min(zero_chunk.len());
+        rt.memcpy_htod_async(
+            (base + off as u64) as *mut std::ffi::c_void,
+            zero_chunk.as_ptr() as *const std::ffi::c_void,
+            n,
+            stream.handle(),
+        )?;
+        off += n;
+    }
+    Ok(())
+}
+
+/// Paged continuous-batching QSA KV supports `i8` only; fail closed on `i4r`.
+fn validate_paged_kv_dtype(dtype: ferrite_kv::KvDtype) -> Result<(), EngineError> {
+    if dtype == ferrite_kv::KvDtype::I4R {
+        return Err(EngineError::Backend(
+            "FERRITE_QSA_KV_DTYPE=i4r is not supported in paged continuous-batching mode: paged QSA KV requires i8"
+                .to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 impl Gfx1201LiveBackend {
     /// Build the live backend over `rt` and `kernels`:
     /// select the single `gfx1201` device, create the stream, `hipMalloc`
@@ -6281,18 +6329,7 @@ impl Gfx1201LiveBackend {
             .map(|s| s.byte_offset + s.byte_len)
             .max()
             .unwrap_or(0);
-        let zero_chunk = vec![0u8; 4 * 1024 * 1024];
-        let mut off = scratch_start;
-        while off < scratch_end {
-            let n = (scratch_end - off).min(zero_chunk.len());
-            rt.memcpy_htod_async(
-                (arena.base_ptr() + off as u64) as *mut std::ffi::c_void,
-                zero_chunk.as_ptr() as *const std::ffi::c_void,
-                n,
-                stream.handle(),
-            )?;
-            off += n;
-        }
+        zero_device_span(&rt, &stream, arena.base_ptr(), scratch_start, scratch_end)?;
         /// Native-endian byte view of a POD slice (x86 host == gfx1201).
         fn bytes_of<T>(v: &[T]) -> &[u8] {
             unsafe { std::slice::from_raw_parts(v.as_ptr().cast::<u8>(), std::mem::size_of_val(v)) }
@@ -7427,10 +7464,37 @@ impl Gfx1201LiveBackend {
         for p in plan.placements.iter().filter(|p| p.tier == MappingTier::VramResident) {
             by_entry.insert(p.entry_idx, p);
         }
-        // One reused staging Vec: `.clear()` inside the staging path keeps
-        // the capacity, so streaming the 10,240 experts produces zero
-        // per-tensor heap churn (the buffer grows once to the largest
-        // device layout).
+        // One reused staging Vec for prepare_tensor_for_device + a reusable
+        // 16 MiB PinnedHost ring buffer so HIP avoids synchronous pageable
+        // bounce copies over OCuLink (falling back to pageable Vec only when
+        // PinnedHost allocation fails).
+        struct PinnedStagingRing<'a> {
+            pin: PinnedHost,
+            stream: &'a HipStreamGuard,
+            off: usize,
+            in_flight: bool,
+        }
+        impl Drop for PinnedStagingRing<'_> {
+            fn drop(&mut self) {
+                if self.in_flight && self.stream.synchronize().is_err() {
+                    self.pin.mark_faulted();
+                }
+            }
+        }
+        let max_entry_bytes = entries
+            .iter()
+            .map(|e| e.layout.device_bytes as usize)
+            .max()
+            .unwrap_or(0);
+        let pinned_cap = max_entry_bytes.clamp(64 * 1024, 16 * 1024 * 1024);
+        let mut pinned_ring = PinnedHost::alloc(&self.rt, pinned_cap).ok().map(|pin| {
+            PinnedStagingRing {
+                pin,
+                stream: &self.stream,
+                off: 0,
+                in_flight: false,
+            }
+        });
         let mut staging: Vec<u8> = Vec::new();
         let mut uploaded = 0u64;
         let mut prev_end = 0u64;
@@ -7468,18 +7532,58 @@ impl Gfx1201LiveBackend {
                 let rt = &self.rt;
                 let stream = self.stream.handle();
                 let emit = |chunk: &[u8]| {
-                    if let Some(ref e) = first_err {
-                        let _ = e;
+                    if first_err.is_some() {
                         return;
                     }
-                    match rt.memcpy_htod_async(
-                        (dst_base + written) as *mut std::ffi::c_void,
-                        chunk.as_ptr() as *const std::ffi::c_void,
-                        chunk.len(),
-                        stream,
-                    ) {
-                        Ok(()) => written += chunk.len() as u64,
-                        Err(e) => first_err = Some(e),
+                    if let Some(ring) = pinned_ring.as_mut() {
+                        let cap = ring.pin.bytes();
+                        for sub in chunk.chunks(cap) {
+                            if ring.off + sub.len() > cap {
+                                if ring.in_flight {
+                                    if let Err(e) = ring.stream.synchronize() {
+                                        first_err = Some(e);
+                                        return;
+                                    }
+                                    ring.in_flight = false;
+                                }
+                                ring.off = 0;
+                            }
+                            ring.pin.as_mut_bytes()[ring.off..ring.off + sub.len()]
+                                .copy_from_slice(sub);
+                            let src = unsafe {
+                                ring.pin
+                                    .as_ptr()
+                                    .cast::<u8>()
+                                    .add(ring.off)
+                                    .cast::<std::ffi::c_void>()
+                            };
+                            match rt.memcpy_htod_async(
+                                (dst_base + written) as *mut std::ffi::c_void,
+                                src,
+                                sub.len(),
+                                stream,
+                            ) {
+                                Ok(()) => {
+                                    ring.off += sub.len();
+                                    ring.in_flight = true;
+                                    written += sub.len() as u64;
+                                }
+                                Err(e) => {
+                                    first_err = Some(e);
+                                    return;
+                                }
+                            }
+                        }
+                    } else {
+                        match rt.memcpy_htod_async(
+                            (dst_base + written) as *mut std::ffi::c_void,
+                            chunk.as_ptr() as *const std::ffi::c_void,
+                            chunk.len(),
+                            stream,
+                        ) {
+                            Ok(()) => written += chunk.len() as u64,
+                            Err(e) => first_err = Some(e),
+                        }
                     }
                 };
                 stream_prepared_chunks(rad, placement, &mut staging, emit)
@@ -7644,7 +7748,16 @@ impl Gfx1201LiveBackend {
         }
         if let Some(buf) = repack_scratch.take() {
             self.stream.synchronize().map_err(EngineError::Hal)?;
+            if let Some(ring) = pinned_ring.as_mut() {
+                ring.in_flight = false;
+            }
             drop(buf);
+        }
+        if let Some(mut ring) = pinned_ring.take() {
+            if ring.in_flight {
+                ring.stream.synchronize().map_err(EngineError::Hal)?;
+                ring.in_flight = false;
+            }
         }
         Ok(uploaded)
     }
@@ -10501,6 +10614,7 @@ impl Gfx1201LiveBackend {
         plan: &WeightUploadPlan,
         rad: Option<&RadContainer>,
     ) -> Result<Self, EngineError> {
+        validate_paged_kv_dtype(ferrite_kv::KvDtype::from_env())?;
         Self::new_with_bindings_exact_inner(
             rt,
             kernels,
@@ -10629,29 +10743,15 @@ impl Gfx1201LiveBackend {
         arena.freeze();
         rt.counters.freeze();
 
-        // Zero-fill BOTH scratch spans (<= 4 MiB chunks), then the
-        // startup constant tables: the exact MoE slot -> token ids and
-        // the exact RoPE cos/sin planes at `cfg.rope_theta`.
-        let zero_chunk = vec![0u8; 4 * 1024 * 1024];
-        let zero_span = |base: u64, start: usize, end: usize| -> Result<(), EngineError> {
-            let mut off = start;
-            while off < end {
-                let n = (end - off).min(zero_chunk.len());
-                rt.memcpy_htod_async(
-                    (base + off as u64) as *mut std::ffi::c_void,
-                    zero_chunk.as_ptr() as *const std::ffi::c_void,
-                    n,
-                    stream.handle(),
-                )?;
-                off += n;
-            }
-            Ok(())
-        };
+        // Zero-fill BOTH scratch spans via GPU memset_async (falling back to
+        // 4 MiB H2D chunks when hipMemsetAsync is unavailable), then upload the
+        // startup constant tables: the exact MoE slot -> token ids and the
+        // exact RoPE cos/sin planes at `cfg.rope_theta`.
         let arena_base = arena.base_ptr();
         let compact_end = scratch.slices().iter().map(|s| s.byte_offset + s.byte_len).max().unwrap_or(0);
-        zero_span(arena_base, scratch.slices()[0].byte_offset, compact_end)?;
+        zero_device_span(&rt, &stream, arena_base, scratch.slices()[0].byte_offset, compact_end)?;
         let exact_end = exact_scratch.slices().iter().map(|s| s.byte_offset + s.byte_len).max().unwrap_or(0);
-        zero_span(arena_base, exact_scratch.slices()[0].byte_offset, exact_end)?;
+        zero_device_span(&rt, &stream, arena_base, exact_scratch.slices()[0].byte_offset, exact_end)?;
         // MoE slot -> token ids: [0 x top_k, 1 x top_k, ...].
         let slot_tok: Vec<u32> = (0..max_batch)
             .flat_map(|tok| std::iter::repeat(tok as u32).take(cfg.experts_top_k))
@@ -20725,5 +20825,13 @@ long fake_get(const char* name) {{
             exact.qsa_k_pages_all.byte_offset as u64,
             "qsa_idx 0 layer base = plane base (arena_base = 0)"
         );
+    }
+
+    #[test]
+    fn paged_qsa_fails_closed_on_i4r_kv_dtype() {
+        assert!(validate_paged_kv_dtype(ferrite_kv::KvDtype::I8).is_ok());
+        let err = validate_paged_kv_dtype(ferrite_kv::KvDtype::I4R).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("i4r") && msg.contains("i8"), "unexpected err: {msg}");
     }
 }

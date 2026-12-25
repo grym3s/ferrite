@@ -50,3 +50,34 @@ fn scripted_constrained_generation_stays_in_grammar_and_idle_has_zero_mask_kerne
     assert_eq!(idle.select(&[], 77), Some(77));
     assert_eq!(idle.mask_kernel_launches(), 0);
 }
+
+#[test]
+fn object_schema_allows_256_alternatives_and_rejects_257() {
+    let vals_16: Vec<usize> = (0..16).collect();
+    let ok_256 = JsonSchemaGrammar::compile(&json!({
+        "type": "object",
+        "properties": {"a": {"enum": vals_16}, "b": {"enum": vals_16}},
+        "required": ["a", "b"],
+        "additionalProperties": false
+    }))
+    .unwrap();
+    assert_eq!(ok_256.utf8_alternatives().len(), 256);
+
+    let vals_17: Vec<usize> = (0..17).collect();
+    let err_257 = JsonSchemaGrammar::compile(&json!({
+        "type": "object",
+        "properties": {"a": {"enum": vals_16}, "b": {"enum": vals_17}},
+        "required": ["a", "b"],
+        "additionalProperties": false
+    }));
+    assert!(err_257.is_err());
+}
+
+#[test]
+fn token_mask_is_complete_does_not_truncate_prefix_overlapping_alternatives() {
+    let mask = TokenMask::new(vec![vec![b'1' as u32], vec![b'1' as u32, b'2' as u32]]).unwrap();
+    assert!(mask.accepts(&[b'1' as u32]));
+    assert!(!mask.is_complete(&[b'1' as u32]));
+    assert_eq!(mask.select(&[b'1' as u32], b'2' as u32), Some(b'2' as u32));
+    assert!(mask.is_complete(&[b'1' as u32, b'2' as u32]));
+}

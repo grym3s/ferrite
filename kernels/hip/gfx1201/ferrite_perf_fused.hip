@@ -616,7 +616,7 @@ void ferrite_w46b_write_f32_norm_scalar(
     uint32_t hn                           // 8192
 ) {
     const uint32_t b = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -775,7 +775,7 @@ void ferrite_hc_write_and_grouped_rmsnorm(
     uint32_t hn                           // 8192
 ) {
     const uint32_t b = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -823,7 +823,7 @@ void ferrite_hc_write_f32_and_grouped_rmsnorm(
     uint32_t hn                           // 8192
 ) {
     const uint32_t b = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -877,7 +877,7 @@ void ferrite_w46b_write_f32_norm_vec(
     uint32_t hn                           // 8192
 ) {
     const uint32_t b = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -1003,7 +1003,7 @@ void ferrite_hc_write_residual_f32_tok_slots(
     uint32_t top_k
 ) {
     const uint32_t blk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
 
     const float g0 = ferrite_readfirstlane_f32(inj_f32[static_cast<uint64_t>(tok) * 4u + 0u]);
@@ -1058,7 +1058,7 @@ void ferrite_hc_write_f32_and_grouped_rmsnorm_slots(
     uint32_t top_k
 ) {
     const uint32_t b = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -1245,7 +1245,7 @@ void ferrite_w64c_hc_write_pre(
     uint32_t hn
 ) {
     const uint32_t b = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t warp = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -1416,7 +1416,7 @@ void ferrite_w84_hc_write_residual_f32_combined(
     uint32_t hidden_dim
 ) {
     const uint32_t blk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
 
     const uint64_t inj_base = static_cast<uint64_t>(tok) * 4u;
@@ -1693,7 +1693,7 @@ void ferrite_w85_hc_write_residual_bf16_slots(
     uint32_t top_k
 ) {
     const uint32_t blk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
 
     const uint64_t inj_base = static_cast<uint64_t>(tok) * 4u;
@@ -1749,7 +1749,7 @@ void ferrite_w86_hc_enter_broadcast_bf16(
     uint32_t hc_m,                           // 4
     uint32_t n_tokens
 ) {
-    const uint32_t t = blockIdx.y;
+    const uint32_t t = ferrite_block_y();
     if (t >= n_tokens) return;
     const uint32_t e = blockIdx.x * 256u + threadIdx.x * 8u;
     if (e + 7u >= hidden_dim) return;

@@ -31,7 +31,7 @@ void ferrite_attn_qsa_decode_h256_gqa8_bs4_i8(
     float attn_scale
 ) {
     const uint32_t q_head = blockIdx.x;       // 0..15
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
@@ -614,7 +614,7 @@ void ferrite_attn_qsa_exact_i8(
     float attn_scale                           // 1/sqrt(256) = 0.0625
 ) {
     const uint32_t q_head = blockIdx.x;        // 0..15
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t kv_head = q_head >> 3;      // GQA = 8 (16 Q heads / 2 KV heads)
     const uint32_t pos_q = __builtin_amdgcn_readfirstlane(positions[tok]);
@@ -711,7 +711,7 @@ void ferrite_attn_qsa_exact_i8_multiseq(
 ) {
     const uint32_t q_head = blockIdx.x;        // 0..15
     const uint32_t seq = blockIdx.z;           // lockstep sequence
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t row = seq * tok_row + tok;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t kv_head = q_head >> 3;      // GQA = 8 (16 Q heads / 2 KV heads)
@@ -788,7 +788,7 @@ void ferrite_w68c_attn_qsa_exact_i8_pre(
     float attn_scale
 ) {
     const uint32_t q_head = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t kv_head = q_head >> 3;
     const uint32_t pos_q = __builtin_amdgcn_readfirstlane(positions[tok]);
@@ -917,7 +917,7 @@ void ferrite_w68c_attn_qsa_exact_i8_multiseq_pre(
 ) {
     const uint32_t q_head = blockIdx.x;
     const uint32_t seq = blockIdx.z;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t row = seq * tok_row + tok;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t kv_head = q_head >> 3;
@@ -1059,7 +1059,7 @@ void ferrite_w79c_attn_qsa_exact_i8_splitkv4(
     float attn_scale
 ) {
     const uint32_t q_head = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
@@ -1181,7 +1181,7 @@ void ferrite_attn_qsa_exact_i4r(
     float attn_scale                           // 1/sqrt(256) = 0.0625
 ) {
     const uint32_t q_head = blockIdx.x;        // 0..15
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t kv_head = q_head >> 3;      // GQA = 8 (16 Q heads / 2 KV heads)
     const uint32_t pos_q = __builtin_amdgcn_readfirstlane(positions[tok]);
@@ -1257,7 +1257,7 @@ void ferrite_w79c_attn_qsa_exact_i4r_splitkv4(
     float attn_scale
 ) {
     const uint32_t q_head = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
@@ -1377,7 +1377,7 @@ void ferrite_attn_qsa_exact_i4r_multiseq(
 ) {
     const uint32_t q_head = blockIdx.x;        // 0..15
     const uint32_t seq = blockIdx.z;           // lockstep sequence
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t row = seq * tok_row + tok;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t kv_head = q_head >> 3;
@@ -1464,7 +1464,7 @@ void ferrite_w81_attn_qsa_exact_gqa8_i8(
     float attn_scale                           // 1/sqrt(256) = 0.0625
 ) {
     const uint32_t kv_head = blockIdx.x;       // 0..1
-    const uint32_t tok = blockIdx.y;           // 0..T-1
+    const uint32_t tok = ferrite_block_y();           // 0..T-1
     const uint32_t tid = threadIdx.x;          // 0..255
     const uint32_t wave = tid >> 5;            // 0..7 (8 Q heads per KV head)
     const uint32_t lane = tid & 31u;           // 0..31
@@ -1718,7 +1718,7 @@ void ferrite_w81_attn_qsa_exact_gqa8_wmma_i8(
     float attn_scale                           // 1/sqrt(256) = 0.0625
 ) {
     const uint32_t kv_head = blockIdx.x;       // 0..1
-    const uint32_t tok = blockIdx.y;           // 0..T-1
+    const uint32_t tok = ferrite_block_y();           // 0..T-1
     const uint32_t tid = threadIdx.x;          // 0..127
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5); // 0..3
     const uint32_t lane = tid & 31u;           // 0..31
@@ -2432,7 +2432,7 @@ void ferrite_w81_attn_qsa_pair_i8(
     const uint32_t c     = lane & 15u;                                       // 0..15
     const uint32_t h     = lane >> 4u;                                       // 0..1
     const uint32_t kv_head   = __builtin_amdgcn_readfirstlane(blockIdx.x);   // 0..1
-    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     const uint32_t r0    = tok_group * 2u;
     const uint32_t r1    = r0 + 1u;
     if (r0 >= t_total) return;
@@ -2895,7 +2895,7 @@ void ferrite_w88_attn_qsa_pair_i8_lds(
     const uint32_t c     = lane & 15u;                                       // 0..15
     const uint32_t h     = lane >> 4u;                                       // 0..1
     const uint32_t kv_head   = __builtin_amdgcn_readfirstlane(blockIdx.x);   // 0..1
-    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     const uint32_t r0    = tok_group * 2u;
     const uint32_t r1    = r0 + 1u;
     if (r0 >= t_total) return;
@@ -3091,7 +3091,7 @@ void ferrite_w83_attn_qsa_pair_splitkv_i8(
     const uint32_t c     = lane & 15u;                                       // 0..15
     const uint32_t h     = lane >> 4u;                                       // 0..1
     const uint32_t kv_head   = __builtin_amdgcn_readfirstlane(blockIdx.x);   // 0..1
-    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     const uint32_t split_id  = __builtin_amdgcn_readfirstlane(blockIdx.z);
     const uint32_t n_splits  = __builtin_amdgcn_readfirstlane(gridDim.z);
     const uint32_t r0    = tok_group * 2u;
@@ -3297,7 +3297,7 @@ void ferrite_w83_attn_qsa_pair_splitkv_combine(
 ) {
     if (n_splits == 0u) return;
     const uint32_t q_head = blockIdx.x;            // 0..15
-    const uint32_t tok    = blockIdx.y;            // 0..T-1
+    const uint32_t tok    = ferrite_block_y();            // 0..T-1
     const uint32_t tid    = threadIdx.x;           // 0..63
     const uint32_t grp    = tid >> 5u;             // 0..1 (128-ch FWHT group)
     const uint32_t lane   = tid & 31u;             // 0..31
@@ -3729,7 +3729,7 @@ void ferrite_w97_attn_qsa_exact_i8_paged(
     uint32_t tok_per_seq
 ) {
     const uint32_t q_head = blockIdx.x;        // 0..15
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t kv_head = q_head >> 3;      // GQA = 8
     const uint32_t pos_q = __builtin_amdgcn_readfirstlane(positions[tok]);
@@ -3798,7 +3798,7 @@ void ferrite_w97_attn_qsa_splitkv4_i8_paged(
     uint32_t tok_per_seq
 ) {
     const uint32_t q_head = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
@@ -3923,8 +3923,8 @@ void ferrite_w97_attn_qsa_pair_splitkv_i8_paged(
 
     const uint32_t toks_per_tile = __builtin_amdgcn_readfirstlane((blockDim.x >> 5u) * 2u);
     const uint32_t tiles_per_seq = (tok_per_seq + toks_per_tile - 1u) / toks_per_tile;
-    const uint32_t batch_idx  = __builtin_amdgcn_readfirstlane(blockIdx.y / tiles_per_seq);
-    const uint32_t local_tile = __builtin_amdgcn_readfirstlane(blockIdx.y - batch_idx * tiles_per_seq);
+    const uint32_t batch_idx  = __builtin_amdgcn_readfirstlane(ferrite_block_y() / tiles_per_seq);
+    const uint32_t local_tile = __builtin_amdgcn_readfirstlane(ferrite_block_y() - batch_idx * tiles_per_seq);
     const uint32_t slot       = __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, batch_idx));
     const uint32_t* __restrict__ pt = page_table + static_cast<uint64_t>(slot) * pt_stride;
 
@@ -4137,7 +4137,7 @@ void ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged(
     uint32_t pt_stride
 ) {
     const uint32_t kv_head = blockIdx.x;       // 0..1
-    const uint32_t tok = blockIdx.y;           // 0..T-1
+    const uint32_t tok = ferrite_block_y();           // 0..T-1
     const uint32_t tid = threadIdx.x;          // 0..127
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5); // 0..3
     const uint32_t lane = tid & 31u;           // 0..31
@@ -4427,7 +4427,7 @@ void ferrite_w97_attn_qsa_pair_i8_lds_paged(
     const uint32_t c     = lane & 15u;
     const uint32_t h     = lane >> 4u;
     const uint32_t kv_head   = __builtin_amdgcn_readfirstlane(blockIdx.x);
-    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(blockIdx.y);
+    const uint32_t tok_group = __builtin_amdgcn_readfirstlane(ferrite_block_y());
     const uint32_t r0    = tok_group * 2u;
     const uint32_t r1    = r0 + 1u;
     if (r0 >= t_total) return;

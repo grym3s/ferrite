@@ -12,7 +12,6 @@ use std::{collections::BTreeMap, path::Path};
 
 use crate::forward_plan::{DecodeGraphPlan, KernelStep, PlanPhase};
 use crate::lora::{LoraAdapter, LoraError};
-use crate::lora_safetensors::SafetensorsFile;
 
 #[cfg(test)]
 #[path = "lora_runtime_tests.rs"]
@@ -39,12 +38,11 @@ impl LoraRuntime {
         Self::default()
     }
 
-    /// Parse + validate + cache one adapter from a .safetensors file.
-    /// The base weights are untouched; the adapter is inert until
-    /// activated.
+    /// Parse + validate + cache one adapter from a .safetensors file (honoring
+    /// sibling `adapter_config.json` when present). The base weights are
+    /// untouched; the adapter is inert until activated.
     pub fn load_adapter(&mut self, name: &str, path: &Path) -> Result<(), LoraError> {
-        let file = SafetensorsFile::open(path)?;
-        let adapter = LoraAdapter::from_safetensors(name, &file)?;
+        let adapter = LoraAdapter::from_safetensors_path(name, path)?;
         self.adapters.insert(name.to_string(), adapter);
         Ok(())
     }

@@ -51,7 +51,7 @@ void ferrite_lm_head_i8_argmax(
     __shared__ int32_t s_best_id[8];
 
     const uint32_t chunk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -163,7 +163,7 @@ void ferrite_lm_head_i8_argmax_batched_scalar(
     const uint32_t n_waves = blockDim.x >> 5;
     const uint32_t n_chunks = (vocab + 31u) / 32u;
     const uint32_t groups = hidden / 128u;
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
 
     // Cooperative staging of the tile's t_cnt activation rows + scales.
@@ -331,7 +331,7 @@ __device__ __forceinline__ void ferrite_w45_lm_head_body(
     const uint32_t h = lane >> 4;    // row half: 8 of the wave's 16 rows
 
     const uint32_t groups = hidden / 128u;
-    const uint32_t t0 = blockIdx.y * NT;
+    const uint32_t t0 = ferrite_block_y() * NT;
     const uint32_t t_cnt = min(NT, t_total - t0);
     const uint32_t row_base = blockIdx.x * 128u + wave * 16u;
     const uint32_t row_block = blockIdx.x * 128u;
@@ -553,7 +553,7 @@ __device__ __forceinline__ void ferrite_w61c_lm_head_wmma_body(FERRITE_W45_LM_HE
     const uint32_t h = lane >> 4u;
 
     const uint32_t groups = hidden >> 7u;
-    const uint32_t t0 = blockIdx.y * NT;
+    const uint32_t t0 = ferrite_block_y() * NT;
     const uint32_t t_cnt = min(NT, t_total - t0);
     const uint32_t row_block = blockIdx.x * 128u;
     const uint32_t row_base = row_block + wave * 16u;
@@ -778,7 +778,7 @@ void ferrite_lm_head_w4_vocab(
     __shared__ int32_t s_best_id[8];
 
     const uint32_t chunk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -929,7 +929,7 @@ void ferrite_w68b_lm_head_scalar_pre(FERRITE_W45_LM_HEAD_ARGS) {
     const uint32_t n_waves = blockDim.x >> 5;
     const uint32_t n_chunks = (vocab + 31u) / 32u;
     const uint32_t groups = hidden / 128u;
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
 
     for (uint32_t tt = 0u; tt < t_cnt; ++tt) {
@@ -1206,7 +1206,7 @@ void ferrite_lm_head_i8p_screen(
     const uint32_t lane = tid & 31u;
     const uint32_t groups = hidden / 128u;
     const uint32_t n_chunks = (vocab + 31u) / 32u;
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
     const uint32_t hi_row_bytes = hidden / 2u;
 
@@ -1398,7 +1398,7 @@ void ferrite_lm_head_i8p_exact(
     const uint32_t n_waves = blockDim.x >> 5u;
     const uint32_t n_chunks = (vocab + 31u) / 32u;
     const uint32_t groups = hidden / 128u;
-    const uint32_t t0 = blockIdx.y * 8u;
+    const uint32_t t0 = ferrite_block_y() * 8u;
     const uint32_t t_cnt = min(8u, t_total - t0);
 
     // Wave 76A chunk skip: the chunk is alive when SOME token's max upper

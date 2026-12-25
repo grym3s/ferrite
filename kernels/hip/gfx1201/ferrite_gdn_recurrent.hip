@@ -25,7 +25,7 @@ void ferrite_gdn_recurrent_k128_v128(
     uint32_t n_v_heads
 ) {
     const uint32_t v_row = blockIdx.x;        // 0..127
-    const uint32_t v_head = blockIdx.y;       // 0..n_v_heads-1
+    const uint32_t v_head = ferrite_block_y();       // 0..n_v_heads-1
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t k_head = v_head % n_k_heads;
     const uint32_t t_count = ctrl->batch_tokens;
@@ -160,7 +160,7 @@ __device__ __forceinline__ void ferrite_w45_gdn_chain_body(
 ) {
     const uint32_t wave = threadIdx.x >> 5;     // 0..3
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t hv = blockIdx.y;          // v_head 0..n_v_heads-1
+    const uint32_t hv = ferrite_block_y();          // v_head 0..n_v_heads-1
     const uint32_t t_count = ctrl->batch_tokens;
     const uint32_t n_v = gridDim.y;
     const uint32_t grp = n_v / n_k_heads;    // v heads per k head (2)
@@ -360,7 +360,7 @@ __device__ __forceinline__ void ferrite_w41_gdn_spec_body(
 ) {
     const uint32_t wave = threadIdx.x >> 5;     // 0..3
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t hv = blockIdx.y;          // v_head 0..n_v_heads-1
+    const uint32_t hv = ferrite_block_y();          // v_head 0..n_v_heads-1
     const uint32_t t_count = ctrl->batch_tokens;
     const uint32_t n_v = gridDim.y;
     const uint32_t grp = n_v / n_k_heads;    // v heads per k head (2)
@@ -573,7 +573,7 @@ __device__ __forceinline__ void ferrite_w41_gdn_commit_body(
 ) {
     const uint32_t wave = threadIdx.x >> 5;     // 0..3
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t hv = blockIdx.y;             // v_head 0..n_v_heads-1
+    const uint32_t hv = ferrite_block_y();             // v_head 0..n_v_heads-1
     const uint32_t z = blockIdx.z;
     const uint32_t gdn = z / c_seqs;
     const uint32_t seq = z - gdn * c_seqs;
@@ -778,7 +778,7 @@ void ferrite_gdn_norm_gate_had_i8(
     uint32_t act_sigmoid                   // 1 = sigmoid (container), 0 = silu
 ) {
     const uint32_t t = blockIdx.x;
-    const uint32_t hv = blockIdx.y;
+    const uint32_t hv = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint64_t row_base = (static_cast<uint64_t>(t) * n_v_heads + hv) * 128u + lane * 4u;
 
@@ -869,7 +869,7 @@ __device__ __forceinline__ void ferrite_w41_gdn_multiseq_body(
 ) {
     const uint32_t wave = threadIdx.x >> 5;     // 0..3
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t hv = blockIdx.y;          // v_head 0..n_v-1
+    const uint32_t hv = ferrite_block_y();          // v_head 0..n_v-1
     const uint32_t seq = blockIdx.z;         // lockstep sequence 0..n_seqs-1
     const uint32_t t_count = ctrl->batch_tokens;   // 1 in batched decode
     const uint32_t n_v = gridDim.y;
@@ -1123,7 +1123,7 @@ void ferrite_gdn_norm_gate_had_i8_batched(
     uint64_t out_scales_row_stride
 ) {
     const uint32_t hv = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint64_t row_base = (static_cast<uint64_t>(tok) * n_v_heads + hv) * 128u + lane * 4u;
     const uint64_t z_base = static_cast<uint64_t>(tok) * z_row_stride + hv * 128u + lane * 4u;
@@ -1208,7 +1208,7 @@ void ferrite_gdn_recurrent_exact_spec_snap(
 ) {
     const uint32_t wave = threadIdx.x >> 5;     // 0..3
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t hv = blockIdx.y;          // v_head 0..n_v_heads-1
+    const uint32_t hv = ferrite_block_y();          // v_head 0..n_v_heads-1
     const uint32_t t_count = ctrl->batch_tokens;
     const uint32_t n_v = gridDim.y;
     const uint32_t grp = n_v / n_k_heads;    // v heads per k head (2)
@@ -1408,7 +1408,7 @@ template <uint32_t E, bool VEC_SNAP = false, bool PRECOMP = false, bool SNAP_BF1
 __device__ __forceinline__ void ferrite_w45_gdn_snap7_body(FERRITE_W45_GDN_SNAP7_ARGS) {
     const uint32_t wave = threadIdx.x >> 5;     // 0..3
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t hv = blockIdx.y;
+    const uint32_t hv = ferrite_block_y();
     const uint32_t t_count = ctrl->batch_tokens;
     const uint32_t n_v = gridDim.y;
     const uint32_t grp = n_v / n_k_heads;
@@ -1718,7 +1718,7 @@ void ferrite_gdn_recurrent_exact_spec_mlp4(
     constexpr uint32_t E = 4u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t hv = blockIdx.y;
+    const uint32_t hv = ferrite_block_y();
     const uint32_t t_count = ctrl->batch_tokens;
     const uint32_t n_v = gridDim.y;
     const uint32_t grp = n_v / n_k_heads;
@@ -2033,7 +2033,7 @@ void ferrite_gdn_recurrent_exact_spec_mlp8(
     constexpr uint32_t E = 8u;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t hv = blockIdx.y;
+    const uint32_t hv = ferrite_block_y();
     const uint32_t t_count = ctrl->batch_tokens;
     const uint32_t n_v = gridDim.y;
     const uint32_t grp = n_v / n_k_heads;
@@ -2235,7 +2235,7 @@ void ferrite_w58_spec_restore_state(
         state_all + (static_cast<uint64_t>(blockIdx.x) * carved_ns + seq) * state_el);
     const uint64_t total_vec = state_el >> 2;
     const uint64_t chunk = (total_vec + gridDim.y - 1u) / gridDim.y;
-    const uint64_t v_beg = static_cast<uint64_t>(blockIdx.y) * chunk;
+    const uint64_t v_beg = static_cast<uint64_t>(ferrite_block_y()) * chunk;
     const uint64_t v_end = (v_beg + chunk < total_vec) ? (v_beg + chunk) : total_vec;
     uint64_t v = v_beg + threadIdx.x;
     for (; v + 3u * 256u < v_end; v += 4u * 256u) {
@@ -2274,7 +2274,7 @@ void ferrite_w58_spec_restore_conv(
         conv_all + (static_cast<uint64_t>(blockIdx.x) * carved_ns + seq) * hist_el);
     const uint64_t total_vec = hist_el >> 3;
     const uint64_t chunk = (total_vec + gridDim.y - 1u) / gridDim.y;
-    const uint64_t v_beg = static_cast<uint64_t>(blockIdx.y) * chunk;
+    const uint64_t v_beg = static_cast<uint64_t>(ferrite_block_y()) * chunk;
     const uint64_t v_end = (v_beg + chunk < total_vec) ? (v_beg + chunk) : total_vec;
     uint64_t v = v_beg + threadIdx.x;
     for (; v + 3u * 256u < v_end; v += 4u * 256u) {
@@ -2408,7 +2408,7 @@ void ferrite_w58_gdn_conv_recurrent_spec(
     const uint32_t wave = threadIdx.x >> 5;     // 0..3
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t tid = threadIdx.x;
-    const uint32_t hv = blockIdx.y;
+    const uint32_t hv = ferrite_block_y();
     const uint32_t gx = blockIdx.x;             // 0..1: the v segment split
     const uint32_t t_count = min(ctrl->batch_tokens, 8u);
     const uint32_t n_v = gridDim.y;
@@ -2704,7 +2704,7 @@ void ferrite_w59_gdn_conv_recurrent_spec_2ex(
     const uint32_t wave = threadIdx.x >> 5;     // 0..3
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t tid = threadIdx.x;
-    const uint32_t hv = blockIdx.y;
+    const uint32_t hv = ferrite_block_y();
     const uint32_t gx = blockIdx.x;             // 0..1: the v segment split
     const uint32_t t_count = min(ctrl->batch_tokens, 8u);
     const uint32_t n_v = gridDim.y;
@@ -2977,7 +2977,7 @@ void ferrite_w63c_gdn_norm_pre(
     uint64_t out_scales_row_stride
 ) {
     const uint32_t hv = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint64_t row_base = (static_cast<uint64_t>(tok) * n_v_heads + hv) * 128u + lane * 4u;
 
@@ -3064,7 +3064,7 @@ void ferrite_w64c_gdn_spec_pre(
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t tid = threadIdx.x;
-    const uint32_t hv = blockIdx.y;
+    const uint32_t hv = ferrite_block_y();
     const uint32_t gx = blockIdx.x;
     const uint32_t t_count = min(ctrl->batch_tokens, 8u);
     const uint32_t n_v = gridDim.y;
@@ -4024,7 +4024,7 @@ void ferrite_w81_gdn_prefill_splitv(
     const uint32_t wave = tid >> 5;        // 0..3
     const uint32_t lane = tid & 31u;       // 0..31
     const uint32_t v_chunk = blockIdx.x;   // 0..3 (32 V-rows per CTA)
-    const uint32_t hv = blockIdx.y;        // 0..n_v-1
+    const uint32_t hv = ferrite_block_y();        // 0..n_v-1
     const uint32_t n_v = gridDim.y;
     const uint32_t grp = n_v / n_k_heads;
     const uint32_t kh = hv / grp;
@@ -4712,7 +4712,7 @@ void ferrite_w90_gdn_spec_restore_state_fp16snap(
         state_all + (static_cast<uint64_t>(blockIdx.x) * carved_ns + seq) * state_el);
     const uint64_t total_vec = state_el >> 2;
     const uint64_t chunk = (total_vec + gridDim.y - 1u) / gridDim.y;
-    const uint64_t v_beg = static_cast<uint64_t>(blockIdx.y) * chunk;
+    const uint64_t v_beg = static_cast<uint64_t>(ferrite_block_y()) * chunk;
     const uint64_t v_end = (v_beg + chunk < total_vec) ? (v_beg + chunk) : total_vec;
     uint64_t v = v_beg + threadIdx.x;
     for (; v + 3u * 256u < v_end; v += 4u * 256u) {
@@ -4760,7 +4760,7 @@ void ferrite_w97_spec_restore_ple_slots(
     uint16_t* __restrict__       hist_s = ple_hist + static_cast<uint64_t>(slot)      * pre_seq_el;
 
     const uint64_t ch_stride = static_cast<uint64_t>(gridDim.y) * 256u;
-    for (uint64_t ch = static_cast<uint64_t>(blockIdx.y) * 256u + threadIdx.x;
+    for (uint64_t ch = static_cast<uint64_t>(ferrite_block_y()) * 256u + threadIdx.x;
          ch < ple_hn;
          ch += ch_stride)
     {

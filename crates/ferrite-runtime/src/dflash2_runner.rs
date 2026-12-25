@@ -969,6 +969,48 @@ pub struct Dflash2KernelTable<'k> {
     pub draft_head_topk_batch_listed: &'k HipFunction,
 }
 
+impl<'k> Dflash2KernelTable<'k> {
+    /// Resolve every DFlash2 kernel entry point from an already-loaded
+    /// [`LoadedKernelTable`], avoiding a second HSACO load at startup.
+    pub fn from_loaded(kernels: &'k LoadedKernelTable) -> Result<Self, RuntimeError> {
+        let kfn = |name: &str| {
+            kernels
+                .kernel(name)
+                .map_err(|e| RuntimeError::Bindings(format!("kernel {name}: {e}")))
+        };
+        Ok(Self {
+            rmsnorm: kfn("ferrite_dflash_rmsnorm_bf16")?,
+            qknorm_rope: kfn("ferrite_dflash_qknorm_rope_h128")?,
+            cross_self_attn: kfn("ferrite_dflash_cross_self_attn_h128")?,
+            swiglu: kfn("ferrite_dflash_swiglu_bf16")?,
+            draft_head: kfn("ferrite_dflash_draft_head_u2_argmax")?,
+            draft_head_batched: kfn("ferrite_dflash_draft_head_u2_argmax_t7")?,
+            draft_head_r4: kfn("ferrite_dflash_draft_head_u2_argmax_r4")?,
+            partial_fold: kfn("ferrite_dflash_partial_fold")?,
+            rmsnorm_quant: kfn("ferrite_dflash_rmsnorm_quant_i8")?,
+            swiglu_quant: kfn("ferrite_dflash_swiglu_quant_i8")?,
+            fwht_quant: kfn("ferrite_dflash_fwht_quant_i8")?,
+            affine_gemm: kfn("ferrite_dflash_affine_i8_gemm")?,
+            affine_gemm_t8: kfn("ferrite_dflash_affine_i8_gemm_t8")?,
+            add_bf16: kfn("ferrite_dflash_add_bf16")?,
+            copy_bf16: kfn("ferrite_dflash_copy_bf16")?,
+            bf16_gemm: kfn("ferrite_dflash_bf16_gemm_t8")?,
+            conv: kfn("ferrite_dflash_conv_bf16")?,
+            draft_head_topk: kfn("ferrite_dflash_draft_head_u2_topk_r4")?,
+            topk_merge: kfn("ferrite_dflash_topk_merge")?,
+            topk_rank: kfn("ferrite_dflash_topk_rank")?,
+            select: kfn("ferrite_dflash_select")?,
+            rerank: kfn("ferrite_dflash_rerank_i8")?,
+            draft_head_topk_batch: kfn("ferrite_dflash_draft_head_u2_topk_r4_batch")?,
+            select_seqs: kfn("ferrite_dflash_select_seqs")?,
+            bf16_gemm_t32: kfn("ferrite_dflash_bf16_gemm_t32")?,
+            w45_wmma: kfn("ferrite_w45_dflash_i8_wmma")?,
+            draft_head_topk_listed: kfn("ferrite_dflash_draft_head_u2_topk_r4_listed")?,
+            draft_head_topk_batch_listed: kfn("ferrite_dflash_draft_head_u2_topk_r4_batch_listed")?,
+        })
+    }
+}
+
 /// Zero-alloc steady-state DFlash2 block drafter over the gfx1201 kernels.
 pub struct Dflash2Runner<'k> {
     rt: Arc<HipRuntime>,
@@ -1090,6 +1132,7 @@ pub struct Dflash2Runner<'k> {
     /// `ferrite_dflash2_drafter` bundle when registered; falls back cleanly to
     /// `k.cross_self_attn` otherwise. Controlled by `FERRITE_DF_GQA8` (default ON).
     gqa8_kernels: Option<LoadedKernelTable>,
+    shared_gqa8_kernels: Option<&'k LoadedKernelTable>,
     use_gqa8_attn: bool,
     /// Wave 89: split-KV GQA-8 attention (`FERRITE_DF_SPLITKV != "0"`, default ON).
     df_splitkv: bool,
@@ -1175,6 +1218,43 @@ impl<'k> Dflash2Runner<'k> {
         b: Dflash2Bindings,
         s: Dflash2Scratch,
     ) -> Result<Self, RuntimeError> {
+        Self::new_inner(rt, stream, k, None, b, s)
+    }
+
+    /// Build the runner sharing an already-loaded [`LoadedKernelTable`]
+    /// (avoiding duplicate HSACO bundle loads at startup).
+    pub fn new_with_shared_kernels(
+        rt: Arc<HipRuntime>,
+        stream: *mut c_void,
+        k: Dflash2KernelTable<'k>,
+        shared_kernels: &'k LoadedKernelTable,
+        b: Dflash2Bindings,
+        s: Dflash2Scratch,
+    ) -> Result<Self, RuntimeError> {
+        Self::new_inner(rt, stream, k, Some(shared_kernels), b, s)
+    }
+
+    /// Convenience constructor resolving [`Dflash2KernelTable`] directly from a
+    /// shared [`LoadedKernelTable`] without reloading HSACOs.
+    pub fn from_shared_kernels(
+        rt: Arc<HipRuntime>,
+        stream: *mut c_void,
+        shared_kernels: &'k LoadedKernelTable,
+        b: Dflash2Bindings,
+        s: Dflash2Scratch,
+    ) -> Result<Self, RuntimeError> {
+        let k = Dflash2KernelTable::from_loaded(shared_kernels)?;
+        Self::new_inner(rt, stream, k, Some(shared_kernels), b, s)
+    }
+
+    fn new_inner(
+        rt: Arc<HipRuntime>,
+        stream: *mut c_void,
+        k: Dflash2KernelTable<'k>,
+        shared_gqa8_kernels: Option<&'k LoadedKernelTable>,
+        b: Dflash2Bindings,
+        s: Dflash2Scratch,
+    ) -> Result<Self, RuntimeError> {
         let use_gqa8_attn = DF_N_Q == 16
             && DF_N_KV == 2
             && DF_HEAD == 128
@@ -1184,7 +1264,7 @@ impl<'k> Dflash2Runner<'k> {
         let df_w90_conv = std::env::var_os("FERRITE_W90_DF_CONV")
             .map(|v| v != "0")
             .unwrap_or(true);
-        let gqa8_kernels = if use_gqa8_attn || df_w90_conv {
+        let gqa8_kernels = if shared_gqa8_kernels.is_none() && (use_gqa8_attn || df_w90_conv) {
             ferrite_kernels::GFX1201_BUNDLES
                 .iter()
                 .find(|spec| spec.bundle_name == "ferrite_dflash2_drafter")
@@ -1228,6 +1308,7 @@ impl<'k> Dflash2Runner<'k> {
             draft_vocab: None,
             vocab_pin: None,
             gqa8_kernels,
+            shared_gqa8_kernels,
             use_gqa8_attn,
             df_splitkv: std::env::var_os("FERRITE_DF_SPLITKV")
                 .map(|v| v != "0")
@@ -1945,14 +2026,17 @@ impl<'k> Dflash2Runner<'k> {
         Ok(())
     }
 
+    fn aux_kernel_table(&self) -> Option<&LoadedKernelTable> {
+        self.shared_gqa8_kernels.or(self.gqa8_kernels.as_ref())
+    }
+
     /// Wave 87: select the GQA-8 shared-KV cross+self attention kernel when
     /// registered and enabled (`FERRITE_DF_GQA8 != 0`), else fall back gracefully to
     /// `k.cross_self_attn`.
     fn attn_launch(&self) -> (&HipFunction, [u32; 3], [u32; 3]) {
         if self.use_gqa8_attn && DF_N_Q == 16 && DF_N_KV == 2 && DF_HEAD == 128 {
             if let Some(f) = self
-                .gqa8_kernels
-                .as_ref()
+                .aux_kernel_table()
                 .and_then(|t| t.kernel("ferrite_w87_dflash_cross_self_attn_gqa8_h128").ok())
             {
                 return (f, [DF_N_KV as u32, DF_BLOCK as u32, 1], [256, 1, 1]);
@@ -1972,7 +2056,7 @@ impl<'k> Dflash2Runner<'k> {
         {
             return None;
         }
-        let tab = self.gqa8_kernels.as_ref()?;
+        let tab = self.aux_kernel_table()?;
         let f_split = tab.kernel("ferrite_w89_dflash_cross_self_attn_gqa8_splitkv").ok()?;
         let f_comb = tab.kernel("ferrite_w89_dflash_splitkv_combine_fwht_i8").ok()?;
         Some((f_split, f_comb))
@@ -2468,7 +2552,7 @@ impl<'k> Dflash2Runner<'k> {
         if !self.df_w90_conv {
             return None;
         }
-        self.gqa8_kernels.as_ref()?.kernel(name).ok()
+        self.aux_kernel_table()?.kernel(name).ok()
     }
 
     /// Wave 90: fused conv_proj (WMMA bf16 GEMM) + conv_prepare + FWHT-128 +

@@ -152,6 +152,16 @@ pub const QSA_NORM_KV_HEADS: usize = 2;
 /// on the fly, so the context limit is the page pool, not the table.
 pub const QSA_ROPE_ROWS: usize = 4096;
 
+/// Returns `true` when `FERRITE_ENABLE_LORA=1` is set so
+/// [`ActivationScratchLayout::carve`] reserves the Tier 2 `lora_side_branch`
+/// working set (`+82.53 MiB` at `T=2048`). When unset (the idle default),
+/// `lora_side_branch` is carved as `0` bytes.
+pub fn lora_enabled_from_env() -> bool {
+    std::env::var("FERRITE_ENABLE_LORA")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
 /// Ferrite v0.3 Tier 2 — the LoRA side-branch working-set geometry pins.
 /// The `lora_side_branch` scratch plane carries one 8-word descriptor
 /// slot per plan-tape step ordinal (zero-filled -> `rank == 0` -> the
@@ -1531,6 +1541,31 @@ impl ActivationScratchLayout {
         cfg: &Qwen4ModelConfig,
         max_t: usize,
     ) -> Result<Self, HalError> {
+        Self::carve_with_options(
+            carver,
+            cfg,
+            max_t,
+            ferrite_kv::KvDtype::from_env(),
+            lora_enabled_from_env(),
+        )
+    }
+
+    /// Carve all 37 transient planes with explicit `kv_dtype` and `with_lora`
+    /// controls. When `kv_dtype == KvDtype::I8`, `qsa_k_scales`/`qsa_v_scales`
+    /// carve 1 f32/slot (2 f32/slot only for `KvDtype::I4R`). When `with_lora`
+    /// is `false`, `lora_side_branch` is carved as 0 bytes.
+    pub fn carve_with_options<C: ScratchCarver + ?Sized>(
+        carver: &mut C,
+        cfg: &Qwen4ModelConfig,
+        max_t: usize,
+        kv_dtype: ferrite_kv::KvDtype,
+        with_lora: bool,
+    ) -> Result<Self, HalError> {
+        let scale_mult = if kv_dtype == ferrite_kv::KvDtype::I4R {
+            2
+        } else {
+            1
+        };
         let hidden = cfg.hidden_size;
         let hc = cfg.hc_count;
         let t = max_t.max(1);
@@ -1600,10 +1635,9 @@ impl ActivationScratchLayout {
             // n_kv heads x 4 slots x 256), scales, RoPE tables, maps.
             qsa_k_pages: carver.carve_scratch_bytes(t * n_kv * 4 * 256, 256)?,
             qsa_v_pages: carver.carve_scratch_bytes(t * n_kv * 4 * 256, 256)?,
-            // Tier 3A: sized for the WIDER i4r scale plane (2 f32 per slot);
-            // the i8 store writes 1 f32 per slot and stays in bounds.
-            qsa_k_scales: carver.carve_scratch_f32(t * n_kv * 4 * 2)?,
-            qsa_v_scales: carver.carve_scratch_f32(t * n_kv * 4 * 2)?,
+            // Only double QSA scale slots (2 f32/slot) when kv_dtype == I4R.
+            qsa_k_scales: carver.carve_scratch_f32(t * n_kv * 4 * scale_mult)?,
+            qsa_v_scales: carver.carve_scratch_f32(t * n_kv * 4 * scale_mult)?,
             qsa_rope_cos: carver.carve_scratch_f32(QSA_ROPE_ROWS * 32)?,
             qsa_rope_sin: carver.carve_scratch_f32(QSA_ROPE_ROWS * 32)?,
             qsa_positions: carver.carve_scratch_bytes(t * 4, 256)?,
@@ -1614,16 +1648,19 @@ impl ActivationScratchLayout {
             qsa_selected_pages: carver.carve_scratch_bytes(t * 512 * 4, 256)?,
             qsa_num_sel_pages: carver.carve_scratch_bytes(t * 4, 256)?,
             dflash_scratch: carver.carve_scratch_bytes(4096, 256)?,
-            // Ferrite v0.3 Tier 2: the LoRA side-branch working set —
-            // descriptor region (one 8-word slot per plan-tape step
-            // ordinal) + the A_rot / B_rot / x_rot / out_delta regions.
-            // Zero-filled at startup (the backend wipes the whole
-            // scratch), so an unfilled descriptor reads rank == 0 and
-            // the kernel is inert.
+            // Ferrite v0.3 Tier 2: the LoRA side-branch working set — carved
+            // only when LoRA is explicitly enabled (`FERRITE_ENABLE_LORA=1` or
+            // `with_lora = true`), saving +82.53 MiB VRAM when idle.
             lora_side_branch: carver.carve_scratch_bytes(
-                LORA_DESC_BYTES + LORA_A_BYTES + LORA_B_BYTES
-                    + t * LORA_MAX_IN * 4
-                    + t * LORA_MAX_OUT * 4,
+                if with_lora {
+                    LORA_DESC_BYTES
+                        + LORA_A_BYTES
+                        + LORA_B_BYTES
+                        + t * LORA_MAX_IN * 4
+                        + t * LORA_MAX_OUT * 4
+                } else {
+                    0
+                },
                 256,
             )?,
         })
@@ -2102,7 +2139,29 @@ impl ExactScratchLayout {
         n_seqs: usize,
         qsa_max_pages: usize,
     ) -> Result<Self, HalError> {
-        Self::carve_exact_impl(carver, cfg, max_batch, n_seqs, qsa_max_pages, false)
+        Self::carve_exact_impl(
+            carver,
+            cfg,
+            max_batch,
+            n_seqs,
+            qsa_max_pages,
+            false,
+            ferrite_kv::KvDtype::from_env(),
+        )
+    }
+
+    /// Explicit `kv_dtype` variant of [`Self::carve_exact_batched`], allowing
+    /// tests and callers to select `KvDtype::I4R` without mutating process env.
+    #[allow(clippy::too_many_arguments)]
+    pub fn carve_exact_batched_with_kv_dtype<C: ScratchCarver + ?Sized>(
+        carver: &mut C,
+        cfg: &Qwen4ModelConfig,
+        max_batch: usize,
+        n_seqs: usize,
+        qsa_max_pages: usize,
+        kv_dtype: ferrite_kv::KvDtype,
+    ) -> Result<Self, HalError> {
+        Self::carve_exact_impl(carver, cfg, max_batch, n_seqs, qsa_max_pages, false, kv_dtype)
     }
 
     /// Wave 97 / v0.2 — live continuous-batching carve (`C = 1..=4`) with one
@@ -2114,6 +2173,8 @@ impl ExactScratchLayout {
     ///   shared physical pool (`ns_qsa = 1`, `pool_pages` pages total);
     /// - `qsa_page_table_dev` (`[ns, pool_pages]` u32) maps `(slot, logical_page)`
     ///   to physical pool page IDs on device.
+    ///
+    /// Paged continuous-batching QSA KV requires `KvDtype::I8` (1 f32/slot scales).
     #[allow(clippy::too_many_arguments)]
     pub fn carve_exact_shared_paged<C: ScratchCarver + ?Sized>(
         carver: &mut C,
@@ -2122,7 +2183,15 @@ impl ExactScratchLayout {
         n_seqs: usize,
         pool_pages: usize,
     ) -> Result<Self, HalError> {
-        Self::carve_exact_impl(carver, cfg, max_batch, n_seqs, pool_pages, true)
+        Self::carve_exact_impl(
+            carver,
+            cfg,
+            max_batch,
+            n_seqs,
+            pool_pages,
+            true,
+            ferrite_kv::KvDtype::I8,
+        )
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2133,7 +2202,13 @@ impl ExactScratchLayout {
         n_seqs: usize,
         qsa_max_pages: usize,
         shared_qsa_pool: bool,
+        kv_dtype: ferrite_kv::KvDtype,
     ) -> Result<Self, HalError> {
+        let scale_mult = if kv_dtype == ferrite_kv::KvDtype::I4R {
+            2
+        } else {
+            1
+        };
         let t = max_batch.max(1);
         let ns = n_seqs.max(1);
         let ns_qsa = if shared_qsa_pool { 1 } else { ns };
@@ -2173,11 +2248,10 @@ impl ExactScratchLayout {
             qsa_k_w_f32: carver.carve_scratch_f32(n_qsa * head_dim)?,
             qsa_k_pages_all: carver.carve_scratch_bytes(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * head_dim, 256)?,
             qsa_v_pages_all: carver.carve_scratch_bytes(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * head_dim, 256)?,
-            // Tier 3A: sized for the WIDER i4r scale plane (2 f32 per slot,
-            // i4r code rows are half the i8 rows so the page planes are
-            // already oversized for i4r); the i8 stride is unchanged.
-            qsa_k_scales_all: carver.carve_scratch_f32(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * 2)?,
-            qsa_v_scales_all: carver.carve_scratch_f32(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * 2)?,
+            // Only double QSA scale slots (2 f32/slot) when kv_dtype == I4R;
+            // i8 mode carves 1 f32/slot, reclaiming +100.0 MiB at 640K.
+            qsa_k_scales_all: carver.carve_scratch_f32(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * scale_mult)?,
+            qsa_v_scales_all: carver.carve_scratch_f32(n_qsa * ns_qsa * pages * n_kv * EXACT_QSA_PAGE_SLOTS * scale_mult)?,
             qsa_rope_cos: carver.carve_scratch_f32(QSA_ROPE_ROWS * 32)?,
             qsa_rope_sin: carver.carve_scratch_f32(QSA_ROPE_ROWS * 32)?,
             hc_stream: carver.carve_scratch_bytes(t * hc * hidden * 2, 256)?,
@@ -3208,9 +3282,9 @@ mod tests {
         // Exact geometry: 10 QSA layers x pages x 2 KV heads x 4 slots.
         assert_eq!(layout.qsa_k_pages_all.byte_len, 10 * 163_840 * 2 * 4 * 256);
         assert_eq!(layout.qsa_v_pages_all.byte_len, 10 * 163_840 * 2 * 4 * 256);
-        // Tier 3A: scale planes sized for the i4r 2-f32-per-slot layout.
-        assert_eq!(layout.qsa_k_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4 * 2);
-        assert_eq!(layout.qsa_v_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4 * 2);
+        // Default i8 mode: 1 f32 per slot (reclaims +100.0 MiB vs the i4r 2-f32 plane).
+        assert_eq!(layout.qsa_k_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4);
+        assert_eq!(layout.qsa_v_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4);
         let pool: u64 = [
             &layout.qsa_k_pages_all,
             &layout.qsa_v_pages_all,
@@ -3520,9 +3594,9 @@ mod tests {
         // Shared physical QSA pool is 1x (NOT 4x).
         assert_eq!(layout.qsa_k_pages_all.byte_len, 10 * 163_840 * 2 * 4 * 256);
         assert_eq!(layout.qsa_v_pages_all.byte_len, 10 * 163_840 * 2 * 4 * 256);
-        // Tier 3A: scale planes sized for the i4r 2-f32-per-slot layout.
-        assert_eq!(layout.qsa_k_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4 * 2);
-        assert_eq!(layout.qsa_v_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4 * 2);
+        // Paged mode requires i8: 1 f32 per slot.
+        assert_eq!(layout.qsa_k_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4);
+        assert_eq!(layout.qsa_v_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4);
         assert_eq!(layout.qsa_idx_blk_k_all.byte_len, 10 * 163_840 * 128 * 2);
         // Device page table: [4, 163_840] u32.
         assert_eq!(layout.qsa_page_table_dev.byte_len, 4 * 163_840 * 4);
@@ -3555,5 +3629,73 @@ mod tests {
             headroom_gib > 1.3,
             "C=4 640K R9700 headroom {headroom_gib:.3} GiB <= 1.3 GiB"
         );
+    }
+
+    #[test]
+    fn i8_and_idle_lora_reclaim_expected_vram_while_i4r_and_lora_opt_in_work() {
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        let pages = qsa_pages_for_max_context(EXACT_QSA_MAX_CONTEXT);
+
+        // 1. ActivationScratchLayout at T=2048: idle LoRA=false saves 82.53 MiB,
+        //    i8 saves 128 KiB on qsa_{k,v}_scales vs i4r.
+        let mut p_idle = VramArenaPlanner::new(usize::MAX);
+        let a_idle = ActivationScratchLayout::carve_with_options(
+            &mut p_idle,
+            &cfg,
+            2048,
+            ferrite_kv::KvDtype::I8,
+            false,
+        )
+        .unwrap();
+        assert_eq!(a_idle.lora_side_branch.byte_len, 0);
+
+        let mut p_lora = VramArenaPlanner::new(usize::MAX);
+        let a_lora = ActivationScratchLayout::carve_with_options(
+            &mut p_lora,
+            &cfg,
+            2048,
+            ferrite_kv::KvDtype::I4R,
+            true,
+        )
+        .unwrap();
+        assert_eq!(
+            a_lora.lora_side_branch.byte_len,
+            LORA_DESC_BYTES + LORA_A_BYTES + LORA_B_BYTES + 2048 * LORA_MAX_IN * 4 + 2048 * LORA_MAX_OUT * 4
+        );
+        let lora_saved = a_lora.lora_side_branch.byte_len;
+        assert_eq!(lora_saved, 86_540_288); // 82.53 MiB
+        let act_scale_saved = (a_lora.qsa_k_scales.byte_len - a_idle.qsa_k_scales.byte_len)
+            + (a_lora.qsa_v_scales.byte_len - a_idle.qsa_v_scales.byte_len);
+        assert_eq!(act_scale_saved, 131_072); // 0.125 MiB
+
+        // 2. ExactScratchLayout at 640K: i4r doubles qsa_{k,v}_scales_all,
+        //    while i8 reclaims 100.0 MiB (+ 0.125 MiB above = 100.13 MiB).
+        let mut p_e_i8 = VramArenaPlanner::new(usize::MAX);
+        let e_i8 = ExactScratchLayout::carve_exact_batched_with_kv_dtype(
+            &mut p_e_i8,
+            &cfg,
+            2048,
+            1,
+            pages,
+            ferrite_kv::KvDtype::I8,
+        )
+        .unwrap();
+        let mut p_e_i4r = VramArenaPlanner::new(usize::MAX);
+        let e_i4r = ExactScratchLayout::carve_exact_batched_with_kv_dtype(
+            &mut p_e_i4r,
+            &cfg,
+            2048,
+            1,
+            pages,
+            ferrite_kv::KvDtype::I4R,
+        )
+        .unwrap();
+        assert_eq!(e_i4r.qsa_k_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4 * 2);
+        assert_eq!(e_i4r.qsa_v_scales_all.byte_len, 10 * 163_840 * 2 * 4 * 4 * 2);
+        let exact_scale_saved = (e_i4r.qsa_k_scales_all.byte_len - e_i8.qsa_k_scales_all.byte_len)
+            + (e_i4r.qsa_v_scales_all.byte_len - e_i8.qsa_v_scales_all.byte_len);
+        assert_eq!(exact_scale_saved, 104_857_600); // 100.00 MiB
+        let total_reclaimed = lora_saved + act_scale_saved + exact_scale_saved;
+        assert_eq!(total_reclaimed, 191_528_960); // 182.66 MiB
     }
 }

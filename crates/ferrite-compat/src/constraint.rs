@@ -49,10 +49,10 @@ fn expand(schema: &Value) -> Result<Vec<Value>, String> {
         let mut next = Vec::new();
         for row in &rows {
             for value in &values {
-                if next.len() >= 256 { return Err("object schema exceeds 256 alternatives".into()); }
                 let mut item = row.clone();
                 item.insert(key.clone(), value.clone());
                 next.push(item);
+                if next.len() > 256 { return Err("object schema exceeds 256 alternatives".into()); }
             }
         }
         rows = next;
@@ -91,7 +91,13 @@ impl TokenMask {
         self.alternatives.as_ref()?.iter().map(Vec::len).max()
     }
 
-    pub fn is_complete(&self, prefix: &[u32]) -> bool {
+    pub fn accepts(&self, prefix: &[u32]) -> bool {
         self.alternatives.as_ref().is_some_and(|items| items.iter().any(|seq| seq == prefix))
+    }
+
+    pub fn is_complete(&self, prefix: &[u32]) -> bool {
+        let Some(items) = &self.alternatives else { return false; };
+        items.iter().any(|seq| seq == prefix)
+            && !items.iter().any(|seq| seq.len() > prefix.len() && seq.starts_with(prefix))
     }
 }

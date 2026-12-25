@@ -256,7 +256,7 @@ void ferrite_dflash_qknorm_rope_h128(
     uint32_t v_row
 ) {
     const uint32_t tok = blockIdx.x;
-    uint32_t h = blockIdx.y;
+    uint32_t h = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t d0 = lane * 4u;
     if (k_row == 0xFFFFFFFFu) {
@@ -380,7 +380,7 @@ void ferrite_dflash_cross_self_attn_h128(
 ) {
     const uint32_t n_ctx = *n_ctx_p;
     const uint32_t h = blockIdx.x;
-    const uint32_t i = blockIdx.y;
+    const uint32_t i = ferrite_block_y();
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t d0 = lane * 4u;
     const uint32_t gqa = n_q / n_kv;
@@ -527,7 +527,7 @@ void ferrite_w87_dflash_cross_self_attn_gqa8_h128(
 
     const uint32_t n_ctx = *n_ctx_p;
     const uint32_t kh = blockIdx.x;
-    const uint32_t i = blockIdx.y;
+    const uint32_t i = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -718,7 +718,7 @@ void ferrite_dflash_draft_head_u2_argmax(
     __shared__ int32_t s_best_id[8];
 
     const uint32_t chunk = blockIdx.x;
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -822,7 +822,7 @@ void ferrite_dflash_fwht_quant_i8(
 ) {
     const uint32_t tok = blockIdx.x;
     const uint32_t groups = cols / 128u;
-    const uint32_t g = blockIdx.y * 16u + (threadIdx.x >> 5);
+    const uint32_t g = ferrite_block_y() * 16u + (threadIdx.x >> 5);
     if (g >= groups) return;
     const uint32_t lane = threadIdx.x & 31u;
     const uint64_t off = static_cast<uint64_t>(tok) * cols + g * 128u + lane * 4u;
@@ -899,7 +899,7 @@ void ferrite_dflash_affine_i8_gemm(
     __shared__ __align__(16) int8_t s_x[10240]; // k_dim <= 10240 in one pass
     __shared__ float s_xs[80];                  // k_dim / 128 <= 80
 
-    const uint32_t tok = blockIdx.y;
+    const uint32_t tok = ferrite_block_y();
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = tid >> 5;
     const uint32_t lane = tid & 31u;
@@ -1226,7 +1226,7 @@ void ferrite_dflash_affine_i8_gemm_t8(
         split_row = out_dim >> 1;
     }
     const uint32_t groups = k_dim / 128u;
-    const uint32_t tok0 = blockIdx.y * (tokn * t_chunks);
+    const uint32_t tok0 = ferrite_block_y() * (tokn * t_chunks);
     const uint32_t tile = 2048u;
 
     // Wave 70C: single-launch packed Q+K+V (w_i8 carries [w_q, ws_q, w_k, ws_k,
@@ -1760,7 +1760,7 @@ extern "C" __global__ void ferrite_dflash_partial_fold(
     uint32_t fold,
     uint32_t t_count
 ) {
-    const uint32_t t = blockIdx.y;
+    const uint32_t t = ferrite_block_y();
     if (t >= t_count) return;
     const uint32_t f = blockIdx.x;
     const uint32_t start = f * fold;
@@ -1894,7 +1894,7 @@ void ferrite_dflash_swiglu_quant_i8(
     const uint32_t lane = tid & 31u;
     const uint32_t wave = tid >> 5;
     const uint32_t row = blockIdx.x;
-    const uint32_t c0 = blockIdx.y * 2048u;
+    const uint32_t c0 = ferrite_block_y() * 2048u;
     const uint32_t off = tid * 4u;
     const uint64_t gb = static_cast<uint64_t>(row) * (2u * n_ff) + c0 + off;
 
@@ -1925,7 +1925,7 @@ void ferrite_dflash_swiglu_quant_i8(
     *reinterpret_cast<uint32_t*>(out_i8 + static_cast<uint64_t>(row) * n_ff + c0 + off) =
         q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
     if (lane == 0u) {
-        out_scales[static_cast<uint64_t>(row) * (n_ff / 128u) + blockIdx.y * 16u + wave] = amax_safe / 127.0f;
+        out_scales[static_cast<uint64_t>(row) * (n_ff / 128u) + ferrite_block_y() * 16u + wave] = amax_safe / 127.0f;
     }
 }
 
@@ -2021,7 +2021,7 @@ void ferrite_dflash_bf16_gemm_t8(
     // full occupancy across 64 CUs, 100% bit-exact, 11.2 -> 10.0 us on conv_proj).
     const uint32_t rpb = blockDim.x >> 5;
     const uint32_t row = blockIdx.x * rpb + wave;
-    const uint32_t tok0 = blockIdx.y * tokn;
+    const uint32_t tok0 = ferrite_block_y() * tokn;
     if (row >= out_dim) return;
 
     const uint16_t* w_row = w + static_cast<uint64_t>(row) * k_dim;
@@ -3567,7 +3567,7 @@ __device__ __forceinline__ void ferrite_w42_merge_tree_body(
     // Fold: verbatim ferrite_dflash_topk_merge (Wave 36B) body. Threads stride
     // by blockDim so the per-chunk pw-float lists read fully coalesced,
     // four entries at a time (two 16-entry halves keep live registers low).
-    const uint32_t w0 = c0 + blockIdx.y * cspan;
+    const uint32_t w0 = c0 + ferrite_block_y() * cspan;
     const uint32_t w1 = (w0 + cspan < n_chunks) ? (w0 + cspan) : n_chunks;
     for (uint32_t c = w0 + tid; c < w1; c += 256u) {
         const uint64_t base = (static_cast<uint64_t>(t) * n_chunks + c) * pw;
@@ -3724,7 +3724,7 @@ __device__ __forceinline__ void ferrite_w42_merge_tree_body(
     // Thread 0 holds the block's top-32; emit the row.
     if (tid == 0u) {
         const uint64_t orow =
-            (static_cast<uint64_t>(t) * gridDim.y + blockIdx.y) * out_k;
+            (static_cast<uint64_t>(t) * gridDim.y + ferrite_block_y()) * out_k;
         for (uint32_t k = 0u; k < out_k; ++k) {
             cand_val[orow + k] = rlist[k];
             cand_id[orow + k] = (ridx[k] == 0x7FFFFFFF) ? -1 : ridx[k];
@@ -3853,7 +3853,7 @@ void ferrite_dflash_topk_merge(
             }
             cross_wave_top32(my_v, my_i);
             if (wave == 0u && lane < out_k) {
-                const uint64_t o = (static_cast<uint64_t>(t) * gridDim.y + blockIdx.y) * out_k + lane;
+                const uint64_t o = (static_cast<uint64_t>(t) * gridDim.y + ferrite_block_y()) * out_k + lane;
                 cand_val[o] = my_v;
                 cand_id[o] = (my_i == 0x7FFFFFFF) ? -1 : my_i;
             }
@@ -3885,7 +3885,7 @@ void ferrite_dflash_topk_merge(
             }
             if (rank < out_k) {
                 const uint64_t o =
-                    (static_cast<uint64_t>(t) * gridDim.y + blockIdx.y) * out_k + rank;
+                    (static_cast<uint64_t>(t) * gridDim.y + ferrite_block_y()) * out_k + rank;
                 cand_val[o] = v;
                 cand_id[o] = id;
             }
@@ -3896,7 +3896,7 @@ void ferrite_dflash_topk_merge(
     float my_v = -INFINITY;
     int32_t my_i = 0x7FFFFFFF;
 
-    const uint32_t w0 = c0 + blockIdx.y * cspan;
+    const uint32_t w0 = c0 + ferrite_block_y() * cspan;
     const uint32_t w1 = (w0 + cspan < n_chunks) ? (w0 + cspan) : n_chunks;
     const uint64_t row_base = static_cast<uint64_t>(t) * n_chunks;
 
@@ -4036,7 +4036,7 @@ void ferrite_dflash_topk_merge(
         __syncthreads();
         cross_wave_top32(my_v, my_i);
         if (wave == 0u && lane < out_k) {
-            const uint64_t o = (static_cast<uint64_t>(t) * gridDim.y + blockIdx.y) * out_k + lane;
+            const uint64_t o = (static_cast<uint64_t>(t) * gridDim.y + ferrite_block_y()) * out_k + lane;
             cand_val[o] = my_v;
             cand_id[o] = (my_i == 0x7FFFFFFF) ? -1 : my_i;
         }
@@ -4105,7 +4105,7 @@ void ferrite_dflash_topk_merge(
     // bitonic top-32 reduction.
     cross_wave_top32(my_v, my_i);
     if (wave == 0u && lane < out_k) {
-        const uint64_t o = (static_cast<uint64_t>(t) * gridDim.y + blockIdx.y) * out_k + lane;
+        const uint64_t o = (static_cast<uint64_t>(t) * gridDim.y + ferrite_block_y()) * out_k + lane;
         cand_val[o] = my_v;
         cand_id[o] = (my_i == 0x7FFFFFFF) ? -1 : my_i;
     }
@@ -4174,7 +4174,7 @@ void ferrite_w61_merge_s1_bt(
             }
             if (rank < out_k) {
                 const uint64_t o =
-                    (static_cast<uint64_t>(t) * gridDim.y + blockIdx.y) * out_k + rank;
+                    (static_cast<uint64_t>(t) * gridDim.y + ferrite_block_y()) * out_k + rank;
                 cand_val[o] = v;
                 cand_id[o] = id;
             }
@@ -4190,7 +4190,7 @@ void ferrite_w61_merge_s1_bt(
 
     // Fold: verbatim routed body (vectorized per-chunk staging, sorted-list
     // early-out, while-scan insert).
-    const uint32_t w0 = c0 + blockIdx.y * cspan;
+    const uint32_t w0 = c0 + ferrite_block_y() * cspan;
     const uint32_t w1 = (w0 + cspan < n_chunks) ? (w0 + cspan) : n_chunks;
     for (uint32_t c = w0 + tid; c < w1; c += 256u) {
         const uint64_t base = (static_cast<uint64_t>(t) * n_chunks + c) * pw;
@@ -4306,7 +4306,7 @@ void ferrite_w61_merge_s1_bt(
         }
         if (rank < out_k) {
             const uint64_t o =
-                (static_cast<uint64_t>(t) * gridDim.y + blockIdx.y) * out_k + rank;
+                (static_cast<uint64_t>(t) * gridDim.y + ferrite_block_y()) * out_k + rank;
             cand_val[o] = v;
             cand_id[o] = id;
         }
@@ -4347,7 +4347,7 @@ void ferrite_w48_merge_ci(
     // [c0 + g * cspan, c0 + (g + 1) * cspan). Threads stride by blockDim so
     // the per-chunk pw-float lists read fully coalesced, four entries at a
     // time (two 16-entry halves keep the live registers down).
-    const uint32_t w0 = c0 + blockIdx.y * cspan;
+    const uint32_t w0 = c0 + ferrite_block_y() * cspan;
     const uint32_t w1 = (w0 + cspan < n_chunks) ? (w0 + cspan) : n_chunks;
     for (uint32_t c = w0 + tid; c < w1; c += 256u) {
         const uint64_t base = (static_cast<uint64_t>(t) * n_chunks + c) * pw;
@@ -4459,7 +4459,7 @@ void ferrite_w48_merge_ci(
             }
             if (tid == 0u) {
                 const uint64_t orow =
-                    (static_cast<uint64_t>(t) * gridDim.y + blockIdx.y) * out_k;
+                    (static_cast<uint64_t>(t) * gridDim.y + ferrite_block_y()) * out_k;
                 cand_val[orow + r * 2u + k] = gv[k];
                 cand_id[orow + r * 2u + k] = (gi[k] == 0x7FFFFFFF) ? -1 : gi[k];
             }
@@ -4717,7 +4717,7 @@ void ferrite_dflash_topk_rank(
     __shared__ uint64_t s_k[2048];
     const uint32_t tid = threadIdx.x;
     const uint32_t t = blockIdx.x;
-    const uint32_t w0 = c0 + blockIdx.y * cspan;
+    const uint32_t w0 = c0 + ferrite_block_y() * cspan;
     const uint32_t w1 = (w0 + cspan < n_chunks) ? (w0 + cspan) : n_chunks;
     const uint32_t nc = (w1 - w0) * 16u;
     const uint64_t gbase = (static_cast<uint64_t>(t) * n_chunks + w0) * 16u;
@@ -4743,7 +4743,7 @@ void ferrite_dflash_topk_rank(
             rk += (s_k[q] > key) ? 1u : 0u;   // ranked above me = bigger key
         }
         if (rk < 16u) {
-            const uint64_t orow = (static_cast<uint64_t>(t) * gridDim.y + blockIdx.y) * 16u;
+            const uint64_t orow = (static_cast<uint64_t>(t) * gridDim.y + ferrite_block_y()) * 16u;
             const uint32_t ord = static_cast<uint32_t>(key >> 32);
             const uint32_t fv = (ord & 0x80000000u) ? (ord ^ 0x80000000u) : (ord ^ 0xFFFFFFFFu);
             out_val[orow + rk] = __uint_as_float(fv);
@@ -4946,7 +4946,7 @@ void ferrite_w48_head_batch14(
     uint32_t n_rows                         // 7..=28 (grid.y covers 14/block)
 ) {
     constexpr uint32_t TMAX = 14u;
-    const uint32_t row0 = blockIdx.y * TMAX;
+    const uint32_t row0 = ferrite_block_y() * TMAX;
     const uint32_t n_left = (n_rows > row0) ? (n_rows - row0) : 0u;
     const uint32_t t_count = (n_left < TMAX) ? n_left : TMAX;
     if (t_count == 0u) return;
@@ -5151,7 +5151,7 @@ void ferrite_w52_head_scalar_ctrl(
 ) {
     (void)n_seqs;
     constexpr uint32_t TMAX = 7u;
-    const uint32_t row0 = blockIdx.y * TMAX;   // Wave 48B: token-row window
+    const uint32_t row0 = ferrite_block_y() * TMAX;   // Wave 48B: token-row window
     const uint32_t n_left = (n_rows > row0) ? (n_rows - row0) : 0u;
     const uint32_t t_count = (n_left < TMAX) ? n_left : TMAX;
     if (t_count == 0u) return;
@@ -5402,7 +5402,7 @@ __device__ __forceinline__ void ferrite_w52_head_body(
     const bool write_cmax = (n_rows_in & 0x80000000u) != 0u;
 
     const uint32_t chunk = blockIdx.x;
-    const uint32_t row0 = blockIdx.y * 16u;
+    const uint32_t row0 = ferrite_block_y() * 16u;
     if (row0 >= n_rows) {
         return;
     }
@@ -5995,7 +5995,7 @@ void ferrite_w59_topk_merge_w512(
     for (uint32_t j = 0u; j < 32u; ++j) { rlist[j] = -INFINITY; ridx[j] = 0x7FFFFFFF; }
     __syncthreads();
 
-    const uint32_t w0 = c0 + blockIdx.y * cspan;
+    const uint32_t w0 = c0 + ferrite_block_y() * cspan;
     const uint32_t w1 = (w0 + cspan < n_chunks) ? (w0 + cspan) : n_chunks;
     for (uint32_t c = w0 + tid; c < w1; c += 512u) {
         const uint64_t base = (static_cast<uint64_t>(t) * n_chunks + c) * pw;
@@ -6084,7 +6084,7 @@ void ferrite_w59_topk_merge_w512(
             }
             if (tid == 0u) {
                 const uint64_t orow =
-                    (static_cast<uint64_t>(t) * gridDim.y + blockIdx.y) * out_k;
+                    (static_cast<uint64_t>(t) * gridDim.y + ferrite_block_y()) * out_k;
                 cand_val[orow + r * 2u + k] = gv[k];
                 cand_id[orow + r * 2u + k] = (gi[k] == 0x7FFFFFFF) ? -1 : gi[k];
             }
@@ -6659,7 +6659,7 @@ void ferrite_dflash_bf16_gemm_t32(
     if (blockDim.x == 128u) {
         const uint32_t row0 = blockIdx.x * 8u + wave * 2u;
         const uint32_t row1 = row0 + 1u;
-        const uint32_t tok0 = blockIdx.y * tokn;
+        const uint32_t tok0 = ferrite_block_y() * tokn;
         const uint32_t row_vecs = k_dim / 8u;
         const uint32_t vecs = tokn * row_vecs;
         for (uint32_t v = tid; v < vecs; v += 128u) {
@@ -6744,7 +6744,7 @@ void ferrite_dflash_bf16_gemm_t32(
     }
 
     const uint32_t row = blockIdx.x * 8u + wave;
-    const uint32_t tok0 = blockIdx.y * (tokn * t_chunks);
+    const uint32_t tok0 = ferrite_block_y() * (tokn * t_chunks);
 
     // Wave 40B: tail-block guard (all production out_dims are multiples of
     // 8; keeps every wave at the loop barriers).
@@ -6866,7 +6866,7 @@ void ferrite_w45_dflash_i8_wmma(
     const uint32_t row_block = blockIdx.x * (waves * 16u);
     const uint32_t row_tile = row_block + wave * 16u;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t t0 = blockIdx.y * 16u;
+    const uint32_t t0 = ferrite_block_y() * 16u;
     const uint32_t t_cnt = min(16u, t_total - t0);
 
     const bool split_on = (w_b != nullptr);
@@ -7021,7 +7021,7 @@ void ferrite_w58_affine_t8_pf(
     const uint32_t rpb = blockDim.x >> 5;
     const uint32_t row = blockIdx.x * rpb + wave;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t tok0 = blockIdx.y * (tokn * t_chunks);
+    const uint32_t tok0 = ferrite_block_y() * (tokn * t_chunks);
     uint32_t wrow = row;
     if (w_b != nullptr && row >= split_row) {
         w_i8 = w_b;
@@ -7116,7 +7116,7 @@ void ferrite_w58_bf16_gemm_t8_pf(
     // full occupancy across 64 CUs, 100% bit-exact, 11.2 -> 10.0 us on conv_proj).
     const uint32_t rpb = blockDim.x >> 5;
     const uint32_t row = blockIdx.x * rpb + wave;
-    const uint32_t tok0 = blockIdx.y * tokn;
+    const uint32_t tok0 = ferrite_block_y() * tokn;
     if (row >= out_dim) return;
 
     const uint16_t* w_row = w + static_cast<uint64_t>(row) * k_dim;
@@ -7198,7 +7198,7 @@ void ferrite_w58_affine_t8_kt(
     const uint32_t rpb = blockDim.x >> 5;
     const uint32_t row = blockIdx.x * rpb + wave;
     const uint32_t groups = k_dim / 128u;
-    const uint32_t tok0 = blockIdx.y * (tokn * t_chunks);
+    const uint32_t tok0 = ferrite_block_y() * (tokn * t_chunks);
     const uint32_t tile = 2048u;
 
     uint32_t wrow = row;
@@ -7728,7 +7728,7 @@ void ferrite_w89_dflash_cross_self_attn_gqa8_splitkv(
     __shared__ __align__(16) uint16_t sV[2][TILE_KV][128];
 
     const uint32_t kvh = blockIdx.x;
-    const uint32_t qi = blockIdx.y;
+    const uint32_t qi = ferrite_block_y();
     const uint32_t sp = blockIdx.z;
     if (kvh >= N_KV || qi >= n_block || sp >= n_splits || n_splits == 0u) return;
 
@@ -7897,7 +7897,7 @@ void ferrite_w89_dflash_splitkv_combine_fwht_i8(
     constexpr uint32_t GQA = 8u;
 
     const uint32_t kvh = blockIdx.x;
-    const uint32_t qi = blockIdx.y;
+    const uint32_t qi = ferrite_block_y();
     if (kvh >= N_KV || qi >= n_block) return;
 
     const uint32_t tid = threadIdx.x;
@@ -8158,7 +8158,7 @@ void ferrite_w90_dflash_conv_had_quant_i8(
     const uint32_t t = blockIdx.x;
     const uint32_t wave = threadIdx.x >> 5;
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t kb = blockIdx.y * 2u + wave;
+    const uint32_t kb = ferrite_block_y() * 2u + wave;
     const uint32_t n_groups_128 = hidden / 128u;
     if (kb >= n_groups_128) return;
 
