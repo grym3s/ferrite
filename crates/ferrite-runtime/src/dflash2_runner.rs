@@ -1051,7 +1051,12 @@ pub struct Dflash2Runner<'k> {
     /// the fixed `bs.ing_ps` plane staged OUTSIDE the capture (pinned H2D).
     /// Deferred capture on the second call per key, like the draft tapes.
     /// `FERRITE_NO_INGEST_GRAPH=1` keeps the uncaptured eager path for A/B.
-    graphs_ingest: HashMap<(u64, [u32; 4], usize, usize, u16), DraftGraphSlot>,
+    graphs_ingest: HashMap<IngestGraphKey, DraftGraphSlot>,
+    /// Monotonic LRU access counter for `graphs_ingest` eviction.
+    ingest_lru_tick: u64,
+    /// Hard cap on instantiated (`graph.is_some()`) entries in `graphs_ingest`
+    /// (`DEFAULT_MAX_DF_INGEST_GRAPHS`, overridable via `FERRITE_MAX_DF_INGEST_GRAPHS`).
+    max_ingest_graphs: usize,
     /// Wave 55B: hipGraph tapes of the C=1 context-ingest launch burst
     /// (the `ingest_tape_c1` sequence). Keyed by (taps_dev, n_ctx) — every
     /// grid in the burst depends only on n_ctx; positions/slots ride the
@@ -1169,14 +1174,40 @@ struct PendingDraft {
     t0: Option<Instant>,
 }
 
+/// Default hard cap on instantiated (`graph.is_some()`) entries in
+/// `Dflash2Runner::graphs_ingest` (overridable via `FERRITE_MAX_DF_INGEST_GRAPHS`).
+const DEFAULT_MAX_DF_INGEST_GRAPHS: usize = 48;
+/// Hard cap on total entries (including `graph.is_none()` `seen == 1` entries)
+/// in `Dflash2Runner::graphs_ingest` so host memory stays bounded across the
+/// `(n4, slot_key)` key space.
+const MAX_DF_INGEST_SEEN_ENTRIES: usize = 256;
+
+type IngestGraphKey = (u64, [u32; 4], usize, usize, u16);
+
+fn parse_max_df_ingest_graphs(raw: Option<&str>) -> usize {
+    raw.and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(DEFAULT_MAX_DF_INGEST_GRAPHS)
+}
+
 /// Wave 44B: one per-entry-point hipGraph slot — deferred-capture counter,
-/// captured listed-vocab size (`0` when full vocab is active), and the
-/// instantiated exec (captured on the SECOND call, replayed after).
-#[derive(Default)]
-struct DraftGraphSlot {
+/// captured listed-vocab size (`0` when full vocab is active), LRU tick, and
+/// the instantiated exec (captured on the SECOND call, replayed after).
+struct DraftGraphSlot<G = HipGraphExecGuard> {
     seen: u32,
     listed_n: usize,
-    graph: Option<HipGraphExecGuard>,
+    last_used: u64,
+    graph: Option<G>,
+}
+
+impl<G> Default for DraftGraphSlot<G> {
+    fn default() -> Self {
+        Self {
+            seen: 0,
+            listed_n: 0,
+            last_used: 0,
+            graph: None,
+        }
+    }
 }
 
 /// What a draft entry point must do for this call: run the tape eagerly
@@ -1187,7 +1218,7 @@ enum SlotStep {
     Replay,
 }
 
-impl DraftGraphSlot {
+impl<G> DraftGraphSlot<G> {
     fn step(&mut self) -> SlotStep {
         self.seen += 1;
         if self.graph.is_some() {
@@ -1198,7 +1229,9 @@ impl DraftGraphSlot {
             SlotStep::Eager
         }
     }
+}
 
+impl DraftGraphSlot<HipGraphExecGuard> {
     fn replay(&self, stream: *mut c_void) -> Result<(), RuntimeError> {
         Ok(self
             .graph
@@ -1206,6 +1239,96 @@ impl DraftGraphSlot {
             .expect("replay after capture")
             .launch_raw(stream)?)
     }
+}
+
+/// Remove `key` (or create a fresh slot) and stamp its `last_used` tick.
+fn ingest_cache_take_slot<G>(
+    cache: &mut HashMap<IngestGraphKey, DraftGraphSlot<G>>,
+    tick: &mut u64,
+    key: &IngestGraphKey,
+) -> DraftGraphSlot<G> {
+    *tick += 1;
+    let mut slot = cache.remove(key).unwrap_or_default();
+    slot.last_used = *tick;
+    slot
+}
+
+/// Ensure captured (`graph.is_some()`) entries in `cache` (excluding
+/// `current_key`) stay strictly below `max_ingest_graphs` before
+/// instantiating/storing a new graph. Synchronizes the stream before dropping
+/// any captured exec so no evicted handle is in flight on the GPU.
+fn evict_ingest_captured_if_full<G>(
+    cache: &mut HashMap<IngestGraphKey, DraftGraphSlot<G>>,
+    current_key: &IngestGraphKey,
+    max_ingest_graphs: usize,
+    mut sync_before_destroy: impl FnMut() -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    let mut synced = false;
+    loop {
+        let captured_count = cache
+            .iter()
+            .filter(|(k, s)| *k != current_key && s.graph.is_some())
+            .count();
+        if captured_count < max_ingest_graphs {
+            break;
+        }
+        let Some(evict_key) = cache
+            .iter()
+            .filter(|(k, s)| *k != current_key && s.graph.is_some())
+            .min_by_key(|(_, s)| s.last_used)
+            .map(|(k, _)| *k)
+        else {
+            break;
+        };
+        if !synced {
+            sync_before_destroy()?;
+            synced = true;
+        }
+        cache.remove(&evict_key);
+    }
+    Ok(())
+}
+
+/// Insert `slot` under `key`, evicting the oldest `graph.is_none()` entry
+/// (lowest `last_used`) first if `cache.len() >= max_seen_entries` so total
+/// entries never exceed `max_seen_entries`.
+fn ingest_cache_insert_slot<G>(
+    cache: &mut HashMap<IngestGraphKey, DraftGraphSlot<G>>,
+    key: IngestGraphKey,
+    slot: DraftGraphSlot<G>,
+    max_seen_entries: usize,
+    mut sync_before_destroy: impl FnMut() -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    if max_seen_entries == 0 {
+        return Ok(());
+    }
+    let mut synced = false;
+    if !cache.contains_key(&key) {
+        while cache.len() >= max_seen_entries {
+            if let Some(evict_key) = cache
+                .iter()
+                .filter(|(_, s)| s.graph.is_none())
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(k, _)| *k)
+            {
+                cache.remove(&evict_key);
+            } else if let Some(evict_key) = cache
+                .iter()
+                .min_by_key(|(_, s)| s.last_used)
+                .map(|(k, _)| *k)
+            {
+                if !synced {
+                    sync_before_destroy()?;
+                    synced = true;
+                }
+                cache.remove(&evict_key);
+            } else {
+                break;
+            }
+        }
+    }
+    cache.insert(key, slot);
+    Ok(())
 }
 
 impl<'k> Dflash2Runner<'k> {
@@ -1273,6 +1396,11 @@ impl<'k> Dflash2Runner<'k> {
         } else {
             None
         };
+        let max_ingest_graphs = parse_max_df_ingest_graphs(
+            std::env::var("FERRITE_MAX_DF_INGEST_GRAPHS")
+                .ok()
+                .as_deref(),
+        );
         let runner = Self {
             rt,
             stream,
@@ -1286,6 +1414,8 @@ impl<'k> Dflash2Runner<'k> {
             graphs_anchor: DraftGraphSlot::default(),
             graphs_batch: HashMap::new(),
             graphs_ingest: HashMap::new(),
+            ingest_lru_tick: 0,
+            max_ingest_graphs,
             graphs_ingest_c1: HashMap::new(),
             graphs_ingest_fc_kv: HashMap::new(),
             ing_ps_pin: None,
@@ -3402,9 +3532,27 @@ impl<'k> Dflash2Runner<'k> {
         if graph_ok {
             let stream = runners[0].stream;
             let rt = runners[0].rt.clone();
-            let mut slot = runners[0].graphs_ingest.remove(&key).unwrap_or_default();
+            let max_ingest_graphs = runners[0].max_ingest_graphs;
+            let mut slot = ingest_cache_take_slot(
+                &mut runners[0].graphs_ingest,
+                &mut runners[0].ingest_lru_tick,
+                &key,
+            );
             match slot.step() {
                 SlotStep::Replay => slot.replay(stream)?,
+                SlotStep::Capture if max_ingest_graphs == 0 => {
+                    Self::ingest_tape_batched_slots(
+                        &mut *runners,
+                        active_slots,
+                        bs,
+                        taps_base,
+                        block_len,
+                        counts,
+                        &offs,
+                        m,
+                        fc_site,
+                    )?;
+                }
                 SlotStep::Capture => {
                     rt.stream_begin_capture_raw(stream, HipStreamCaptureMode::ThreadLocal)?;
                     let taped = Self::ingest_tape_batched_slots(
@@ -3420,6 +3568,12 @@ impl<'k> Dflash2Runner<'k> {
                     );
                     let graph = HipRuntime::stream_end_capture_raw(&rt, stream)?;
                     taped?;
+                    evict_ingest_captured_if_full(
+                        &mut runners[0].graphs_ingest,
+                        &key,
+                        max_ingest_graphs,
+                        || Ok(rt.stream_synchronize(stream)?),
+                    )?;
                     let exec = graph.instantiate()?;
                     runners[0].ingest_captures += 1;
                     slot.graph = Some(exec);
@@ -3439,7 +3593,13 @@ impl<'k> Dflash2Runner<'k> {
                     )?;
                 }
             }
-            runners[0].graphs_ingest.insert(key, slot);
+            ingest_cache_insert_slot(
+                &mut runners[0].graphs_ingest,
+                key,
+                slot,
+                MAX_DF_INGEST_SEEN_ENTRIES,
+                || Ok(rt.stream_synchronize(stream)?),
+            )?;
         } else {
             Self::ingest_tape_batched_slots(
                 &mut *runners,
@@ -5544,5 +5704,147 @@ mod tests {
         assert!(Dflash2Runner::note_prompt_tokens_slot(&mut empty, 0, &[1, 2, 3]).is_err());
         assert!(Dflash2Runner::note_context_token_slot(&mut empty, 0, 1).is_err());
         assert!(Dflash2Runner::note_context_tokens_slot(&mut empty, 0, &[1, 2]).is_err());
+    }
+
+    #[test]
+    fn graphs_ingest_lru_bounded_across_1000_keys() {
+        #[derive(Debug)]
+        struct DummyExec(usize);
+
+        assert_eq!(parse_max_df_ingest_graphs(None), DEFAULT_MAX_DF_INGEST_GRAPHS);
+        assert_eq!(parse_max_df_ingest_graphs(Some(" 16 ")), 16);
+        assert_eq!(parse_max_df_ingest_graphs(Some("0")), 0);
+        assert_eq!(
+            parse_max_df_ingest_graphs(Some("not-a-number")),
+            DEFAULT_MAX_DF_INGEST_GRAPHS
+        );
+
+        let slot_keys = [
+            encode_slot_key(&[0, 1]),
+            encode_slot_key(&[1, 0]),
+            encode_slot_key(&[0, 2, 3]),
+            encode_slot_key(&[3, 2, 1, 0]),
+        ];
+
+        // Generate 1,000 distinct (n4, slot_key) keys across valid counts and slot orderings.
+        let mut keys: Vec<IngestGraphKey> = Vec::with_capacity(1000);
+        'outer: for a in 1..=8u32 {
+            for b in 1..=8u32 {
+                for c in 0..=8u32 {
+                    for d in 0..=8u32 {
+                        for &sk in &slot_keys {
+                            let active_c = if d > 0 {
+                                4
+                            } else if c > 0 {
+                                3
+                            } else {
+                                2
+                            };
+                            keys.push((0x1000_0000, [a, b, c, d], active_c, 8, sk));
+                            if keys.len() == 1000 {
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(keys.len(), 1000);
+
+        let mut cache: HashMap<IngestGraphKey, DraftGraphSlot<DummyExec>> = HashMap::new();
+        let mut tick = 0u64;
+        let max_ingest = DEFAULT_MAX_DF_INGEST_GRAPHS;
+        let mut sync_calls = 0usize;
+        let mut next_exec_id = 0usize;
+
+        let access = |cache: &mut HashMap<IngestGraphKey, DraftGraphSlot<DummyExec>>,
+                      tick: &mut u64,
+                      key: IngestGraphKey,
+                      max_ingest: usize,
+                      sync_calls: &mut usize,
+                      next_exec_id: &mut usize| {
+            let mut slot = ingest_cache_take_slot(cache, tick, &key);
+            match slot.step() {
+                SlotStep::Replay => {
+                    assert!(slot.graph.is_some());
+                }
+                SlotStep::Capture if max_ingest == 0 => {}
+                SlotStep::Capture => {
+                    evict_ingest_captured_if_full(cache, &key, max_ingest, || {
+                        *sync_calls += 1;
+                        Ok(())
+                    })
+                    .unwrap();
+                    *next_exec_id += 1;
+                    slot.graph = Some(DummyExec(*next_exec_id));
+                }
+                SlotStep::Eager => {}
+            }
+            ingest_cache_insert_slot(cache, key, slot, MAX_DF_INGEST_SEEN_ENTRIES, || {
+                *sync_calls += 1;
+                Ok(())
+            })
+            .unwrap();
+        };
+
+        // 1. Stream all 1,000 distinct keys once (seen == 1): total must stay <= MAX_DF_INGEST_SEEN_ENTRIES
+        //    and oldest seen-only entries must be evicted in LRU order.
+        for &k in &keys {
+            access(&mut cache, &mut tick, k, max_ingest, &mut sync_calls, &mut next_exec_id);
+            let captured = cache.values().filter(|s| s.graph.is_some()).count();
+            assert_eq!(captured, 0);
+            assert!(cache.len() <= MAX_DF_INGEST_SEEN_ENTRIES);
+        }
+        assert_eq!(cache.len(), MAX_DF_INGEST_SEEN_ENTRIES);
+        assert_eq!(sync_calls, 0);
+        for &evicted_k in &keys[..1000 - MAX_DF_INGEST_SEEN_ENTRIES] {
+            assert!(!cache.contains_key(&evicted_k));
+        }
+        for &kept_k in &keys[1000 - MAX_DF_INGEST_SEEN_ENTRIES..] {
+            assert!(cache.contains_key(&kept_k));
+        }
+
+        // 2. Capture a hot key and 120 distinct cold keys (>= 2 accesses each), refreshing
+        //    the hot key periodically so LRU retains it while evicting the oldest captured entries.
+        let hot_key = keys[999];
+        access(&mut cache, &mut tick, hot_key, max_ingest, &mut sync_calls, &mut next_exec_id);
+        assert!(cache.get(&hot_key).and_then(|s| s.graph.as_ref()).is_some());
+
+        let cold_keys = &keys[1000 - MAX_DF_INGEST_SEEN_ENTRIES..999];
+        assert!(cold_keys.len() > max_ingest * 2);
+        for (idx, &k) in cold_keys[..max_ingest * 2].iter().enumerate() {
+            // Ensure seen >= 2 -> Capture
+            access(&mut cache, &mut tick, k, max_ingest, &mut sync_calls, &mut next_exec_id);
+            if idx % 10 == 0 {
+                // Replay hot_key so its last_used stays newer than older captured keys.
+                access(&mut cache, &mut tick, hot_key, max_ingest, &mut sync_calls, &mut next_exec_id);
+            }
+            let captured = cache.values().filter(|s| s.graph.is_some()).count();
+            assert!(captured <= max_ingest, "captured={captured} > max_ingest={max_ingest}");
+            assert!(cache.len() <= MAX_DF_INGEST_SEEN_ENTRIES);
+        }
+        assert!(sync_calls > 0, "evicting captured graphs must synchronize stream first");
+        assert_eq!(
+            cache
+                .get(&hot_key)
+                .and_then(|s| s.graph.as_ref())
+                .map(|g| g.0),
+            Some(1),
+            "frequently replayed hot_key must keep its original exec without eviction"
+        );
+        // Oldest cold keys that were captured first must have been evicted.
+        for &k in &cold_keys[..10] {
+            assert!(cache.get(&k).and_then(|s| s.graph.as_ref()).is_none());
+        }
+
+        // 3. Zero-cap edge case: no captured graphs stored while seen entries stay bounded.
+        let mut zero_cache: HashMap<IngestGraphKey, DraftGraphSlot<DummyExec>> = HashMap::new();
+        let mut zero_tick = 0u64;
+        for &k in &keys[..300] {
+            access(&mut zero_cache, &mut zero_tick, k, 0, &mut sync_calls, &mut next_exec_id);
+            access(&mut zero_cache, &mut zero_tick, k, 0, &mut sync_calls, &mut next_exec_id);
+            assert_eq!(zero_cache.values().filter(|s| s.graph.is_some()).count(), 0);
+            assert!(zero_cache.len() <= MAX_DF_INGEST_SEEN_ENTRIES);
+        }
     }
 }

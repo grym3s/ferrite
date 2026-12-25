@@ -348,6 +348,31 @@ fn aql_concurrent_default() -> bool {
         .unwrap_or(true)
 }
 
+/// Default LRU cap for compiled HSA AQL `OwnedAqlPassTape` entries
+/// (`FERRITE_MAX_AQL_TAPES` overrides). Each tape pins a device kernarg slab,
+/// so bounding the cache prevents unbounded VRAM/GTT growth.
+const DEFAULT_MAX_AQL_TAPES: usize = 160;
+
+/// Default LRU cap for exact-trunk HIP Graph executables
+/// (`FERRITE_MAX_EXACT_GRAPHS` overrides).
+const DEFAULT_MAX_EXACT_GRAPHS: usize = 32;
+
+/// Default LRU cap for split exact-trunk HIP Graph pairs
+/// (`FERRITE_MAX_EXACT_SPLIT_GRAPHS` overrides).
+const DEFAULT_MAX_EXACT_SPLIT_GRAPHS: usize = 16;
+
+/// Hard upper bound on `exact_graph_seen` entries before pruning keys that are
+/// not currently resident in any graph or tape cache.
+const MAX_EXACT_GRAPH_SEEN: usize = 2048;
+
+fn env_usize_default(var: &str, default: usize) -> usize {
+    std::env::var(var)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(default)
+}
+
 /// Wave 92: 180K QSA indexer `ferrite_w92_qsa_select_wide_sampled` (2.40x @ 180K,
 /// 0/0 bit-exact) + 40 MiB dynamic `win_max` — default ON (`FERRITE_W92_QSA_IDX != "0"`).
 fn w92_qsa_idx_default() -> bool {
@@ -5209,6 +5234,52 @@ impl FailStop for ArenaFailStop<'_> {
 /// include_tail, kv_only_last_layer, lm_topk_gpu, lm_head_screened)`.
 pub type ExactGraphKey = (usize, usize, u32, bool, bool, u32, bool, bool, bool, bool);
 
+/// Returns `true` when `key` is eligible for HIP graph capture or compiled HSA
+/// AQL `PassTape` caching: either `spec_anchor_mode` is active (verify widths)
+/// or `batch_tokens` is a standard power-of-two trunk width (`1..=2048`).
+/// Non-standard one-off prefill remainders (e.g. `37`, `347`, `871`) execute
+/// directly without allocating permanent graph executables or kernarg slabs.
+const fn is_cacheable_trunk_width(key: &ExactGraphKey) -> bool {
+    key.4
+        || matches!(
+            key.0,
+            1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048
+        )
+}
+
+fn touch_lru_map(lru: &mut HashMap<ExactGraphKey, u64>, tick: &mut u64, key: &ExactGraphKey) {
+    *tick = tick.wrapping_add(1);
+    lru.insert(*key, *tick);
+}
+
+fn insert_lru_cached<V>(
+    map: &mut HashMap<ExactGraphKey, V>,
+    lru: &mut HashMap<ExactGraphKey, u64>,
+    tick: &mut u64,
+    cap: usize,
+    key: ExactGraphKey,
+    val: V,
+    mut before_evict: impl FnMut() -> Result<(), RuntimeError>,
+) -> Result<(), RuntimeError> {
+    if !map.contains_key(&key) && map.len() >= cap {
+        before_evict()?;
+        while map.len() >= cap {
+            let Some(victim) = map
+                .keys()
+                .copied()
+                .min_by_key(|k| lru.get(k).copied().unwrap_or(0))
+            else {
+                break;
+            };
+            map.remove(&victim);
+            lru.remove(&victim);
+        }
+    }
+    map.insert(key, val);
+    touch_lru_map(lru, tick, &key);
+    Ok(())
+}
+
 /// Wave 92: recorded exact-trunk GPU step for direct HSA AQL `PassTape`
 /// compilation and buffer-disjoint concurrent scheduling.
 struct RecordedExactStep {
@@ -5518,6 +5589,9 @@ enum ExactEmitTarget<'a> {
 struct AqlTrunkState {
     // Field drop order is significant: tapes -> dispatcher -> executables -> rt.
     tapes: HashMap<ExactGraphKey, OwnedAqlPassTape>,
+    tape_lru: HashMap<ExactGraphKey, u64>,
+    lru_tick: u64,
+    max_tapes: usize,
     dispatcher: OwnedAqlTapeDispatcher,
     _executables: Vec<OwnedHsaExecutable>,
     kernel_table: HashMap<String, (HsaKernelDescriptor, HsaKernelMeta)>,
@@ -5606,6 +5680,9 @@ impl AqlTrunkState {
         let dispatcher = OwnedAqlTapeDispatcher::new(rt.clone(), agent, faulted.clone())?;
         Ok(Self {
             tapes: HashMap::new(),
+            tape_lru: HashMap::new(),
+            lru_tick: 0,
+            max_tapes: env_usize_default("FERRITE_MAX_AQL_TAPES", DEFAULT_MAX_AQL_TAPES),
             dispatcher,
             _executables: executables,
             kernel_table,
@@ -5874,6 +5951,7 @@ pub struct Gfx1201LiveBackend {
     /// D2H/step/H2D seam reshapes Stage 1 and stays between the stages);
     /// `FERRITE_NO_HIP_GRAPH=1` opts out entirely.
     exact_graphs: HashMap<ExactGraphKey, HipGraphExecGuard>,
+    exact_graph_lru: HashMap<ExactGraphKey, u64>,
     /// Wave 33A: per-key call counter gating the deferred capture — a
     /// key captures on its SECOND call, so one-shot chain-prefill chunks
     /// (seen once per key) never pay the capture penalty.
@@ -5891,6 +5969,10 @@ pub struct Gfx1201LiveBackend {
     /// Wave 92: cached split-graph pairs (`(graph_pre_tap36, graph_post_tap36)`)
     /// for overlapped DFlash2 `ingest_fc_kv_async` (`FERRITE_SPEC_INGEST_OVERLAP=1`).
     exact_split_graphs: HashMap<ExactGraphKey, (HipGraphExecGuard, HipGraphExecGuard)>,
+    exact_split_graph_lru: HashMap<ExactGraphKey, u64>,
+    graph_lru_tick: u64,
+    max_exact_graphs: usize,
+    max_exact_split_graphs: usize,
     /// Wave 92: opt-in speculative `ingest_fc_kv_async` overlap toggle.
     spec_ingest_overlap: bool,
     /// Wave 92: cached existence of `ferrite_w86_hc_enter_broadcast_bf16`.
@@ -6170,11 +6252,19 @@ impl Gfx1201LiveBackend {
             hip_graph_enabled: false,
             hip_graph_replays: 0,
             exact_graphs: HashMap::new(),
+            exact_graph_lru: HashMap::new(),
             exact_graph_seen: HashMap::new(),
             exact_hip_graph: exact_hip_graph_default(),
             wide_hip_graph: wide_hip_graph_default(),
             exact_hip_graph_replays: 0,
             exact_split_graphs: HashMap::new(),
+            exact_split_graph_lru: HashMap::new(),
+            graph_lru_tick: 0,
+            max_exact_graphs: env_usize_default("FERRITE_MAX_EXACT_GRAPHS", DEFAULT_MAX_EXACT_GRAPHS),
+            max_exact_split_graphs: env_usize_default(
+                "FERRITE_MAX_EXACT_SPLIT_GRAPHS",
+                DEFAULT_MAX_EXACT_SPLIT_GRAPHS,
+            ),
             spec_ingest_overlap: spec_ingest_overlap_default(),
             has_hc_enter_bcast,
             prestaged_qsa_ctrl: None,
@@ -6453,11 +6543,19 @@ impl Gfx1201LiveBackend {
             hip_graph_enabled: false,
             hip_graph_replays: 0,
             exact_graphs: HashMap::new(),
+            exact_graph_lru: HashMap::new(),
             exact_graph_seen: HashMap::new(),
             exact_hip_graph: exact_hip_graph_default(),
             wide_hip_graph: wide_hip_graph_default(),
             exact_hip_graph_replays: 0,
             exact_split_graphs: HashMap::new(),
+            exact_split_graph_lru: HashMap::new(),
+            graph_lru_tick: 0,
+            max_exact_graphs: env_usize_default("FERRITE_MAX_EXACT_GRAPHS", DEFAULT_MAX_EXACT_GRAPHS),
+            max_exact_split_graphs: env_usize_default(
+                "FERRITE_MAX_EXACT_SPLIT_GRAPHS",
+                DEFAULT_MAX_EXACT_SPLIT_GRAPHS,
+            ),
             spec_ingest_overlap: spec_ingest_overlap_default(),
             has_hc_enter_bcast,
             prestaged_qsa_ctrl: None,
@@ -6783,13 +6881,48 @@ impl Gfx1201LiveBackend {
     /// counters, compiled HSA AQL tapes, and prestaged input cache.
     fn invalidate_exact_caches(&mut self) {
         self.exact_graphs.clear();
+        self.exact_graph_lru.clear();
         self.exact_graph_seen.clear();
         self.exact_split_graphs.clear();
+        self.exact_split_graph_lru.clear();
+        self.graph_lru_tick = 0;
         if let Some(aql) = self.aql_state.as_mut() {
             aql.tapes.clear();
+            aql.tape_lru.clear();
+            aql.lru_tick = 0;
         }
         self.prestaged_qsa_ctrl = None;
         self.prestaged_ctrl_snapshot = None;
+    }
+
+    fn prune_exact_graph_seen_if_full(&mut self, key: &ExactGraphKey) {
+        if self.exact_graph_seen.len() >= MAX_EXACT_GRAPH_SEEN
+            && !self.exact_graph_seen.contains_key(key)
+        {
+            let exact_graphs = &self.exact_graphs;
+            let exact_split_graphs = &self.exact_split_graphs;
+            let aql_tapes = self.aql_state.as_ref().map(|a| &a.tapes);
+            self.exact_graph_seen.retain(|k, _| {
+                exact_graphs.contains_key(k)
+                    || exact_split_graphs.contains_key(k)
+                    || aql_tapes.is_some_and(|t| t.contains_key(k))
+            });
+            if self.exact_graph_seen.len() >= MAX_EXACT_GRAPH_SEEN {
+                self.exact_graph_seen.clear();
+            }
+        }
+    }
+
+    fn bump_exact_graph_seen(&mut self, key: ExactGraphKey) -> u32 {
+        self.prune_exact_graph_seen_if_full(&key);
+        let e = self.exact_graph_seen.entry(key).or_insert(0);
+        *e += 1;
+        *e
+    }
+
+    fn mark_exact_graph_seen(&mut self, key: ExactGraphKey, count: u32) {
+        self.prune_exact_graph_seen_if_full(&key);
+        self.exact_graph_seen.insert(key, count);
     }
 
     fn w92_plan_options(&self) -> ForwardPlanOptions {
@@ -10887,11 +11020,19 @@ impl Gfx1201LiveBackend {
             hip_graph_enabled: false,
             hip_graph_replays: 0,
             exact_graphs: HashMap::new(),
+            exact_graph_lru: HashMap::new(),
             exact_graph_seen: HashMap::new(),
             exact_hip_graph: exact_hip_graph_default(),
             wide_hip_graph: wide_hip_graph_default(),
             exact_hip_graph_replays: 0,
             exact_split_graphs: HashMap::new(),
+            exact_split_graph_lru: HashMap::new(),
+            graph_lru_tick: 0,
+            max_exact_graphs: env_usize_default("FERRITE_MAX_EXACT_GRAPHS", DEFAULT_MAX_EXACT_GRAPHS),
+            max_exact_split_graphs: env_usize_default(
+                "FERRITE_MAX_EXACT_SPLIT_GRAPHS",
+                DEFAULT_MAX_EXACT_SPLIT_GRAPHS,
+            ),
             spec_ingest_overlap: spec_ingest_overlap_default(),
             has_hc_enter_bcast,
             prestaged_qsa_ctrl: None,
@@ -12461,7 +12602,7 @@ impl Gfx1201LiveBackend {
         include_tail: bool,
         kv_only_last: bool,
     ) -> Result<bool, RuntimeError> {
-        if self.aql_init_failed {
+        if self.aql_init_failed || !is_cacheable_trunk_width(&key) {
             return Ok(false);
         }
         if self.aql_state.is_none() {
@@ -12474,18 +12615,31 @@ impl Gfx1201LiveBackend {
                 }
             }
         }
-        if self
-            .aql_state
-            .as_ref()
-            .is_some_and(|aql| aql.tapes.contains_key(&key))
-        {
-            return Ok(true);
+        if let Some(aql) = self.aql_state.as_mut() {
+            if aql.tapes.contains_key(&key) {
+                touch_lru_map(&mut aql.tape_lru, &mut aql.lru_tick, &key);
+                return Ok(true);
+            }
         }
         let mut recorded =
             self.record_exact_steps_for_aql(batch_tokens, in_graph_bcast, include_tail, kv_only_last)?;
         let aql = self.aql_state.as_mut().unwrap();
         let tape = aql.compile_tape(&mut recorded)?;
-        aql.tapes.insert(key, tape);
+        let stream = &self.stream;
+        insert_lru_cached(
+            &mut aql.tapes,
+            &mut aql.tape_lru,
+            &mut aql.lru_tick,
+            aql.max_tapes,
+            key,
+            tape,
+            || {
+                // `OwnedAqlTapeDispatcher::submit_pass_tape` waits on `done_signal`,
+                // and syncing `stream` ensures no evicted kernarg slab is in flight.
+                stream.synchronize()?;
+                Ok(())
+            },
+        )?;
         Ok(true)
     }
 
@@ -13544,16 +13698,18 @@ impl Gfx1201LiveBackend {
                     self.lm_topk_gpu,
                     self.lm_head_screened,
                 );
+                if !is_cacheable_trunk_width(&key) {
+                    continue;
+                }
                 if self.aql_tape_enabled && !self.aql_init_failed && (1..=128).contains(&w) {
-                    if self
-                        .aql_state
-                        .as_ref()
-                        .is_some_and(|aql| aql.tapes.contains_key(&key))
-                    {
-                        continue;
+                    if let Some(aql) = self.aql_state.as_mut() {
+                        if aql.tapes.contains_key(&key) {
+                            touch_lru_map(&mut aql.tape_lru, &mut aql.lru_tick, &key);
+                            continue;
+                        }
                     }
                     if self.ensure_aql_tape_compiled(key, w, in_graph_bcast, true, false)? {
-                        self.exact_graph_seen.insert(key, 2);
+                        self.mark_exact_graph_seen(key, 2);
                         captured += 1;
                         continue;
                     }
@@ -13563,6 +13719,11 @@ impl Gfx1201LiveBackend {
                 }
                 if split_avail {
                     if self.exact_split_graphs.contains_key(&key) {
+                        touch_lru_map(
+                            &mut self.exact_split_graph_lru,
+                            &mut self.graph_lru_tick,
+                            &key,
+                        );
                         continue;
                     }
                     let (stage0, stage1) = self.build_exact_stage_plans(w, true, true, true, false);
@@ -13602,13 +13763,26 @@ impl Gfx1201LiveBackend {
                         .map_err(|e| RuntimeError::Backend(e.to_string()))?;
                         let g_post = self.stream.end_capture()?.instantiate()?;
 
-                        self.exact_split_graphs.insert(key, (g_pre, g_post));
-                        self.exact_graph_seen.insert(key, 2);
+                        let stream = &self.stream;
+                        insert_lru_cached(
+                            &mut self.exact_split_graphs,
+                            &mut self.exact_split_graph_lru,
+                            &mut self.graph_lru_tick,
+                            self.max_exact_split_graphs,
+                            key,
+                            (g_pre, g_post),
+                            || {
+                                stream.synchronize()?;
+                                Ok(())
+                            },
+                        )?;
+                        self.mark_exact_graph_seen(key, 2);
                         captured += 1;
                         continue;
                     }
                 }
                 if self.exact_graphs.contains_key(&key) {
+                    touch_lru_map(&mut self.exact_graph_lru, &mut self.graph_lru_tick, &key);
                     continue;
                 }
                 let (stage0, stage1) = self.build_exact_stage_plans(w, true, true, true, false);
@@ -13623,8 +13797,20 @@ impl Gfx1201LiveBackend {
                     .map_err(|e| RuntimeError::Backend(e.to_string()))?;
                 let graph = self.stream.end_capture()?;
                 let exec = graph.instantiate()?;
-                self.exact_graphs.insert(key, exec);
-                self.exact_graph_seen.insert(key, 2);
+                let stream = &self.stream;
+                insert_lru_cached(
+                    &mut self.exact_graphs,
+                    &mut self.exact_graph_lru,
+                    &mut self.graph_lru_tick,
+                    self.max_exact_graphs,
+                    key,
+                    exec,
+                    || {
+                        stream.synchronize()?;
+                        Ok(())
+                    },
+                )?;
+                self.mark_exact_graph_seen(key, 2);
                 captured += 1;
             }
             if !self.paged_qsa_mode
@@ -13814,16 +14000,24 @@ impl Gfx1201LiveBackend {
             && self.aux_stream.is_some()
             && self.tap_ready_event.is_some()
             && self.ingest_done_event.is_some();
+        let cacheable_width = is_cacheable_trunk_width(&key);
         let use_aql = self.aql_tape_enabled
             && !self.aql_init_failed
             && !cpu_seam
+            && cacheable_width
             && (1..=128).contains(&batch_tokens);
+        let hip_graph_eligible = self.exact_hip_graph
+            && !cpu_seam
+            && cacheable_width
+            && (batch_tokens < 256 || self.wide_hip_graph);
 
         // 1-lookup steady-state fast paths (bypass exact_graph_seen lookup/update).
         let mut dispatched = false;
         if use_aql {
             if let Some(aql) = self.aql_state.as_mut() {
-                if let Some(tape) = aql.tapes.get(&key) {
+                if aql.tapes.contains_key(&key) {
+                    touch_lru_map(&mut aql.tape_lru, &mut aql.lru_tick, &key);
+                    let tape = aql.tapes.get(&key).unwrap();
                     self.stream.synchronize()?;
                     if let Some(sr) = self.spec_restore.as_mut() {
                         sr.inflight = false;
@@ -13837,11 +14031,14 @@ impl Gfx1201LiveBackend {
                     dispatched = true;
                 }
             }
-        } else if use_split_ingest
-            && self.exact_hip_graph
-            && (batch_tokens < 256 || self.wide_hip_graph)
-        {
-            if let Some((g_pre, g_post)) = self.exact_split_graphs.get(&key) {
+        } else if use_split_ingest && hip_graph_eligible {
+            if self.exact_split_graphs.contains_key(&key) {
+                touch_lru_map(
+                    &mut self.exact_split_graph_lru,
+                    &mut self.graph_lru_tick,
+                    &key,
+                );
+                let (g_pre, g_post) = self.exact_split_graphs.get(&key).unwrap();
                 g_pre.launch(&self.stream)?;
                 let tap_ready_h = self.tap_ready_event.as_ref().unwrap().handle();
                 let aux_h = self.aux_stream.as_ref().unwrap().handle();
@@ -13853,11 +14050,10 @@ impl Gfx1201LiveBackend {
                 self.exact_hip_graph_replays += 1;
                 dispatched = true;
             }
-        } else if self.exact_hip_graph
-            && !cpu_seam
-            && (batch_tokens < 256 || self.wide_hip_graph)
-        {
-            if let Some(exec) = self.exact_graphs.get(&key) {
+        } else if hip_graph_eligible {
+            if self.exact_graphs.contains_key(&key) {
+                touch_lru_map(&mut self.exact_graph_lru, &mut self.graph_lru_tick, &key);
+                let exec = self.exact_graphs.get(&key).unwrap();
                 exec.launch(&self.stream)?;
                 self.exact_hip_graph_replays += 1;
                 dispatched = true;
@@ -13865,10 +14061,10 @@ impl Gfx1201LiveBackend {
         }
 
         if !dispatched {
-            let seen = {
-                let e = self.exact_graph_seen.entry(key).or_insert(0);
-                *e += 1;
-                *e
+            let seen = if cacheable_width {
+                self.bump_exact_graph_seen(key)
+            } else {
+                0
             };
             let mut handled = false;
             if use_aql && seen >= 2
@@ -13908,10 +14104,7 @@ impl Gfx1201LiveBackend {
                     .position(|s| s.phase == PlanPhase::DflashTapGather && s.layer == Some(36));
                 if let Some(idx) = split_idx {
                     let pre_count = idx + 1;
-                    if self.exact_hip_graph
-                        && seen >= 2
-                        && (batch_tokens < 256 || self.wide_hip_graph)
-                    {
+                    if hip_graph_eligible && seen >= 2 {
                         self.stream.begin_capture(HipStreamCaptureMode::ThreadLocal)?;
                         self.snapshot_spec_state(batch_tokens)?;
                         if in_graph_bcast {
@@ -13957,7 +14150,19 @@ impl Gfx1201LiveBackend {
                             hook(aux_h, tap_ready_h)?;
                         }
                         g_post.launch(&self.stream)?;
-                        self.exact_split_graphs.insert(key, (g_pre, g_post));
+                        let stream = &self.stream;
+                        insert_lru_cached(
+                            &mut self.exact_split_graphs,
+                            &mut self.exact_split_graph_lru,
+                            &mut self.graph_lru_tick,
+                            self.max_exact_split_graphs,
+                            key,
+                            (g_pre, g_post),
+                            || {
+                                stream.synchronize()?;
+                                Ok(())
+                            },
+                        )?;
                         self.exact_hip_graph_replays += 1;
                     } else {
                         self.snapshot_spec_state(batch_tokens)?;
@@ -14002,11 +14207,7 @@ impl Gfx1201LiveBackend {
                 }
             }
             if !handled {
-                if self.exact_hip_graph
-                    && !cpu_seam
-                    && seen >= 2
-                    && (batch_tokens < 256 || self.wide_hip_graph)
-                {
+                if hip_graph_eligible && seen >= 2 {
                     if !self.exact_graphs.contains_key(&key) {
                         let (stage0, stage1) = self.build_exact_stage_plans(
                             batch_tokens,
@@ -14026,7 +14227,19 @@ impl Gfx1201LiveBackend {
                             .map_err(|e| RuntimeError::Backend(e.to_string()))?;
                         let graph = self.stream.end_capture()?;
                         let exec = graph.instantiate()?;
-                        self.exact_graphs.insert(key, exec);
+                        let stream = &self.stream;
+                        insert_lru_cached(
+                            &mut self.exact_graphs,
+                            &mut self.exact_graph_lru,
+                            &mut self.graph_lru_tick,
+                            self.max_exact_graphs,
+                            key,
+                            exec,
+                            || {
+                                stream.synchronize()?;
+                                Ok(())
+                            },
+                        )?;
                     }
                     if let Some(exec) = self.exact_graphs.get(&key) {
                         exec.launch(&self.stream)?;
@@ -20833,5 +21046,180 @@ long fake_get(const char* name) {{
         let err = validate_paged_kv_dtype(ferrite_kv::KvDtype::I4R).unwrap_err();
         let msg = err.to_string();
         assert!(msg.contains("i4r") && msg.contains("i8"), "unexpected err: {msg}");
+    }
+
+    #[test]
+    fn cacheable_width_gate_lru_eviction_and_seen_cap() {
+        // 1. Standard width gate: powers of 2 (1..=2048) or spec_anchor_mode=true.
+        for pow2 in [1usize, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024, 2048] {
+            let k: ExactGraphKey = (pow2, 1, 0, false, false, 0, true, false, true, false);
+            assert!(is_cacheable_trunk_width(&k), "pow2={pow2} must be cacheable");
+        }
+        for rem in [3usize, 6, 37, 347, 871, 4096] {
+            let non_spec: ExactGraphKey = (rem, 1, 0, false, false, 0, true, false, true, false);
+            assert!(
+                !is_cacheable_trunk_width(&non_spec),
+                "remainder={rem} with spec_anchor_mode=false must skip capture"
+            );
+            let spec_anchor: ExactGraphKey = (rem, 1, 0, true, true, 0, true, false, true, false);
+            assert!(
+                is_cacheable_trunk_width(&spec_anchor),
+                "spec_anchor_mode=true must remain cacheable for width={rem}"
+            );
+        }
+
+        // 2. Shared LRU helper contract (used by AqlTrunkState::tapes, exact_graphs, exact_split_graphs).
+        let mut map: HashMap<ExactGraphKey, u32> = HashMap::new();
+        let mut lru: HashMap<ExactGraphKey, u64> = HashMap::new();
+        let mut tick = 0u64;
+        let mut evict_syncs = 0usize;
+        let mk = |t: usize| -> ExactGraphKey { (t, 1, 0, false, false, 0, true, false, true, false) };
+        insert_lru_cached(&mut map, &mut lru, &mut tick, 2, mk(1), 10, || {
+            evict_syncs += 1;
+            Ok(())
+        })
+        .unwrap();
+        insert_lru_cached(&mut map, &mut lru, &mut tick, 2, mk(2), 20, || {
+            evict_syncs += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(evict_syncs, 0);
+        // Touch mk(1) so mk(2) becomes the LRU victim.
+        touch_lru_map(&mut lru, &mut tick, &mk(1));
+        insert_lru_cached(&mut map, &mut lru, &mut tick, 2, mk(4), 40, || {
+            evict_syncs += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(evict_syncs, 1);
+        assert_eq!(map.len(), 2);
+        assert_eq!(lru.len(), 2);
+        assert!(map.contains_key(&mk(1)));
+        assert!(!map.contains_key(&mk(2)), "LRU entry mk(2) must be evicted");
+        assert!(map.contains_key(&mk(4)));
+
+        // 3. Backend exact_graphs LRU eviction, exact_graph_seen cap, and remainder skip.
+        let _guard = FAKE_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = fake_live();
+        let kernels = LoadedKernelTable::load_from_paths(
+            &rt,
+            &fake_module_specs()
+                .iter()
+                .map(|(p, k)| (*p, k.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .expect("fake kernel table must load");
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        let upload = synthetic_w5_plan();
+        let mut backend = Gfx1201LiveBackend::new_with_bindings_exact(
+            rt.clone(),
+            kernels,
+            2usize << 30,
+            &cfg,
+            1024,
+            1,
+            &upload,
+            None,
+        )
+        .expect("fake exact backend must build");
+        assert_eq!(backend.max_exact_graphs, DEFAULT_MAX_EXACT_GRAPHS);
+        assert_eq!(backend.max_exact_split_graphs, DEFAULT_MAX_EXACT_SPLIT_GRAPHS);
+        backend.set_wide_hip_graph(true);
+        backend.set_spec_anchor_mode(false);
+        backend.max_exact_graphs = 2;
+
+        let emb_row: Vec<u16> = vec![0x3C00u16; cfg.hidden_size];
+
+        // Random prefill remainder lengths (37, 347, 871) execute directly without populating
+        // exact_graphs, exact_graph_seen, or AqlTrunkState::tapes.
+        for rem in [37usize, 347, 871] {
+            let refs = vec![emb_row.as_slice(); rem];
+            let ids = vec![7i64; rem];
+            let pos: Vec<u32> = (0..rem as u32).collect();
+            for _ in 0..3 {
+                fake_reset(&rt);
+                backend
+                    .execute_exact_trunk_step_positions(
+                        StepControlSlot::default(),
+                        &refs,
+                        &ids,
+                        &pos,
+                        None,
+                    )
+                    .unwrap();
+                assert_eq!(fake_get(&rt, "begin_capture"), 0);
+                assert_eq!(fake_get(&rt, "graph_launch"), 0);
+                assert!(fake_get(&rt, "launch") > 0);
+            }
+            let rem_key: ExactGraphKey = (rem, 1, 0, false, false, 0, true, false, true, false);
+            assert!(
+                !backend
+                    .ensure_aql_tape_compiled(rem_key, rem, true, true, false)
+                    .unwrap(),
+                "non-standard width {rem} must not compile AQL PassTape"
+            );
+        }
+        assert_eq!(backend.exact_graph_count(), 0);
+        assert!(backend.exact_graph_seen.is_empty());
+
+        // Capture t=1 and t=2 (cap=2), touch t=1 via replay, then capture t=4 -> evicts t=2.
+        let run_pow2 = |backend: &mut Gfx1201LiveBackend, t: usize| {
+            let refs = vec![emb_row.as_slice(); t];
+            let ids = vec![7i64; t];
+            let pos: Vec<u32> = (0..t as u32).collect();
+            backend
+                .execute_exact_trunk_step_positions(
+                    StepControlSlot::default(),
+                    &refs,
+                    &ids,
+                    &pos,
+                    None,
+                )
+                .unwrap();
+        };
+        for _ in 0..2 {
+            run_pow2(&mut backend, 1);
+            run_pow2(&mut backend, 2);
+        }
+        assert_eq!(backend.exact_graph_count(), 2);
+        // Replay t=1 to bump its LRU tick above t=2.
+        fake_reset(&rt);
+        run_pow2(&mut backend, 1);
+        assert_eq!(fake_get(&rt, "graph_launch"), 1);
+        assert_eq!(fake_get(&rt, "begin_capture"), 0);
+
+        // Capture t=4 (2 calls): must evict t=2 and keep t=1 + t=4.
+        for _ in 0..2 {
+            run_pow2(&mut backend, 4);
+        }
+        assert_eq!(backend.exact_graph_count(), 2);
+        assert!(backend.exact_graphs.contains_key(&mk(1)));
+        assert!(!backend.exact_graphs.contains_key(&mk(2)));
+        assert!(backend.exact_graphs.contains_key(&mk(4)));
+        assert_eq!(backend.exact_graph_lru.len(), 2);
+
+        // Replaying t=1 still hits without recapture; calling t=2 must recapture & evict t=4.
+        fake_reset(&rt);
+        run_pow2(&mut backend, 1);
+        assert_eq!(fake_get(&rt, "begin_capture"), 0);
+        assert_eq!(fake_get(&rt, "graph_launch"), 1);
+
+        fake_reset(&rt);
+        run_pow2(&mut backend, 2);
+        assert_eq!(fake_get(&rt, "begin_capture"), 1);
+        assert_eq!(backend.exact_graph_count(), 2);
+        assert!(backend.exact_graphs.contains_key(&mk(1)));
+        assert!(backend.exact_graphs.contains_key(&mk(2)));
+        assert!(!backend.exact_graphs.contains_key(&mk(4)));
+
+        // exact_graph_seen stays strictly <= MAX_EXACT_GRAPH_SEEN while retaining cached keys.
+        for bucket in 1..=2500u32 {
+            let k: ExactGraphKey = (1, 1, 0, false, false, bucket, true, false, true, false);
+            backend.bump_exact_graph_seen(k);
+            assert!(backend.exact_graph_seen.len() <= MAX_EXACT_GRAPH_SEEN);
+        }
+        assert!(backend.exact_graph_seen.contains_key(&mk(1)));
+        assert!(backend.exact_graph_seen.contains_key(&mk(2)));
     }
 }
