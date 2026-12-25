@@ -27,8 +27,9 @@ use ferrite_hal::hsa_aql::{
 };
 use ferrite_kernels::GFX1201_BUNDLES;
 use ferrite_runtime::{
-    AQL_MOE_EXPERT_WORKER_KERNEL, AQL_MOE_ROUTER_AUTONOMOUS_KERNEL, AQL_MOE_ROUTER_CPU_KERNEL,
-    AqlExpertPlan, AqlExpertWorkerArgs, AqlMoeRouterAutoArgs, AqlMoeRouterCpuArgs,
+    AQL_MOE_EXPERT_WORKER_KERNEL, AQL_MOE_MEGA_WORKER_KERNEL, AQL_MOE_ROUTER_AUTONOMOUS_KERNEL,
+    AQL_MOE_ROUTER_CPU_KERNEL, AQL_MOE_ROUTER_MEGA_KERNEL, AqlExpertPlan, AqlExpertWorkerArgs,
+    AqlMoeRouterAutoArgs, AqlMoeRouterCpuArgs,
 };
 
 const MAX_LAYERS: u32 = 40;
@@ -155,10 +156,18 @@ fn run() -> Result<(), String> {
     let k_rauto = exec
         .resolve_kernel(AQL_MOE_ROUTER_AUTONOMOUS_KERNEL)
         .map_err(|e| format!("{e}"))?;
+    let k_mega_w = exec
+        .resolve_kernel(AQL_MOE_MEGA_WORKER_KERNEL)
+        .map_err(|e| format!("{e}"))?;
+    let k_mega_r = exec
+        .resolve_kernel(AQL_MOE_ROUTER_MEGA_KERNEL)
+        .map_err(|e| format!("{e}"))?;
 
     if k_worker.private_segment_size != 0
         || k_rcpu.private_segment_size != 0
         || k_rauto.private_segment_size != 0
+        || k_mega_w.private_segment_size != 0
+        || k_mega_r.private_segment_size != 0
     {
         return Err("ABORT: non-zero private_segment_size in AQL kernels".into());
     }
@@ -205,8 +214,10 @@ fn run() -> Result<(), String> {
     let seed_box = unsafe { hbase.add(1024).cast::<u64>() };
     let rcpu_ka = unsafe { hbase.add(2048).cast::<AqlMoeRouterCpuArgs>() };
     let rauto_ka_base = unsafe { hbase.add(4096) }; // 40 * 256 B
-    let wka_before = unsafe { hbase.add(16_384) }; // 32 * 64 B
+    let rmega_ka_base = unsafe { hbase.add(16_384) }; // 40 * 256 B
+    let wka_before = unsafe { hbase.add(28_672) }; // 32 * 64 B
     let wka_after = unsafe { hbase.add(32_768) }; // 40 * 32 * 64 B = 81,920 B
+    let mega_args_base = unsafe { hbase.add(131_072) }; // 40 * 512 B = 20,480 B
 
     let done = rt.signal_create(0).map_err(|e| format!("signal_create: {e}"))?;
     let done_h = done.handle();
@@ -215,6 +226,11 @@ fn run() -> Result<(), String> {
         for layer in 0..MAX_LAYERS {
             let ka = unsafe {
                 rauto_ka_base
+                    .add((layer as usize) * 256)
+                    .cast::<AqlMoeRouterAutoArgs>()
+            };
+            let mka = unsafe {
+                rmega_ka_base
                     .add((layer as usize) * 256)
                     .cast::<AqlMoeRouterAutoArgs>()
             };
@@ -229,6 +245,24 @@ fn run() -> Result<(), String> {
                     router_kernargs_base: rauto_ka_base as u64,
                     expert_kernel_object: k_worker.kernel_object,
                     expert_kernargs_base: wka_after as u64,
+                    final_completion_signal: done_h.handle,
+                    gddr_expert_out_ptr: gddr_out_after as u64,
+                    initial_seed_ptr: seed_box as u64,
+                    layer,
+                    num_active_experts: NUM_EXP,
+                    max_layers: MAX_LAYERS,
+                    early_exit_layers,
+                };
+                *mka = AqlMoeRouterAutoArgs {
+                    ring_base_addr: ep.ring_base_addr,
+                    ring_mask: ep.ring_mask,
+                    _pad0: 0,
+                    write_dispatch_id_ptr: ep.write_dispatch_id_ptr,
+                    doorbell_mmio_ptr: ep.hardware_doorbell_ptr,
+                    self_router_object: k_mega_r.kernel_object,
+                    router_kernargs_base: rmega_ka_base as u64,
+                    expert_kernel_object: k_mega_w.kernel_object,
+                    expert_kernargs_base: mega_args_base as u64,
                     final_completion_signal: done_h.handle,
                     gddr_expert_out_ptr: gddr_out_after as u64,
                     initial_seed_ptr: seed_box as u64,
@@ -342,6 +376,24 @@ fn run() -> Result<(), String> {
         wait_signal_timeout(&rt, done_h, 5000)
     };
 
+    let run_after_mega = |seed: u64| -> Result<(), String> {
+        unsafe { *seed_box = seed };
+        done.store_screlease(0);
+        let idx = q.add_write_index_relaxed(1);
+        write_pkt_slot(
+            &q,
+            idx,
+            FULL_HDR_KERNEL_1D_SYS,
+            32,
+            32,
+            k_mega_r.kernel_object,
+            rmega_ka_base as u64,
+            0,
+        );
+        rt.signal_store_relaxed(q.doorbell_signal(), idx as i64);
+        wait_signal_timeout(&rt, done_h, 5000)
+    };
+
     let run_suite = |label: &str, early_exit_layers: u32| -> Result<(), String> {
         prep_auto(early_exit_layers);
         let active_l = early_exit_layers.min(MAX_LAYERS);
@@ -353,12 +405,21 @@ fn run() -> Result<(), String> {
         }
         run_before(0xCAFE_BABE_1234_5678, early_exit_layers)?;
         run_after(0xCAFE_BABE_1234_5678)?;
-
-        let out_b = unsafe { std::slice::from_raw_parts(gddr_out_before, OUT_WORDS) };
-        let out_a = unsafe { std::slice::from_raw_parts(gddr_out_after, OUT_WORDS) };
-        let exact = out_b == out_a;
-        if !exact {
-            return Err(format!("PARITY FAIL on {label}!"));
+        {
+            let out_b = unsafe { std::slice::from_raw_parts(gddr_out_before, OUT_WORDS) };
+            let out_a = unsafe { std::slice::from_raw_parts(gddr_out_after, OUT_WORDS) };
+            if out_b != out_a {
+                return Err(format!("PARITY FAIL (32-pkt GPU) on {label}!"));
+            }
+        }
+        unsafe { std::ptr::write_bytes(gddr_out_after, 0, OUT_WORDS) };
+        run_after_mega(0xCAFE_BABE_1234_5678)?;
+        {
+            let out_b = unsafe { std::slice::from_raw_parts(gddr_out_before, OUT_WORDS) };
+            let out_m = unsafe { std::slice::from_raw_parts(gddr_out_after, OUT_WORDS) };
+            if out_b != out_m {
+                return Err(format!("PARITY FAIL (Mega-Grid Coalesced GPU) on {label}!"));
+            }
         }
 
         const WARMUP: usize = 5;
@@ -366,6 +427,7 @@ fn run() -> Result<(), String> {
         for i in 0..WARMUP {
             run_before(0x1000 + i as u64, early_exit_layers)?;
             run_after(0x1000 + i as u64)?;
+            run_after_mega(0x1000 + i as u64)?;
         }
 
         let cpu_b0 = thread_cpu_us();
@@ -384,20 +446,36 @@ fn run() -> Result<(), String> {
         let wall_a = ta0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
         let cpu_a = (thread_cpu_us() - cpu_a0) / ITERS as f64;
 
+        let cpu_m0 = thread_cpu_us();
+        let tm0 = Instant::now();
+        for i in 0..ITERS {
+            run_after_mega(0x9000 + (i as u64) * 77)?;
+        }
+        let wall_m = tm0.elapsed().as_secs_f64() * 1e6 / ITERS as f64;
+        let cpu_m = (thread_cpu_us() - cpu_m0) / ITERS as f64;
+
         println!(
-            "  [{label:<24} | {active_l:2}/40L ({:4} GPU pkts)] Parity=BIT-EXACT (1,280/1,280)",
-            active_l * (NUM_EXP + 1)
+            "  [{label:<24} | {active_l:2}/40L] Parity=BIT-EXACT (1,280/1,280)"
         );
         println!(
-            "    BEFORE (CPU-orchestrated, {:2} syncs): wall={wall_b:7.1} us ({:5.1} us/L) | host CPU={cpu_b:6.1} us/step",
+            "    BEFORE (CPU,  {:2} syncs, {:4} pkts): wall={wall_b:7.1} us ({:5.1} us/L) | host CPU={cpu_b:6.1} us/step",
             active_l * 2,
+            active_l * (NUM_EXP + 2),
             wall_b / active_l as f64
         );
         println!(
-            "    AFTER  (GPU autonomous,    1 sync ): wall={wall_a:7.1} us ({:5.1} us/L) | host CPU={cpu_a:6.1} us/step --> {:.2}x FASTER wall, {:.1}x LESS host CPU!",
+            "    AFTER  (GPU,   1 sync,  {:4} pkts): wall={wall_a:7.1} us ({:5.1} us/L) | host CPU={cpu_a:6.1} us/step --> {:.2}x wall, {:.1}x less CPU",
+            active_l * (NUM_EXP + 1),
             wall_a / active_l as f64,
             wall_b / wall_a,
             if cpu_a > 0.1 { cpu_b / cpu_a } else { 999.0 }
+        );
+        println!(
+            "    MEGA   (GPU,   1 sync,  {:4} pkts): wall={wall_m:7.1} us ({:5.1} us/L) | host CPU={cpu_m:6.1} us/step --> {:.2}x FASTER wall, {:.1}x LESS host CPU!",
+            active_l + 1,
+            wall_m / active_l as f64,
+            wall_b / wall_m,
+            if cpu_m > 0.1 { cpu_b / cpu_m } else { 999.0 }
         );
         Ok(())
     };
@@ -492,7 +570,7 @@ fn run() -> Result<(), String> {
     drop(q);
     drop(exec);
     let _ = rt.shut_down();
-    println!("\nALL MODULE #4B GATES PASSED (297/297 ZERO-SPILL HSACO + 1,280/1,280 BIT-EXACT + LIVE R9700 AUTONOMOUS AQL).");
+    println!("\nALL MODULE #4B GATES PASSED (299/299 ZERO-SPILL HSACO + 1,280/1,280 BIT-EXACT + LIVE R9700 AUTONOMOUS AQL).");
     Ok(())
 }
 

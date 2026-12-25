@@ -55,19 +55,21 @@ fn download_slice<T>(
     stream.synchronize().map_err(|e| format!("sync: {e}"))
 }
 
-fn time_side_branch(
+#[allow(clippy::too_many_arguments)]
+fn time_side_branch_grid(
     stream: &HipStreamGuard,
     func: &HipFunction,
     desc_ptr: *mut c_void,
     side_ptr: *mut c_void,
     n_tokens: u32,
+    grid_y: u32,
     warmup: usize,
     reps: usize,
 ) -> Result<f64, String> {
     let run_once = || -> Result<(), String> {
         let mut args = KernelArgs::new();
         args.push(desc_ptr).push(side_ptr).push(n_tokens);
-        launch_kernel(func, [n_tokens, 1, 1], [256, 1, 1], 0, stream.handle(), &mut args)
+        launch_kernel(func, [n_tokens, grid_y, 1], [256, 1, 1], 0, stream.handle(), &mut args)
             .map_err(|e| format!("launch: {e}"))
     };
     for _ in 0..warmup {
@@ -80,6 +82,18 @@ fn time_side_branch(
     }
     stream.synchronize().map_err(|e| format!("sync: {e}"))?;
     Ok(t0.elapsed().as_secs_f64() * 1e6 / reps as f64)
+}
+
+fn time_side_branch(
+    stream: &HipStreamGuard,
+    func: &HipFunction,
+    desc_ptr: *mut c_void,
+    side_ptr: *mut c_void,
+    n_tokens: u32,
+    warmup: usize,
+    reps: usize,
+) -> Result<f64, String> {
+    time_side_branch_grid(stream, func, desc_ptr, side_ptr, n_tokens, 1, warmup, reps)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -212,13 +226,14 @@ fn run() -> Result<(), String> {
         upload_slice(&rt, &stream, (base_ptr + a_fp8_off as usize) as *mut c_void, &rot_fp8.a_rot_fp8)?;
         upload_slice(&rt, &stream, (base_ptr + b_fp8_off as usize) as *mut c_void, &rot_fp8.b_rot_fp8)?;
 
-        // Parity check on token 0
+        // Parity check on token 0 (also exercises multi-CU grid_y=4 split!)
+        let fp8_grid_y = ((out_f as u32) / 512).clamp(1, 8);
         let zero_fold_bytes = n_tok as usize * out_f * if fold_f32 { 4 } else { 2 };
         let zeros = vec![0u8; zero_fold_bytes];
         upload_slice(&rt, &stream, fold_buf.ptr(), &zeros)?;
         let mut args = KernelArgs::new();
         args.push((base_ptr + 64) as *mut c_void).push(arena.ptr()).push(n_tok);
-        launch_kernel(k_fp8, [n_tok, 1, 1], [256, 1, 1], 0, stream.handle(), &mut args)
+        launch_kernel(k_fp8, [n_tok, fp8_grid_y, 1], [256, 1, 1], 0, stream.handle(), &mut args)
             .map_err(|e| format!("parity launch: {e}"))?;
         let gpu_fp8_t0: Vec<f32> = if fold_f32 {
             let mut out = vec![0.0_f32; out_f];
@@ -255,13 +270,13 @@ fn run() -> Result<(), String> {
             return Err(format!("FP8 vs FP32 rel_l2 too high: {rel_l2_vs_f32}"));
         }
 
-        // Timed A/B (100 reps after 15 warmups)
-        let us_f32 = time_side_branch(&stream, k_f32, base_ptr as *mut c_void, arena.ptr(), n_tok, 15, 100)?;
-        let us_fp8 = time_side_branch(&stream, k_fp8, (base_ptr + 64) as *mut c_void, arena.ptr(), n_tok, 15, 100)?;
+        // Timed A/B (200 reps after 30 warmups)
+        let us_f32 = time_side_branch(&stream, k_f32, base_ptr as *mut c_void, arena.ptr(), n_tok, 30, 200)?;
+        let us_fp8 = time_side_branch_grid(&stream, k_fp8, (base_ptr + 64) as *mut c_void, arena.ptr(), n_tok, fp8_grid_y, 30, 200)?;
         let f32_kib = (rot_f32.a_rot.data.len() + rot_f32.b_rot.data.len()) * 4 / 1024;
         let fp8_kib = rot_fp8.vram_bytes() / 1024;
         println!(
-            "{label} | FP32: {us_f32:6.2} us ({f32_kib:3} KiB) -> FP8: {us_fp8:5.2} us ({fp8_kib:3} KiB) | {:5.2}x faster | 4.0x less VRAM | rel_l2={rel_l2_vs_f32:.4}",
+            "{label} | FP32: {us_f32:6.2} us ({f32_kib:3} KiB) -> FP8(gy={fp8_grid_y}): {us_fp8:5.2} us ({fp8_kib:3} KiB) | {:5.2}x faster | 4.0x less VRAM | rel_l2={rel_l2_vs_f32:.4}",
             us_f32 / us_fp8
         );
     }

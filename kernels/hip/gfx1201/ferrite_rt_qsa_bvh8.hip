@@ -287,6 +287,8 @@ __device__ __forceinline__ void rt_qsa_project_and_traverse_tree(
         if (!covered) cast_mask |= (1u << r);
     }
 
+    // Uniform-Ray Cooperative `batch=128` BVH8 LIFO DFS: keeping `orig`/`dir` uniform
+    // across all 32 lanes of each Wave32 avoids hardware ray-box divergence on RDNA 4!
     for (uint32_t r = 0u; r < 5u; ++r) {
         if (((cast_mask >> r) & 1u) == 0u) continue;
         const f32x3 orig = {s_rays[r][0], s_rays[r][1], s_rays[r][2]};
@@ -653,7 +655,8 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
             continue;
         }
 
-        // Exact 3-pass (11/10/10-bit) in-LDS radix Top-`keep` selection over `0..n_buf`.
+        // Exact 3-pass (11/10/10-bit) in-LDS radix Top-`keep` selection over `0..n_buf`
+        // with Pass-1 & Pass-2 exact-cut early exits (skips 8 barriers when Pass 1 resolves!).
         #pragma unroll
         for (uint32_t k = 0u; k < 8u; ++k) {
             u_lds.sel.hist[tid + k * 256u] = 0u;
@@ -668,39 +671,51 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         rt_qsa_find_digit_2048_256t(tid, u_lds.sel.hist, s_ws, s_need, s_digit);
         const uint32_t d1 = s_digit;
 
-        #pragma unroll
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            u_lds.sel.hist[tid + k * 256u] = 0u;
-        }
-        __syncthreads();
+        uint32_t thresh;
+        uint32_t eq_budget;
+        if (u_lds.sel.hist[d1] == s_need) {
+            thresh = d1 << 20;
+            eq_budget = keep;
+        } else {
+            #pragma unroll
+            for (uint32_t k = 0u; k < 4u; ++k) {
+                u_lds.sel.hist[tid + k * 256u] = 0u;
+            }
+            __syncthreads();
 
-        for (uint32_t i = tid; i < n_buf; i += 256u) {
-            const uint32_t key = u_lds.sel.keys[i];
-            if ((key >> 20) == d1) {
-                atomicAdd(&u_lds.sel.hist[(key >> 10) & 1023u], 1u);
+            for (uint32_t i = tid; i < n_buf; i += 256u) {
+                const uint32_t key = u_lds.sel.keys[i];
+                if ((key >> 20) == d1) {
+                    atomicAdd(&u_lds.sel.hist[(key >> 10) & 1023u], 1u);
+                }
+            }
+            __syncthreads();
+            rt_qsa_find_digit_1024_256t(tid, u_lds.sel.hist, s_ws, s_need, s_digit);
+            const uint32_t d2 = s_digit;
+            const uint32_t pfx12 = (d1 << 10) | d2;
+
+            if (u_lds.sel.hist[d2] == s_need) {
+                thresh = (d1 << 20) | (d2 << 10);
+                eq_budget = keep;
+            } else {
+                #pragma unroll
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    u_lds.sel.hist[tid + k * 256u] = 0u;
+                }
+                __syncthreads();
+
+                for (uint32_t i = tid; i < n_buf; i += 256u) {
+                    const uint32_t key = u_lds.sel.keys[i];
+                    if ((key >> 10) == pfx12) {
+                        atomicAdd(&u_lds.sel.hist[key & 1023u], 1u);
+                    }
+                }
+                __syncthreads();
+                rt_qsa_find_digit_1024_256t(tid, u_lds.sel.hist, s_ws, s_need, s_digit);
+                thresh = (d1 << 20) | (d2 << 10) | s_digit;
+                eq_budget = s_need;
             }
         }
-        __syncthreads();
-        rt_qsa_find_digit_1024_256t(tid, u_lds.sel.hist, s_ws, s_need, s_digit);
-        const uint32_t d2 = s_digit;
-        const uint32_t pfx12 = (d1 << 10) | d2;
-
-        #pragma unroll
-        for (uint32_t k = 0u; k < 4u; ++k) {
-            u_lds.sel.hist[tid + k * 256u] = 0u;
-        }
-        __syncthreads();
-
-        for (uint32_t i = tid; i < n_buf; i += 256u) {
-            const uint32_t key = u_lds.sel.keys[i];
-            if ((key >> 10) == pfx12) {
-                atomicAdd(&u_lds.sel.hist[key & 1023u], 1u);
-            }
-        }
-        __syncthreads();
-        rt_qsa_find_digit_1024_256t(tid, u_lds.sel.hist, s_ws, s_need, s_digit);
-        const uint32_t thresh = (d1 << 20) | (d2 << 10) | s_digit;
-        const uint32_t eq_budget = s_need;
 
         uint32_t out_base = 0u;
         uint32_t eq_emitted = 0u;

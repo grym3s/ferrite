@@ -724,7 +724,7 @@ fn run() -> Result<(), String> {
         bench_projection(&rt, &stream, k_dense, k_sp_fp8, k_sp_iu4, name, n_dim, k_dim)?;
     }
 
-    println!("\nALL MODULE #4A GATES PASSED (297/297 ZERO-SPILL HSACO + BIT-EXACT F32 & BF16 PARITY + LIVE R9700 BEFORE/AFTER).");
+    println!("\nALL MODULE #4A GATES PASSED (299/299 ZERO-SPILL HSACO + BIT-EXACT F32 & BF16 PARITY + LIVE R9700 BEFORE/AFTER).");
     Ok(())
 }
 

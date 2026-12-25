@@ -239,35 +239,36 @@ void ferrite_swmmac_24_iu4_gemm_64cu(
     ferrite_sw_f8v out1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
     for (uint32_t kg = 0; kg < k_groups; ++kg) {
-        const uint32_t ks_base = kg << 1;
+        const uint32_t ks0 = kg << 1;
+        const uint32_t ks1 = ks0 + 1u;
+        // Double-buffered software pipeline: issue BOTH s=0 and s=1 loads before s=0 SWMMAC
+        // to hide MALL/GDDR6 latency with zero LDS and <= 94 VGPRs!
+        const uint4 xv0 = *reinterpret_cast<const uint4*>(xp + (static_cast<uint64_t>(ks0) << 5));
+        const uint2 w00 = *reinterpret_cast<const uint2*>(wp0 + static_cast<uint64_t>(ks0) * 256u);
+        const uint2 w10 = *reinterpret_cast<const uint2*>(wp1 + static_cast<uint64_t>(ks0) * 256u);
+        const uint32_t m00 = ip0[static_cast<uint64_t>(ks0) * 32u];
+        const uint32_t m10 = ip1[static_cast<uint64_t>(ks0) * 32u];
+
+        const uint4 xv1 = *reinterpret_cast<const uint4*>(xp + (static_cast<uint64_t>(ks1) << 5));
+        const uint2 w01 = *reinterpret_cast<const uint2*>(wp0 + static_cast<uint64_t>(ks1) * 256u);
+        const uint2 w11 = *reinterpret_cast<const uint2*>(wp1 + static_cast<uint64_t>(ks1) * 256u);
+        const uint32_t m01 = ip0[static_cast<uint64_t>(ks1) * 32u];
+        const uint32_t m11 = ip1[static_cast<uint64_t>(ks1) * 32u];
+
         ferrite_sw_i8v raw0 = {0, 0, 0, 0, 0, 0, 0, 0};
         ferrite_sw_i8v raw1 = {0, 0, 0, 0, 0, 0, 0, 0};
 
-        #pragma unroll
-        for (uint32_t s = 0; s < 2u; ++s) {
-            const uint32_t ks = ks_base + s;
-            const uint4 xv = *reinterpret_cast<const uint4*>(xp + (static_cast<uint64_t>(ks) << 5));
-            ferrite_sw_b4v bf;
-            bf[0] = static_cast<int>(xv.x);
-            bf[1] = static_cast<int>(xv.y);
-            bf[2] = static_cast<int>(xv.z);
-            bf[3] = static_cast<int>(xv.w);
+        ferrite_sw_b4v bf0 = {static_cast<int>(xv0.x), static_cast<int>(xv0.y), static_cast<int>(xv0.z), static_cast<int>(xv0.w)};
+        ferrite_sw_a2v af00 = {static_cast<int>(w00.x), static_cast<int>(w00.y)};
+        ferrite_sw_a2v af10 = {static_cast<int>(w10.x), static_cast<int>(w10.y)};
+        raw0 = __builtin_amdgcn_swmmac_i32_16x16x64_iu4_w32(true, af00, true, bf0, raw0, m00, false);
+        raw1 = __builtin_amdgcn_swmmac_i32_16x16x64_iu4_w32(true, af10, true, bf0, raw1, m10, false);
 
-            const uint2 wv0 = *reinterpret_cast<const uint2*>(wp0 + static_cast<uint64_t>(ks) * 256u);
-            ferrite_sw_a2v af0;
-            af0[0] = static_cast<int>(wv0.x);
-            af0[1] = static_cast<int>(wv0.y);
-            const uint32_t m0 = ip0[static_cast<uint64_t>(ks) * 32u];
-
-            const uint2 wv1 = *reinterpret_cast<const uint2*>(wp1 + static_cast<uint64_t>(ks) * 256u);
-            ferrite_sw_a2v af1;
-            af1[0] = static_cast<int>(wv1.x);
-            af1[1] = static_cast<int>(wv1.y);
-            const uint32_t m1 = ip1[static_cast<uint64_t>(ks) * 32u];
-
-            raw0 = __builtin_amdgcn_swmmac_i32_16x16x64_iu4_w32(true, af0, true, bf, raw0, m0, false);
-            raw1 = __builtin_amdgcn_swmmac_i32_16x16x64_iu4_w32(true, af1, true, bf, raw1, m1, false);
-        }
+        ferrite_sw_b4v bf1 = {static_cast<int>(xv1.x), static_cast<int>(xv1.y), static_cast<int>(xv1.z), static_cast<int>(xv1.w)};
+        ferrite_sw_a2v af01 = {static_cast<int>(w01.x), static_cast<int>(w01.y)};
+        ferrite_sw_a2v af11 = {static_cast<int>(w11.x), static_cast<int>(w11.y)};
+        raw0 = __builtin_amdgcn_swmmac_i32_16x16x64_iu4_w32(true, af01, true, bf1, raw0, m01, false);
+        raw1 = __builtin_amdgcn_swmmac_i32_16x16x64_iu4_w32(true, af11, true, bf1, raw1, m11, false);
 
         const float xsc = xsp[kg];
         const float s0  = ws0 * xsc;

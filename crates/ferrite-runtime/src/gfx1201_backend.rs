@@ -1104,7 +1104,13 @@ fn phase_grid_dims(
         // Ferrite v0.3 Tier 2: one 256-thread workgroup per token — the
         // kernel tiles the rank dimension through its 256-float LDS and
         // strides the output rows internally (ferrite_lora_side_branch.hip).
-        PlanPhase::LoraSideBranch => [slots, 1, 1],
+        PlanPhase::LoraSideBranch => {
+            if kernel == LORA_FP8_SIDE_BRANCH_KERNEL {
+                [slots, 4, 1]
+            } else {
+                [slots, 1, 1]
+            }
+        }
         // Wave 20: one Wave32 per (v_row 0..127, v_head 0..n_v) — grid_y
         // equals the V-head count the state planes were carved for, never
         // a hardcoded constant (the 16-carve / 32-launch mismatch
@@ -3099,8 +3105,14 @@ pub(crate) fn exact_dispatch_geometry(
         PlanPhase::DflashTapGather => {
             [((slots as u64 * off.hidden) / 256).max(1) as c_uint, 1, 1]
         }
-        // Ferrite v0.3 Tier 2 (live): one 256-thread workgroup per token.
-        PlanPhase::LoraSideBranch => [slots, 1, 1],
+        // Ferrite v0.3 Tier 2 (live): multi-CU split for FP8 LoRA, 1 WG/token for FP32.
+        PlanPhase::LoraSideBranch => {
+            if step.kernel == LORA_FP8_SIDE_BRANCH_KERNEL {
+                [slots, 4, 1]
+            } else {
+                [slots, 1, 1]
+            }
+        }
         other => panic!("exact tape: unexpected phase {other:?}"),
     };
     // Wave 30A: the batched dense companions tile tokens 8-per-workgroup-row
@@ -17157,10 +17169,10 @@ long fake_get(const char* name) {{
         // + Module #2 RT-QSA BVH8 (+1: ferrite_rt_qsa_bvh8_select_top512_v1)
         // + Module #4A 2:4 Sparse SWMMAC (+4: f32 & row-major bf16 FP8/INT4 GEMM)
         // + Module #3 Hybrid MoE Bridge (+4: ship_act, wait_fold, lut4_gate_up, lut4_down)
-        // + Module #4B Autonomous GPU AQL (+3: moe_expert_worker, moe_router_cpu,
-        //   moe_router_autonomous).
-        // -> 297 entry points.
-        assert_eq!(names.len(), 297, "the manifest carries 297 entry points");
+        // + Module #4B Autonomous GPU AQL (+5: moe_expert_worker, moe_router_cpu,
+        //   moe_router_autonomous, moe_mega_worker, moe_router_mega).
+        // -> 299 entry points.
+        assert_eq!(names.len(), 299, "the manifest carries 299 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -17169,7 +17181,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 297);
+        assert_eq!(table.len(), 299);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));

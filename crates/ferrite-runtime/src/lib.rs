@@ -233,9 +233,9 @@ pub use hybrid_moe_zen5::{
 // Module #4B: Autonomous GPU hardware-doorbell self-enqueuing HSA AQL graph.
 pub mod gpu_autonomous_aql;
 pub use gpu_autonomous_aql::{
-    AQL_MOE_EXPERT_WORKER_KERNEL, AQL_MOE_ROUTER_AUTONOMOUS_KERNEL, AQL_MOE_ROUTER_CPU_KERNEL,
-    AqlExpertPlan, AqlExpertWorkerArgs, AqlMoeRouterAutoArgs, AqlMoeRouterCpuArgs,
-    gpu_aql_self_enqueue_enabled_from_env,
+    AQL_MOE_EXPERT_WORKER_KERNEL, AQL_MOE_MEGA_WORKER_KERNEL, AQL_MOE_ROUTER_AUTONOMOUS_KERNEL,
+    AQL_MOE_ROUTER_CPU_KERNEL, AQL_MOE_ROUTER_MEGA_KERNEL, AqlExpertPlan, AqlExpertWorkerArgs,
+    AqlMoeRouterAutoArgs, AqlMoeRouterCpuArgs, gpu_aql_self_enqueue_enabled_from_env,
 };
 
 // Live backend RAII states wiring all 5 novel AMD silicon modules into Gfx1201LiveBackend.

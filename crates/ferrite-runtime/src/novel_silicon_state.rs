@@ -27,7 +27,7 @@ use ferrite_kernels::GFX1201_BUNDLES;
 
 use crate::engine::EngineError;
 use crate::gpu_autonomous_aql::{
-    AQL_MOE_EXPERT_WORKER_KERNEL, AQL_MOE_ROUTER_AUTONOMOUS_KERNEL, AqlMoeRouterAutoArgs,
+    AQL_MOE_MEGA_WORKER_KERNEL, AQL_MOE_ROUTER_MEGA_KERNEL, AqlMoeRouterAutoArgs,
 };
 use crate::hybrid_moe_zen5::{HYBRID_EXPERT_BYTES, HybridMailbox, Zen5HybridMoeServer};
 use crate::rt_qsa_bvh8::{RtQsaBvh8Index, rt_qsa_bvh8_6d_enabled_from_env};
@@ -383,10 +383,10 @@ impl GpuAutonomousAqlDeviceState {
         let exe = OwnedHsaExecutable::load(rt.clone(), gpu, elf, faulted.clone())
             .map_err(EngineError::Hal)?;
         let k_worker = exe
-            .resolve_kernel(AQL_MOE_EXPERT_WORKER_KERNEL)
+            .resolve_kernel(AQL_MOE_MEGA_WORKER_KERNEL)
             .map_err(EngineError::Hal)?;
         let k_router_auto = exe
-            .resolve_kernel(AQL_MOE_ROUTER_AUTONOMOUS_KERNEL)
+            .resolve_kernel(AQL_MOE_ROUTER_MEGA_KERNEL)
             .map_err(EngineError::Hal)?;
         if k_worker.private_segment_size != 0 || k_router_auto.private_segment_size != 0 {
             return Err(EngineError::Backend(
@@ -467,12 +467,12 @@ impl GpuAutonomousAqlDeviceState {
             }
         }
 
-        // Ring budget: seed packet + per-layer (32 experts + 1 chain barrier)
-        // packets the GPU self-enqueues; a 0-layer pass emits seed + barrier only.
+        // Ring budget: seed packet + 1 self-chaining Mega-Expert packet/layer + 1 completion barrier
+        // (33x fewer MEC packets and 0 inter-layer barrier drains!).
         let reserved_packets = if effective_layers == 0 {
             2u64
         } else {
-            (effective_layers as u64) * (Self::NUM_EXPERTS as u64 + 1) + 1
+            (effective_layers as u64) + 2
         };
         self.queue
             .submit_seed_and_wait_checked(

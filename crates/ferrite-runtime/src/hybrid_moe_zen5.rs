@@ -133,75 +133,8 @@ unsafe fn lut4_dot_avx512_vnni(
     total
 }
 
-/// Fused 2-row `AVX-512 VPERMB+VNNI` LUT4 dot product (computes `w_gate[r]` & `w_up[r]`
-/// simultaneously, halving `x_even`/`x_odd` L1 loads and streaming with L1/L2 prefetch).
-#[cfg(target_arch = "x86_64")]
-#[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni")]
-unsafe fn lut4_dot2_avx512_vnni(
-    w0: &[u8],
-    w1: &[u8],
-    x_even: &[i8],
-    x_odd: &[i8],
-    sum_x_all: i32,
-) -> (i32, i32) {
-    use std::arch::x86_64::*;
-    let k_half = w0.len();
-    debug_assert_eq!(w1.len(), k_half);
-    let mut l0 = [0i32; 16];
-    let mut l1 = [0i32; 16];
-    let mut i = 0usize;
-    unsafe {
-        let v_lut = _mm512_loadu_si512(HYBRID_LUT4_U8X64.as_ptr().cast());
-        let v_mask0f = _mm512_set1_epi8(0x0F);
-        let mut a0 = _mm512_setzero_si512();
-        let mut a1 = _mm512_setzero_si512();
-        let p0 = w0.as_ptr();
-        let p1 = w1.as_ptr();
-        let pe = x_even.as_ptr();
-        let po = x_odd.as_ptr();
-        while i + 64 <= k_half {
-            if i + 256 < k_half {
-                _mm_prefetch(p0.add(i + 256).cast(), _MM_HINT_T0);
-                _mm_prefetch(p1.add(i + 256).cast(), _MM_HINT_T0);
-            }
-            let xe = _mm512_loadu_si512(pe.add(i).cast());
-            let xo = _mm512_loadu_si512(po.add(i).cast());
-
-            let pk0 = _mm512_loadu_si512(p0.add(i).cast());
-            let lo0 = _mm512_permutexvar_epi8(_mm512_and_si512(pk0, v_mask0f), v_lut);
-            let hi0 = _mm512_permutexvar_epi8(_mm512_and_si512(_mm512_srli_epi16(pk0, 4), v_mask0f), v_lut);
-            a0 = _mm512_dpbusd_epi32(a0, lo0, xe);
-            a0 = _mm512_dpbusd_epi32(a0, hi0, xo);
-
-            let pk1 = _mm512_loadu_si512(p1.add(i).cast());
-            let lo1 = _mm512_permutexvar_epi8(_mm512_and_si512(pk1, v_mask0f), v_lut);
-            let hi1 = _mm512_permutexvar_epi8(_mm512_and_si512(_mm512_srli_epi16(pk1, 4), v_mask0f), v_lut);
-            a1 = _mm512_dpbusd_epi32(a1, lo1, xe);
-            a1 = _mm512_dpbusd_epi32(a1, hi1, xo);
-            i += 64;
-        }
-        _mm512_storeu_si512(l0.as_mut_ptr().cast(), a0);
-        _mm512_storeu_si512(l1.as_mut_ptr().cast(), a1);
-    }
-    let bias = 128 * sum_x_all;
-    let mut t0: i32 = l0.iter().sum::<i32>() - bias;
-    let mut t1: i32 = l1.iter().sum::<i32>() - bias;
-    while i < k_half {
-        let xe_i = x_even[i] as i32;
-        let xo_i = x_odd[i] as i32;
-        let b0 = w0[i];
-        let b1 = w1[i];
-        t0 += (HYBRID_LUT4[(b0 & 0x0F) as usize] as i32) * xe_i
-            + (HYBRID_LUT4[(b0 >> 4) as usize] as i32) * xo_i;
-        t1 += (HYBRID_LUT4[(b1 & 0x0F) as usize] as i32) * xe_i
-            + (HYBRID_LUT4[(b1 >> 4) as usize] as i32) * xo_i;
-        i += 1;
-    }
-    (t0, t1)
-}
-
-/// Fused 4-row `AVX-512 VPERMB+VNNI` LUT4 dot product (computes 4 `w_down` rows
-/// simultaneously, cutting activation loads 4x and saturating Zen 5 dual-CCD LPDDR5X).
+/// Fused 4-row `AVX-512 VPERMB+VNNI` LUT4 dot product (computes 4 rows simultaneously,
+/// cutting activation loads 4x and saturating Zen 5 dual-CCD LPDDR5X).
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi,avx512vnni")]
 unsafe fn lut4_dot4_avx512_vnni(
@@ -317,97 +250,140 @@ pub fn lut4_dot_fast(wp: &[u8], x_even: &[i8], x_odd: &[i8], sum_x_all: i32) -> 
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn eval_gate_up_range(
+fn eval_gate_up_direct_range(
     wg: &[u8],
     wu: &[u8],
     x_even: &[i8],
     x_odd: &[i8],
     sum_x: i32,
-    mid_dst: *mut i8,
+    m_even_dst: *mut i8,
+    m_odd_dst: *mut i8,
     r0: usize,
     r1: usize,
     use_avx512: bool,
-) {
+) -> i32 {
+    debug_assert!(r0.is_multiple_of(2) && r1.is_multiple_of(2));
     let stride = HYBRID_MOE_H / 2;
-    for r in r0..r1 {
-        let off = r * stride;
-        let (ag, au) = {
-            #[cfg(target_arch = "x86_64")]
-            if use_avx512 {
-                unsafe {
-                    lut4_dot2_avx512_vnni(
-                        &wg[off..off + stride],
-                        &wu[off..off + stride],
-                        x_even,
-                        x_odd,
-                        sum_x,
-                    )
-                }
-            } else {
-                (
-                    lut4_dot_scalar(&wg[off..off + stride], x_even, x_odd),
-                    lut4_dot_scalar(&wu[off..off + stride], x_even, x_odd),
+    let mut local_sum = 0i32;
+    let mut r = r0;
+    #[cfg(target_arch = "x86_64")]
+    if use_avx512 {
+        while r + 2 <= r1 {
+            let o0 = r * stride;
+            let o1 = (r + 1) * stride;
+            // Fuse 2 gate rows + 2 up rows = 4 rows simultaneously (halves x L1 loads!)
+            let d = unsafe {
+                lut4_dot4_avx512_vnni(
+                    &wg[o0..o0 + stride],
+                    &wu[o0..o0 + stride],
+                    &wg[o1..o1 + stride],
+                    &wu[o1..o1 + stride],
+                    x_even,
+                    x_odd,
+                    sum_x,
                 )
+            };
+            let q0 = swiglu_quant_i8(d[0], d[1]);
+            let q1 = swiglu_quant_i8(d[2], d[3]);
+            unsafe {
+                m_even_dst.add(r >> 1).write(q0);
+                m_odd_dst.add(r >> 1).write(q1);
             }
-            #[cfg(not(target_arch = "x86_64"))]
-            {
-                let _ = (sum_x, use_avx512);
-                (
-                    lut4_dot_scalar(&wg[off..off + stride], x_even, x_odd),
-                    lut4_dot_scalar(&wu[off..off + stride], x_even, x_odd),
-                )
-            }
-        };
-        unsafe { mid_dst.add(r).write(swiglu_quant_i8(ag, au)) };
+            local_sum += (q0 as i32) + (q1 as i32);
+            r += 2;
+        }
     }
+    let _ = (sum_x, use_avx512);
+    while r + 2 <= r1 {
+        let o0 = r * stride;
+        let o1 = (r + 1) * stride;
+        let ag0 = lut4_dot_scalar(&wg[o0..o0 + stride], x_even, x_odd);
+        let au0 = lut4_dot_scalar(&wu[o0..o0 + stride], x_even, x_odd);
+        let ag1 = lut4_dot_scalar(&wg[o1..o1 + stride], x_even, x_odd);
+        let au1 = lut4_dot_scalar(&wu[o1..o1 + stride], x_even, x_odd);
+        let q0 = swiglu_quant_i8(ag0, au0);
+        let q1 = swiglu_quant_i8(ag1, au1);
+        unsafe {
+            m_even_dst.add(r >> 1).write(q0);
+            m_odd_dst.add(r >> 1).write(q1);
+        }
+        local_sum += (q0 as i32) + (q1 as i32);
+        r += 2;
+    }
+    local_sum
 }
 
 #[allow(clippy::too_many_arguments)]
 #[inline]
-fn eval_down_range(
+fn eval_down_direct_range(
     wd: &[u8],
     m_even: &[i8],
     m_odd: &[i8],
     sum_m: i32,
-    y_dst: *mut f32,
+    y_mb_dst: *mut f32,
     r0: usize,
     r1: usize,
     use_avx512: bool,
 ) {
+    #[repr(C, align(64))]
+    struct Line16([f32; 16]);
     let stride = HYBRID_MOE_I / 2;
     let mut r = r0;
     #[cfg(target_arch = "x86_64")]
+    let use_movdir = use_avx512
+        && has_movdir64b()
+        && ((y_mb_dst as usize) + r0 * 4).is_multiple_of(64);
+    #[cfg(target_arch = "x86_64")]
     if use_avx512 {
-        while r + 4 <= r1 {
-            let o0 = r * stride;
-            let o1 = (r + 1) * stride;
-            let o2 = (r + 2) * stride;
-            let o3 = (r + 3) * stride;
-            let d = unsafe {
-                lut4_dot4_avx512_vnni(
-                    &wd[o0..o0 + stride],
-                    &wd[o1..o1 + stride],
-                    &wd[o2..o2 + stride],
-                    &wd[o3..o3 + stride],
-                    m_even,
-                    m_odd,
-                    sum_m,
-                )
-            };
-            unsafe {
-                y_dst.add(r).write((d[0] as f32) * 1.0e-5_f32);
-                y_dst.add(r + 1).write((d[1] as f32) * 1.0e-5_f32);
-                y_dst.add(r + 2).write((d[2] as f32) * 1.0e-5_f32);
-                y_dst.add(r + 3).write((d[3] as f32) * 1.0e-5_f32);
+        while r + 16 <= r1 {
+            let mut line = Line16([0.0f32; 16]);
+            for blk in 0..4 {
+                let rb = r + blk * 4;
+                let o0 = rb * stride;
+                let o1 = (rb + 1) * stride;
+                let o2 = (rb + 2) * stride;
+                let o3 = (rb + 3) * stride;
+                let d = unsafe {
+                    lut4_dot4_avx512_vnni(
+                        &wd[o0..o0 + stride],
+                        &wd[o1..o1 + stride],
+                        &wd[o2..o2 + stride],
+                        &wd[o3..o3 + stride],
+                        m_even,
+                        m_odd,
+                        sum_m,
+                    )
+                };
+                line.0[blk * 4] = (d[0] as f32) * 1.0e-5_f32;
+                line.0[blk * 4 + 1] = (d[1] as f32) * 1.0e-5_f32;
+                line.0[blk * 4 + 2] = (d[2] as f32) * 1.0e-5_f32;
+                line.0[blk * 4 + 3] = (d[3] as f32) * 1.0e-5_f32;
             }
-            r += 4;
+            // Direct 64-byte atomic store straight to coherent PCIe mailbox with ONE sfence at slice end!
+            unsafe {
+                let dst_p = y_mb_dst.add(r).cast::<u8>();
+                if use_movdir {
+                    core::arch::asm!(
+                        "movdir64b {dst}, zmmword ptr [{src}]",
+                        dst = in(reg) dst_p,
+                        src = in(reg) line.0.as_ptr().cast::<u8>(),
+                        options(nostack, preserves_flags)
+                    );
+                } else {
+                    std::ptr::copy_nonoverlapping(line.0.as_ptr().cast::<u8>(), dst_p, 64);
+                }
+            }
+            r += 16;
+        }
+        if use_movdir {
+            unsafe { std::arch::x86_64::_mm_sfence() };
         }
     }
     let _ = (sum_m, use_avx512);
     while r < r1 {
         let off = r * stride;
         let ad = lut4_dot_fast(&wd[off..off + stride], m_even, m_odd, sum_m);
-        unsafe { y_dst.add(r).write((ad as f32) * 1.0e-5_f32) };
+        unsafe { y_mb_dst.add(r).write((ad as f32) * 1.0e-5_f32) };
         r += 1;
     }
 }
@@ -511,7 +487,6 @@ pub fn eval_cold_expert_single(expert_bytes: &[u8], x_i8: &[i8; HYBRID_MOE_H]) -
 struct AlignedScratch {
     x_even: [i8; HYBRID_MOE_H / 2],
     x_odd: [i8; HYBRID_MOE_H / 2],
-    mid_i8: [i8; HYBRID_MOE_I],
     m_even: [i8; HYBRID_MOE_I / 2],
     m_odd: [i8; HYBRID_MOE_I / 2],
     y_local: [f32; HYBRID_MOE_H],
@@ -585,10 +560,18 @@ impl Zen5HybridMoeServer {
         assert!(n_experts > 0, "Zen5HybridMoeServer requires n_experts > 0");
         assert!(!pool_base.is_null(), "Zen5HybridMoeServer requires non-null pool_base");
         assert!(!mailbox.is_null(), "Zen5HybridMoeServer requires non-null mailbox");
+        // Request 2 MiB Linux Transparent Huge Pages for cold LPDDR5X pool (cuts 3,072 4K
+        // TLB entries per 12 MiB expert down to 6 2M TLB entries; best-effort, never fails).
+        #[cfg(target_os = "linux")]
+        unsafe {
+            let total_bytes = n_experts.saturating_mul(HYBRID_EXPERT_BYTES);
+            let page_base = (pool_base as usize) & !4095usize;
+            let adj_len = total_bytes + ((pool_base as usize) - page_base);
+            let _ = libc::madvise(page_base as *mut libc::c_void, adj_len, libc::MADV_HUGEPAGE);
+        }
         let mut scratch_box = Box::new(AlignedScratch {
             x_even: [0; HYBRID_MOE_H / 2],
             x_odd: [0; HYBRID_MOE_H / 2],
-            mid_i8: [0; HYBRID_MOE_I],
             m_even: [0; HYBRID_MOE_I / 2],
             m_odd: [0; HYBRID_MOE_I / 2],
             y_local: [0.0; HYBRID_MOE_H],
@@ -639,7 +622,7 @@ impl Zen5HybridMoeServer {
                         let rows_per = HYBRID_MOE_I / Self::N_THREADS;
                         let r0 = rows_per * tid;
                         let r1 = r0 + rows_per;
-                        let (x_even, x_odd, mid_ptr) = unsafe {
+                        let (x_even, x_odd, me_ptr, mo_ptr) = unsafe {
                             let sp = st.scratch;
                             (
                                 std::slice::from_raw_parts(
@@ -650,18 +633,23 @@ impl Zen5HybridMoeServer {
                                     std::ptr::addr_of!((*sp).x_odd).cast::<i8>(),
                                     HYBRID_MOE_H / 2,
                                 ),
-                                std::ptr::addr_of_mut!((*sp).mid_i8).cast::<i8>(),
+                                std::ptr::addr_of_mut!((*sp).m_even).cast::<i8>(),
+                                std::ptr::addr_of_mut!((*sp).m_odd).cast::<i8>(),
                             )
                         };
-                        eval_gate_up_range(wg, wu, x_even, x_odd, sum_x, mid_ptr, r0, r1, use_avx512);
+                        let ls = eval_gate_up_direct_range(
+                            wg, wu, x_even, x_odd, sum_x, me_ptr, mo_ptr, r0, r1, use_avx512,
+                        );
+                        st.sum_m.fetch_add(ls as u32, Ordering::Relaxed);
                     } else if ph == 2 {
                         let wd = &eb[HYBRID_W_GATE_BYTES + HYBRID_W_UP_BYTES..];
                         let sum_m = st.sum_m.load(Ordering::Relaxed) as i32;
                         let rows_per = HYBRID_MOE_H / Self::N_THREADS;
                         let r0 = rows_per * tid;
                         let r1 = r0 + rows_per;
-                        let (m_even, m_odd, y_ptr) = unsafe {
+                        let (m_even, m_odd, y_mb_ptr) = unsafe {
                             let sp = st.scratch;
+                            let mb_p = st.mb_ptr;
                             (
                                 std::slice::from_raw_parts(
                                     std::ptr::addr_of!((*sp).m_even).cast::<i8>(),
@@ -671,10 +659,10 @@ impl Zen5HybridMoeServer {
                                     std::ptr::addr_of!((*sp).m_odd).cast::<i8>(),
                                     HYBRID_MOE_I / 2,
                                 ),
-                                std::ptr::addr_of_mut!((*sp).y_local).cast::<f32>(),
+                                std::ptr::addr_of_mut!((*mb_p).y_out).cast::<f32>(),
                             )
                         };
-                        eval_down_range(wd, m_even, m_odd, sum_m, y_ptr, r0, r1, use_avx512);
+                        eval_down_direct_range(wd, m_even, m_odd, sum_m, y_mb_ptr, r0, r1, use_avx512);
                     }
                     st.done_cnt.fetch_add(1, Ordering::Release);
                 }
@@ -733,7 +721,8 @@ impl Zen5HybridMoeServer {
                         )
                     };
 
-                    // Phase 1: wake 15 workers AND immediately compute slice 0 on core 0!
+                    // Phase 1: wake 15 workers AND immediately compute slice 0 directly into m_even/m_odd!
+                    st_disp.sum_m.store(0, Ordering::Relaxed);
                     st_disp.done_cnt.store(0, Ordering::Relaxed);
                     st_disp.phase_id.store(1, Ordering::Relaxed);
                     st_disp.phase_gen.fetch_add(1, Ordering::Release);
@@ -741,7 +730,7 @@ impl Zen5HybridMoeServer {
                         let wg = &eb[..HYBRID_W_GATE_BYTES];
                         let wu = &eb[HYBRID_W_GATE_BYTES..HYBRID_W_GATE_BYTES + HYBRID_W_UP_BYTES];
                         let rows_per = HYBRID_MOE_I / Self::N_THREADS;
-                        let (x_even, x_odd, mid_ptr) = unsafe {
+                        let (x_even, x_odd, me_ptr, mo_ptr) = unsafe {
                             (
                                 std::slice::from_raw_parts(
                                     std::ptr::addr_of!((*sp).x_even).cast::<i8>(),
@@ -751,10 +740,14 @@ impl Zen5HybridMoeServer {
                                     std::ptr::addr_of!((*sp).x_odd).cast::<i8>(),
                                     HYBRID_MOE_H / 2,
                                 ),
-                                std::ptr::addr_of_mut!((*sp).mid_i8).cast::<i8>(),
+                                std::ptr::addr_of_mut!((*sp).m_even).cast::<i8>(),
+                                std::ptr::addr_of_mut!((*sp).m_odd).cast::<i8>(),
                             )
                         };
-                        eval_gate_up_range(wg, wu, x_even, x_odd, sum_x, mid_ptr, 0, rows_per, use_avx512);
+                        let ls = eval_gate_up_direct_range(
+                            wg, wu, x_even, x_odd, sum_x, me_ptr, mo_ptr, 0, rows_per, use_avx512,
+                        );
+                        st_disp.sum_m.fetch_add(ls as u32, Ordering::Relaxed);
                     }
                     while st_disp.done_cnt.load(Ordering::Acquire) < n_workers as u32 {
                         if st_disp.stop.load(Ordering::Acquire) {
@@ -766,29 +759,17 @@ impl Zen5HybridMoeServer {
                         break;
                     }
 
-                    let mut sum_m = 0i32;
-                    unsafe {
-                        let mid_ptr = std::ptr::addr_of!((*sp).mid_i8).cast::<i8>();
-                        let me_ptr = std::ptr::addr_of_mut!((*sp).m_even).cast::<i8>();
-                        let mo_ptr = std::ptr::addr_of_mut!((*sp).m_odd).cast::<i8>();
-                        for i in 0..(HYBRID_MOE_I / 2) {
-                            let a = mid_ptr.add(i * 2).read();
-                            let b = mid_ptr.add(i * 2 + 1).read();
-                            me_ptr.add(i).write(a);
-                            mo_ptr.add(i).write(b);
-                            sum_m += (a as i32) + (b as i32);
-                        }
-                    }
-                    st_disp.sum_m.store(sum_m as u32, Ordering::Relaxed);
+                    let sum_m = st_disp.sum_m.load(Ordering::Relaxed) as i32;
 
-                    // Phase 2: wake 15 workers AND immediately compute slice 0 of w_down!
+                    // Phase 2: all 16 cores write their disjoint 256-float slice straight to mb.y_out
+                    // via 64B MOVDIR64B (zero CCD1->CCD0 bounce, zero final 16 KiB copy!).
                     st_disp.done_cnt.store(0, Ordering::Relaxed);
                     st_disp.phase_id.store(2, Ordering::Relaxed);
                     st_disp.phase_gen.fetch_add(1, Ordering::Release);
                     {
                         let wd = &eb[HYBRID_W_GATE_BYTES + HYBRID_W_UP_BYTES..];
                         let rows_per = HYBRID_MOE_H / Self::N_THREADS;
-                        let (m_even, m_odd, y_ptr) = unsafe {
+                        let (m_even, m_odd, y_mb_ptr) = unsafe {
                             (
                                 std::slice::from_raw_parts(
                                     std::ptr::addr_of!((*sp).m_even).cast::<i8>(),
@@ -798,10 +779,10 @@ impl Zen5HybridMoeServer {
                                     std::ptr::addr_of!((*sp).m_odd).cast::<i8>(),
                                     HYBRID_MOE_I / 2,
                                 ),
-                                std::ptr::addr_of_mut!((*sp).y_local).cast::<f32>(),
+                                std::ptr::addr_of_mut!((*st_disp.mb_ptr).y_out).cast::<f32>(),
                             )
                         };
-                        eval_down_range(wd, m_even, m_odd, sum_m, y_ptr, 0, rows_per, use_avx512);
+                        eval_down_direct_range(wd, m_even, m_odd, sum_m, y_mb_ptr, 0, rows_per, use_avx512);
                     }
                     while st_disp.done_cnt.load(Ordering::Acquire) < n_workers as u32 {
                         if st_disp.stop.load(Ordering::Acquire) {
@@ -811,15 +792,6 @@ impl Zen5HybridMoeServer {
                     }
                     if st_disp.stop.load(Ordering::Acquire) {
                         break;
-                    }
-
-                    unsafe {
-                        let y_ptr = std::ptr::addr_of!((*sp).y_local).cast::<u8>();
-                        movdir64b_copy(
-                            mb.y_out.as_mut_ptr().cast(),
-                            y_ptr,
-                            HYBRID_MOE_H * 4,
-                        );
                     }
                 }
 
@@ -1013,11 +985,13 @@ mod tests {
             (rng >> 56) as u8
         };
         let use_avx = has_avx512_vnni_cached();
-        // Property test: 64 randomized rows of gate+up & 4-row down (including extreme +/-127).
+        // Property test: 128 randomized rows of direct gate+up & 16-row MOVDIR64B down (including +/-127).
+        #[repr(C, align(64))]
+        struct AlignedY16([f32; 16]);
         for trial in 0..8usize {
-            let mut wg = vec![0u8; 8 * (HYBRID_MOE_H / 2)];
-            let mut wu = vec![0u8; 8 * (HYBRID_MOE_H / 2)];
-            let mut wd = vec![0u8; 8 * (HYBRID_MOE_I / 2)];
+            let mut wg = vec![0u8; 16 * (HYBRID_MOE_H / 2)];
+            let mut wu = vec![0u8; 16 * (HYBRID_MOE_H / 2)];
+            let mut wd = vec![0u8; 16 * (HYBRID_MOE_I / 2)];
             for b in wg.iter_mut().chain(wu.iter_mut()).chain(wd.iter_mut()) {
                 *b = next_u8();
             }
@@ -1036,14 +1010,22 @@ mod tests {
                 xo[i] = b;
                 sum_x += (a as i32) + (b as i32);
             }
-            let mut mid = [0i8; 8];
-            eval_gate_up_range(&wg, &wu, &xe, &xo, sum_x, mid.as_mut_ptr(), 0, 8, use_avx);
-            for (r, &got) in mid.iter().enumerate() {
+            let mut me_out = [0i8; 8];
+            let mut mo_out = [0i8; 8];
+            let got_sum = eval_gate_up_direct_range(
+                &wg, &wu, &xe, &xo, sum_x, me_out.as_mut_ptr(), mo_out.as_mut_ptr(), 0, 16, use_avx,
+            );
+            let mut exp_sum = 0i32;
+            for r in 0..16usize {
                 let off = r * (HYBRID_MOE_H / 2);
                 let ag = lut4_dot_scalar(&wg[off..off + HYBRID_MOE_H / 2], &xe, &xo);
                 let au = lut4_dot_scalar(&wu[off..off + HYBRID_MOE_H / 2], &xe, &xo);
-                assert_eq!(got, swiglu_quant_i8(ag, au), "trial={trial} gate_up row={r}");
+                let q = swiglu_quant_i8(ag, au);
+                let got = if r.is_multiple_of(2) { me_out[r >> 1] } else { mo_out[r >> 1] };
+                assert_eq!(got, q, "trial={trial} gate_up_direct row={r}");
+                exp_sum += q as i32;
             }
+            assert_eq!(got_sum, exp_sum, "trial={trial} sum_m mismatch");
 
             let mut me = [0i8; HYBRID_MOE_I / 2];
             let mut mo = [0i8; HYBRID_MOE_I / 2];
@@ -1055,12 +1037,12 @@ mod tests {
                 mo[i] = b;
                 sum_m += (a as i32) + (b as i32);
             }
-            let mut y_got = [0.0f32; 8];
-            eval_down_range(&wd, &me, &mo, sum_m, y_got.as_mut_ptr(), 0, 8, use_avx);
-            for (r, &got) in y_got.iter().enumerate() {
+            let mut y_got = AlignedY16([0.0f32; 16]);
+            eval_down_direct_range(&wd, &me, &mo, sum_m, y_got.0.as_mut_ptr(), 0, 16, use_avx);
+            for (r, &got) in y_got.0.iter().enumerate() {
                 let off = r * (HYBRID_MOE_I / 2);
                 let ad = lut4_dot_scalar(&wd[off..off + HYBRID_MOE_I / 2], &me, &mo);
-                assert_eq!(got, (ad as f32) * 1.0e-5_f32, "trial={trial} down row={r}");
+                assert_eq!(got, (ad as f32) * 1.0e-5_f32, "trial={trial} down_direct row={r}");
             }
         }
     }

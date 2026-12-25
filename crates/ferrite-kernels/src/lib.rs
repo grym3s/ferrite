@@ -689,6 +689,8 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_aql_moe_expert_worker_v1",
             "ferrite_aql_moe_router_cpu_v1",
             "ferrite_aql_moe_router_autonomous_v1",
+            "ferrite_aql_moe_mega_worker_v1",
+            "ferrite_aql_moe_router_mega_v1",
         ],
     },
 ];

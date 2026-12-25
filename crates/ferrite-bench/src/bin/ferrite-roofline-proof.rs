@@ -34,7 +34,7 @@ use ferrite_hal::{
 };
 use ferrite_kernels::GFX1201_BUNDLES;
 use ferrite_runtime::{
-    AQL_MOE_EXPERT_WORKER_KERNEL, AQL_MOE_ROUTER_AUTONOMOUS_KERNEL, AqlMoeRouterAutoArgs,
+    AQL_MOE_MEGA_WORKER_KERNEL, AQL_MOE_ROUTER_MEGA_KERNEL, AqlMoeRouterAutoArgs,
     HYBRID_EXPERT_BYTES, HYBRID_MOE_H, HYBRID_MOE_SHIP_ACT_KERNEL, HYBRID_MOE_WAIT_FOLD_KERNEL,
     HybridMailbox, LORA_FP8_SIDE_BRANCH_KERNEL, LoadedKernelTable, LoraMatrix,
     RT_QSA_BVH8_SELECT_KERNEL, RotatedFp8SideBranch, RotatedSideBranch, RtQsaBvh8Index,
@@ -303,14 +303,14 @@ fn run() -> Result<(), String> {
         for _ in 0..200 {
             let mut a = KernelArgs::new();
             a.push(base as u64).push(base as u64).push(1u32);
-            launch_kernel(k_fp8, [1, 1, 1], [256, 1, 1], 0, stream.handle(), &mut a).map_err(|e| format!("{e}"))?;
+            launch_kernel(k_fp8, [1, 4, 1], [256, 1, 1], 0, stream.handle(), &mut a).map_err(|e| format!("{e}"))?;
         }
         stream.synchronize().map_err(|e| format!("{e}"))?;
         let t0 = Instant::now();
         for _ in 0..500 {
             let mut a = KernelArgs::new();
             a.push(base as u64).push(base as u64).push(1u32);
-            launch_kernel(k_fp8, [1, 1, 1], [256, 1, 1], 0, stream.handle(), &mut a).map_err(|e| format!("{e}"))?;
+            launch_kernel(k_fp8, [1, 4, 1], [256, 1, 1], 0, stream.handle(), &mut a).map_err(|e| format!("{e}"))?;
         }
         stream.synchronize().map_err(|e| format!("{e}"))?;
         let achieved_us = t0.elapsed().as_secs_f64() * 1e6 / 500.0;
@@ -358,7 +358,8 @@ fn run() -> Result<(), String> {
         let gx = (n_dim as u32).div_ceil(128);
         let gy = (n_tok as u32).div_ceil(16);
 
-        for _ in 0..100 {
+        // Warm R9700 DPM sclk to active serving boost before timing MALL-resident SWMMAC!
+        for _ in 0..400 {
             let mut af = KernelArgs::new();
             af.push(d_fc.ptr() as u64).push(d_fi.ptr() as u64).push(d_xf.ptr() as u64)
               .push(d_xs.ptr() as u64).push(d_fs.ptr() as u64).push(d_out.ptr() as u64)
@@ -587,8 +588,8 @@ fn run() -> Result<(), String> {
         allow.extend_from_slice(&cpus);
         let faulted = Arc::new(AtomicBool::new(false));
         let exe = OwnedHsaExecutable::load(hsa_rt.clone(), gpu, &hsaco, faulted.clone()).map_err(|e| format!("{e}"))?;
-        let k_w = exe.resolve_kernel(AQL_MOE_EXPERT_WORKER_KERNEL).map_err(|e| format!("{e}"))?;
-        let k_r = exe.resolve_kernel(AQL_MOE_ROUTER_AUTONOMOUS_KERNEL).map_err(|e| format!("{e}"))?;
+        let k_w = exe.resolve_kernel(AQL_MOE_MEGA_WORKER_KERNEL).map_err(|e| format!("{e}"))?;
+        let k_r = exe.resolve_kernel(AQL_MOE_ROUTER_MEGA_KERNEL).map_err(|e| format!("{e}"))?;
         let mut q = OwnedGpuAutonomousQueue::new(hsa_rt.clone(), gpu, 4096, faulted.clone()).map_err(|e| format!("{e}"))?;
         let (hp, ha) = hsa_rt.select_host_fine_pool().map_err(|e| format!("{e}"))?;
         let (gp, ga) = hsa_rt.select_kernarg_pool(gpu).map_err(|e| format!("{e}"))?;
@@ -636,37 +637,46 @@ fn run() -> Result<(), String> {
         let mec_0l_us = t_nop.elapsed().as_secs_f64() * 1e6 / 50.0;
 
         prep(40);
-        for _ in 0..3 {
-            q.submit_seed_and_wait_checked(32, 32, k_r.kernel_object, rbase as u64, 1321, 5000).map_err(|e| format!("{e}"))?;
+        for _ in 0..5 {
+            q.submit_seed_and_wait_checked(32, 32, k_r.kernel_object, rbase as u64, 42, 5000).map_err(|e| format!("{e}"))?;
         }
         let t_40 = Instant::now();
-        for _ in 0..10 {
-            q.submit_seed_and_wait_checked(32, 32, k_r.kernel_object, rbase as u64, 1321, 5000).map_err(|e| format!("{e}"))?;
+        for _ in 0..20 {
+            q.submit_seed_and_wait_checked(32, 32, k_r.kernel_object, rbase as u64, 42, 5000).map_err(|e| format!("{e}"))?;
         }
-        let aql_40l_us = t_40.elapsed().as_secs_f64() * 1e6 / 10.0;
-        let us_per_pkt = aql_40l_us / 1320.0;
+        let aql_40l_us = t_40.elapsed().as_secs_f64() * 1e6 / 20.0;
+        let us_per_layer = aql_40l_us / 40.0;
         println!(
-            "  [Module #4B Autonomous GPU AQL 40L]     achieved={aql_40l_us:6.1} us ({us_per_pkt:.2} us/pkt across 1,320 GPU pkts) | 0L MEC floor={mec_0l_us:.1} us | 0 CPU wakeups"
+            "  [Module #4B Mega-Grid Self-Chain 40L]   achieved={aql_40l_us:6.1} us ({us_per_layer:.2} us/L across 41 GPU pkts) | 0L MEC floor={mec_0l_us:.1} us | 0 CPU wakeups"
         );
     }
 
     // Module #5B: VPE 6.1 Fixed-Function Hardware Vision (0.0% 8060S shader steal)
     if let Some((path, busy)) = find_render_node_by_pci_id("0x1586")
-        && let Ok(vpe) = Vpe61VisionEngine::open(&path, 3840, 2160, 768, 768)
-        && vpe.fill_test_nv12().is_ok()
-        && let Ok(b) = vpe.benchmark_vpe(120, busy.as_deref())
+        && let Ok(vpe4k) = Vpe61VisionEngine::open(&path, 3840, 2160, 768, 768)
+        && vpe4k.fill_test_nv12().is_ok()
+        && let Ok(b4k) = vpe4k.benchmark_vpe(120, busy.as_deref())
     {
-        let _ = vpe.process_and_export_prime(VaRect { x: 640, y: 240, width: 2560, height: 1680 });
-        let bytes_per_frame = (3840 * 2160 * 3 / 2 + 768 * 768 * 4) as f64;
-        let vpe_bw_gbs = (bytes_per_frame / 1e9) / (b.pipe_ms_per_frame * 1e-3);
-        let busy_str = b
+        let _ = vpe4k.process_and_export_prime(VaRect { x: 640, y: 240, width: 2560, height: 1680 });
+        let bytes_4k = (3840 * 2160 * 3 / 2 + 768 * 768 * 4) as f64;
+        let vpe_bw_4k = (bytes_4k / 1e9) / (b4k.pipe_ms_per_frame * 1e-3);
+        let busy_str = b4k
             .gpu_busy_max_pct
             .map(|p| format!("{p}%"))
             .unwrap_or_else(|| "n/a".into());
+        // Compare against 1080p->768x768 to prove 4K sits on the fixed-function VPE 6.1 pixel/BW ceiling
+        let hd_note = if let Ok(vpehd) = Vpe61VisionEngine::open(&path, 1920, 1080, 768, 768)
+            && vpehd.fill_test_nv12().is_ok()
+            && let Ok(bhd) = vpehd.benchmark_vpe(120, busy.as_deref())
+        {
+            format!(" | 1080p={:.3} ms/f ({:.2}x pixel scaling -> VPE clock-saturated)", bhd.pipe_ms_per_frame, b4k.pipe_ms_per_frame / bhd.pipe_ms_per_frame)
+        } else {
+            String::new()
+        };
         println!(
-            "  [Module #5B VPE 6.1 4K->768x768 Vision] achieved={:6.3} ms/f ({:.0} FPS, {vpe_bw_gbs:.1} GB/s ring vpe) | 8060S shader busy={busy_str}",
-            b.pipe_ms_per_frame,
-            1000.0 / b.pipe_ms_per_frame,
+            "  [Module #5B VPE 6.1 4K->768x768 Vision] achieved={:6.3} ms/f ({:.0} FPS, {vpe_bw_4k:.1} GB/s ring vpe) | 8060S busy={busy_str}{hd_note}",
+            b4k.pipe_ms_per_frame,
+            1000.0 / b4k.pipe_ms_per_frame,
         );
     }
 

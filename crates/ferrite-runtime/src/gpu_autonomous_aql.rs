@@ -17,6 +17,8 @@
 pub const AQL_MOE_EXPERT_WORKER_KERNEL: &str = "ferrite_aql_moe_expert_worker_v1";
 pub const AQL_MOE_ROUTER_CPU_KERNEL: &str = "ferrite_aql_moe_router_cpu_v1";
 pub const AQL_MOE_ROUTER_AUTONOMOUS_KERNEL: &str = "ferrite_aql_moe_router_autonomous_v1";
+pub const AQL_MOE_MEGA_WORKER_KERNEL: &str = "ferrite_aql_moe_mega_worker_v1";
+pub const AQL_MOE_ROUTER_MEGA_KERNEL: &str = "ferrite_aql_moe_router_mega_v1";
 
 /// Read `FERRITE_GPU_AQL_SELF_ENQUEUE` opt-in flag (default `false`).
 pub fn gpu_aql_self_enqueue_enabled_from_env() -> bool {
