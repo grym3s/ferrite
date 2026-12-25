@@ -1,6 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
-const KERNELS: [(&str, &str); 24] = [
+const KERNELS: [(&str, &str); 25] = [
     (
         "../../kernels/hip/gfx1201/ferrite_step_advance.hip",
         "ferrite_step_advance.hsaco|FERRITE_STEP_ADVANCE_HSACO",
@@ -99,6 +99,11 @@ const KERNELS: [(&str, &str); 24] = [
     (
         "../../kernels/hip/gfx1201/ferrite_rt_qsa_bvh8.hip",
         "ferrite_rt_qsa_bvh8.hsaco|FERRITE_RT_QSA_BVH8_HSACO",
+    ),
+    // Module #4A: Native RDNA 4 2:4 structured-sparse SWMMAC FP8 & INT4 GEMM.
+    (
+        "../../kernels/hip/gfx1201/ferrite_swmmac_24_sparse.hip",
+        "ferrite_swmmac_24_sparse.hsaco|FERRITE_SWMMAC_24_SPARSE_HSACO",
     ),
 ];
 

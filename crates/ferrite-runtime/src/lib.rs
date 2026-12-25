@@ -208,3 +208,12 @@ pub use rt_qsa_bvh8::{
     DEFAULT_RT_QSA_BOX_RADIUS, Gfx12BoxChild, Gfx12BoxNode, RT_QSA_BVH8_SELECT_KERNEL,
     RtQsaBvh8Index, rt_qsa_bvh8_enabled_from_env, rt_qsa_bvh8_radius_from_env,
 };
+
+// Module #4A: Native RDNA 4 2:4 structured-sparse SWMMAC FP8 & INT4 GEMM.
+pub mod swmmac_24;
+pub use swmmac_24::{
+    PackedSwmmac24Fp8Weights, PackedSwmmac24Iu4Weights, SWMMAC_24_FP8_GEMM_KERNEL,
+    SWMMAC_24_IU4_GEMM_KERNEL, Swmmac24Mode, pack_dense_fp8_frag_order,
+    pack_dense_i4_activations, prune_and_pack_24_fp8, prune_and_pack_24_iu4,
+    reference_gemm_fp8_128k, reference_gemm_iu4_128k, swmmac_24_mode_from_env,
+};

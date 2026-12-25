@@ -653,4 +653,15 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
         hsaco_path: option_env!("FERRITE_RT_QSA_BVH8_HSACO"),
         expected_kernels: &["ferrite_rt_qsa_bvh8_select_top512_v1"],
     },
+    // Module #4A: Native RDNA 4 2:4 structured-sparse SWMMAC FP8 (K=32, 630 TFLOPS)
+    // and INT4 (K=64, 1,220 TOPS) GEMM kernels (`ferrite_swmmac_24_sparse.hip`),
+    // drop-in ABI compatible with `ferrite_wmma_fp8_gemm_64cu`.
+    KernelBundleSpec {
+        bundle_name: "ferrite_swmmac_24_sparse",
+        hsaco_path: option_env!("FERRITE_SWMMAC_24_SPARSE_HSACO"),
+        expected_kernels: &[
+            "ferrite_swmmac_24_fp8_gemm_64cu",
+            "ferrite_swmmac_24_iu4_gemm_64cu",
+        ],
+    },
 ];

@@ -124,6 +124,7 @@ use crate::lora_fp8_ttt::{
 };
 use crate::lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
 use crate::rt_qsa_bvh8::rt_qsa_bvh8_enabled_from_env;
+use crate::swmmac_24::{Swmmac24Mode, swmmac_24_mode_from_env};
 use std::path::Path;
 #[cfg(test)]
 use crate::layer_bindings::EXACT_QSA_MAX_PAGES;
@@ -1233,6 +1234,8 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w97_attn_usel_gqa8_i8_paged" => 256,
         "ferrite_wmma_moe_i8_16x16x16"
         | "ferrite_wmma_fp8_gemm_64cu"
+        | "ferrite_swmmac_24_fp8_gemm_64cu"
+        | "ferrite_swmmac_24_iu4_gemm_64cu"
         | "ferrite_wmma_moe_trellis_u4_i8"
         | "ferrite_wmma_moe_w4nl_down_i8"
         | "ferrite_wmma_moe_trellis_grouped_m16"
@@ -2274,7 +2277,9 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w97_qsa_score_pages_paged_bf16_wmma_m64"
         | "ferrite_w97_attn_qsa_splitkv4_i8_paged"
         | "ferrite_w97_attn_qsa_pair_splitkv_i8_paged"
-        | "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged" => 128,
+        | "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged"
+        | "ferrite_swmmac_24_fp8_gemm_64cu"
+        | "ferrite_swmmac_24_iu4_gemm_64cu" => 128,
         // Block 512: the Wave 40A fused HC down+up read (grid (T, 49),
         // sixteen Wave32 warps like ferrite_hc_up_mix_quant_i8).
         "ferrite_hc_down_up_fused_fp8_i8" => 512,
@@ -5963,6 +5968,9 @@ pub struct Gfx1201LiveBackend {
     /// Module #2 opt-in flag (`FERRITE_RT_QSA_BVH8=1`): enables direct-HIP
     /// RDNA 4 hardware BVH8 sparse attention block indexing.
     rt_qsa_bvh8: bool,
+    /// Module #4A opt-in mode (`FERRITE_SWMMAC_24=fp8|int4`): enables native
+    /// RDNA 4 2:4 structured-sparse SWMMAC projections.
+    swmmac_24_mode: Swmmac24Mode,
     /// Wave 32A: the speculative rollback snapshot planes (`Some` after
     /// [`enable_dflash2_spec`](Self::enable_dflash2_spec): the exact trunk
     /// then runs the tap-gather + state-snapshot spec tape). `spec_buf`
@@ -6321,6 +6329,7 @@ impl Gfx1201LiveBackend {
             lora_fp8: lora_fp8_enabled_from_env(),
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
+            swmmac_24_mode: swmmac_24_mode_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -6624,6 +6633,7 @@ impl Gfx1201LiveBackend {
             lora_fp8: lora_fp8_enabled_from_env(),
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
+            swmmac_24_mode: swmmac_24_mode_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -11180,6 +11190,7 @@ impl Gfx1201LiveBackend {
             lora_fp8: lora_fp8_enabled_from_env(),
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
+            swmmac_24_mode: swmmac_24_mode_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -15101,6 +15112,11 @@ impl Gfx1201LiveBackend {
         self.rt_qsa_bvh8
     }
 
+    /// Active Module #4A 2:4 structured-sparse SWMMAC mode (`FERRITE_SWMMAC_24`).
+    pub fn swmmac_24_mode(&self) -> Swmmac24Mode {
+        self.swmmac_24_mode
+    }
+
     /// Override FP8 side-branch mode explicitly (re-uploads if an adapter is active).
     pub fn set_lora_fp8(&mut self, enabled: bool) -> Result<(), EngineError> {
         if self.lora_fp8 == enabled {
@@ -16330,9 +16346,11 @@ long fake_get(const char* name) {{
         // + Tier 3A completion (+2: i4r exact KV store single / multiseq)
         // + Ferrite v0.3 Tier 2 (+3: ferrite_lora_side_branch_v1,
         //   ferrite_lora_fp8_side_branch_v1, ferrite_lora_fp8_ttt_update_v1)
-        // + Module #2 RT-QSA BVH8 (+1: ferrite_rt_qsa_bvh8_select_top512_v1).
-        // -> 286 entry points.
-        assert_eq!(names.len(), 286, "the manifest carries 286 entry points");
+        // + Module #2 RT-QSA BVH8 (+1: ferrite_rt_qsa_bvh8_select_top512_v1)
+        // + Module #4A 2:4 Sparse SWMMAC (+2: ferrite_swmmac_24_fp8_gemm_64cu,
+        //   ferrite_swmmac_24_iu4_gemm_64cu).
+        // -> 288 entry points.
+        assert_eq!(names.len(), 288, "the manifest carries 288 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -16341,7 +16359,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 286);
+        assert_eq!(table.len(), 288);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
