@@ -1,6 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
-const KERNELS: [(&str, &str); 23] = [
+const KERNELS: [(&str, &str); 24] = [
     (
         "../../kernels/hip/gfx1201/ferrite_step_advance.hip",
         "ferrite_step_advance.hsaco|FERRITE_STEP_ADVANCE_HSACO",
@@ -94,6 +94,11 @@ const KERNELS: [(&str, &str); 23] = [
     (
         "../../kernels/hip/gfx1201/ferrite_lora_side_branch.hip",
         "ferrite_lora_side_branch.hsaco|FERRITE_LORA_SIDE_BRANCH_HSACO",
+    ),
+    // Module #2: Direct-HIP RDNA 4 hardware BVH8 RT-QSA block indexer.
+    (
+        "../../kernels/hip/gfx1201/ferrite_rt_qsa_bvh8.hip",
+        "ferrite_rt_qsa_bvh8.hsaco|FERRITE_RT_QSA_BVH8_HSACO",
     ),
 ];
 

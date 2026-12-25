@@ -201,3 +201,10 @@ pub use lora_fp8_ttt::{
 };
 pub use lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
 pub use lora_safetensors::{SafetensorsFile, SafetensorsTensor, StDtype, StError};
+
+// Module #2: Direct-HIP RDNA 4 hardware BVH8 sparse attention block indexer.
+pub mod rt_qsa_bvh8;
+pub use rt_qsa_bvh8::{
+    DEFAULT_RT_QSA_BOX_RADIUS, Gfx12BoxChild, Gfx12BoxNode, RT_QSA_BVH8_SELECT_KERNEL,
+    RtQsaBvh8Index, rt_qsa_bvh8_enabled_from_env, rt_qsa_bvh8_radius_from_env,
+};

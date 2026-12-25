@@ -123,6 +123,7 @@ use crate::lora_fp8_ttt::{
     lora_ttt_headroom_from_env,
 };
 use crate::lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
+use crate::rt_qsa_bvh8::rt_qsa_bvh8_enabled_from_env;
 use std::path::Path;
 #[cfg(test)]
 use crate::layer_bindings::EXACT_QSA_MAX_PAGES;
@@ -1118,7 +1119,8 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         // 8 waves (256 threads) per token.
         "ferrite_lora_side_branch_v1"
         | "ferrite_lora_fp8_side_branch_v1"
-        | "ferrite_lora_fp8_ttt_update_v1" => 256,
+        | "ferrite_lora_fp8_ttt_update_v1"
+        | "ferrite_rt_qsa_bvh8_select_top512_v1" => 256,
         // Wave 11: the fused router runs 16 waves per token (512 threads;
         // dynamically compatible with 256-thread callers via blockDim.x).
         "ferrite_hc_read_rmsnorm_had_i8" => 512,
@@ -2283,7 +2285,8 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         // stochastic FP8 Micro-TTT side-branch kernels (256 threads = 8 waves).
         "ferrite_lora_side_branch_v1"
         | "ferrite_lora_fp8_side_branch_v1"
-        | "ferrite_lora_fp8_ttt_update_v1" => 256,
+        | "ferrite_lora_fp8_ttt_update_v1"
+        | "ferrite_rt_qsa_bvh8_select_top512_v1" => 256,
         // Block 256: the Wave 30B multiseq companions (the QK-norm/KV
         // store and the PLE conv inject keep their single twins' block).
         "ferrite_qknorm_rope_kv_store_exact_i8_multiseq"
@@ -5345,6 +5348,7 @@ fn is_qsa_indexer_kernel(kernel: &str) -> bool {
             | "ferrite_w92_qsa_select_chunk_top512"
             | "ferrite_w92_qsa_select_merge_top512"
             | "ferrite_w92_qsa_select_wide_sampled"
+            | "ferrite_rt_qsa_bvh8_select_top512_v1"
     )
 }
 
@@ -5956,6 +5960,9 @@ pub struct Gfx1201LiveBackend {
     /// Dynamic-range headroom factor reserved when packing FP8 LoRA weights
     /// (`FERRITE_LORA_TTT_HEADROOM`, default `2.0`).
     lora_ttt_headroom: f32,
+    /// Module #2 opt-in flag (`FERRITE_RT_QSA_BVH8=1`): enables direct-HIP
+    /// RDNA 4 hardware BVH8 sparse attention block indexing.
+    rt_qsa_bvh8: bool,
     /// Wave 32A: the speculative rollback snapshot planes (`Some` after
     /// [`enable_dflash2_spec`](Self::enable_dflash2_spec): the exact trunk
     /// then runs the tap-gather + state-snapshot spec tape). `spec_buf`
@@ -6313,6 +6320,7 @@ impl Gfx1201LiveBackend {
             lora_desc_region: Vec::new(),
             lora_fp8: lora_fp8_enabled_from_env(),
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
+            rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -6615,6 +6623,7 @@ impl Gfx1201LiveBackend {
             lora_desc_region: Vec::new(),
             lora_fp8: lora_fp8_enabled_from_env(),
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
+            rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -11170,6 +11179,7 @@ impl Gfx1201LiveBackend {
             lora_desc_region: Vec::new(),
             lora_fp8: lora_fp8_enabled_from_env(),
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
+            rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -15085,6 +15095,12 @@ impl Gfx1201LiveBackend {
         self.lora_fp8
     }
 
+    /// True when direct-HIP RDNA 4 hardware BVH8 RT-QSA indexing is opted in
+    /// (`FERRITE_RT_QSA_BVH8=1`).
+    pub fn rt_qsa_bvh8_enabled(&self) -> bool {
+        self.rt_qsa_bvh8
+    }
+
     /// Override FP8 side-branch mode explicitly (re-uploads if an adapter is active).
     pub fn set_lora_fp8(&mut self, enabled: bool) -> Result<(), EngineError> {
         if self.lora_fp8 == enabled {
@@ -16313,9 +16329,10 @@ long fake_get(const char* name) {{
         // + Tier 3A   (+3: i4r exact attention serial / split-KV / multiseq)
         // + Tier 3A completion (+2: i4r exact KV store single / multiseq)
         // + Ferrite v0.3 Tier 2 (+3: ferrite_lora_side_branch_v1,
-        //   ferrite_lora_fp8_side_branch_v1, ferrite_lora_fp8_ttt_update_v1).
-        // -> 285 entry points.
-        assert_eq!(names.len(), 285, "the manifest carries 285 entry points");
+        //   ferrite_lora_fp8_side_branch_v1, ferrite_lora_fp8_ttt_update_v1)
+        // + Module #2 RT-QSA BVH8 (+1: ferrite_rt_qsa_bvh8_select_top512_v1).
+        // -> 286 entry points.
+        assert_eq!(names.len(), 286, "the manifest carries 286 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -16324,7 +16341,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 285);
+        assert_eq!(table.len(), 286);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));

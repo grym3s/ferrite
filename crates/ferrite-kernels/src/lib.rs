@@ -644,4 +644,13 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_lora_fp8_ttt_update_v1",
         ],
     },
+    // Module #2: Direct-HIP RDNA 4 hardware BVH8 sparse attention block indexer
+    // (`ferrite_rt_qsa_bvh8.hip`). Fuses hardware ray-box pruning, Wave32
+    // coalesced BF16 scoring, and in-LDS Top-512 selection with zero
+    // intermediate `scores_f32` buffer.
+    KernelBundleSpec {
+        bundle_name: "ferrite_rt_qsa_bvh8",
+        hsaco_path: option_env!("FERRITE_RT_QSA_BVH8_HSACO"),
+        expected_kernels: &["ferrite_rt_qsa_bvh8_select_top512_v1"],
+    },
 ];
