@@ -896,12 +896,17 @@ impl PrefixCheckpointCache {
         })
     }
 
-    /// Oldest (LRU) cached VRAM prefix eligible for Host-RAM offload:
-    /// `> 4096` tokens, `qsa_kv.is_none()`, valid `vram_pages`, and not a strict
-    /// prefix of another deeper valid VRAM checkpoint in the cache.
-    fn find_oldest_offloadable_vram_slot_idx(
+    /// Oldest (LRU) cached VRAM prefix eligible for imminent Host-RAM offload:
+    /// `> 4096` tokens, `qsa_kv.is_none()`, valid `vram_pages`, not a strict
+    /// prefix of another deeper valid VRAM checkpoint in the cache, NOT a prefix
+    /// of the incoming prompt (never offload the prefix about to be adopted),
+    /// and genuinely inside the imminent eviction window
+    /// (`any_page_at_or_below_stamp(vram_pages, cutoff_stamp)`).
+    fn find_oldest_imminent_offloadable_vram_slot_idx(
         &self,
         kv_pool: &ferrite_kv::PagedKvPool,
+        cutoff_stamp: u64,
+        incoming_prompt: &[u32],
     ) -> Option<usize> {
         for (i, s) in self.slots.iter().enumerate() {
             let len = s.prefix_tokens.len();
@@ -910,6 +915,8 @@ impl PrefixCheckpointCache {
                 || s.vram_pages.is_empty()
                 || s.vram_pages.len() != len.div_ceil(kv_pool.block_size())
                 || !kv_pool.are_cached_pages_valid(&s.vram_pages)
+                || incoming_prompt.starts_with(&s.prefix_tokens)
+                || !kv_pool.any_page_at_or_below_stamp(&s.vram_pages, cutoff_stamp)
             {
                 continue;
             }
@@ -932,24 +939,47 @@ impl PrefixCheckpointCache {
         self.slots.iter().map(|s| s.approx_ckpt_bytes()).sum()
     }
 
-    /// Select the best victim to evict, preferring lowest-hit non-boundary
-    /// entries first (tie-broken by LRU index) so shared system-prompt and
-    /// hot multi-turn checkpoints are never evicted prematurely.
+    /// Drop slots with no live backing: no Host-RAM `qsa_kv` backup AND no
+    /// valid VRAM page snapshot (`vram_pages` empty or generations invalidated).
+    /// Call before every `store(...)` so dead entries never consume an evict
+    /// slot that a live session needs.
+    fn prune_dead_entries(&mut self, kv_pool: &ferrite_kv::PagedKvPool) {
+        self.slots.retain(|s| {
+            s.qsa_kv.is_some()
+                || (!s.vram_pages.is_empty() && kv_pool.are_cached_pages_valid(&s.vram_pages))
+        });
+    }
+
+    /// Max number of most-recently-used boundary checkpoints protected from
+    /// eviction. Every other slot is evictable by pure LRU order.
+    const MAX_PROTECTED_BOUNDARIES: usize = 8;
+
+    /// Select the best victim to evict: protect only the
+    /// `MAX_PROTECTED_BOUNDARIES` most-recently-used `is_boundary` slots
+    /// (scanned MRU-first from the back), then evict the pure-LRU oldest slot
+    /// (lowest index) among ALL remaining non-excluded slots — non-boundary
+    /// slots regardless of `hits`, plus boundary overflow beyond the protected
+    /// set. If every non-excluded slot is a protected boundary, fall back to
+    /// the oldest boundary slot.
     fn select_evict_idx(&self, exclude_idx: Option<usize>) -> Option<usize> {
-        self.slots
-            .iter()
-            .enumerate()
-            .filter(|&(i, _)| Some(i) != exclude_idx)
-            .min_by_key(|&(i, s)| {
-                let tier = match (s.is_boundary, s.hits > 0) {
-                    (false, false) => 0u8,
-                    (false, true) => 1u8,
-                    (true, false) => 2u8,
-                    (true, true) => 3u8,
-                };
-                (tier, s.hits, i)
-            })
-            .map(|(i, _)| i)
+        let mut protected: Vec<usize> = Vec::with_capacity(Self::MAX_PROTECTED_BOUNDARIES);
+        for i in (0..self.slots.len()).rev() {
+            if Some(i) == exclude_idx {
+                continue;
+            }
+            if self.slots[i].is_boundary {
+                protected.push(i);
+                if protected.len() >= Self::MAX_PROTECTED_BOUNDARIES {
+                    break;
+                }
+            }
+        }
+        for i in 0..self.slots.len() {
+            if Some(i) != exclude_idx && !protected.contains(&i) {
+                return Some(i);
+            }
+        }
+        (0..self.slots.len()).find(|&i| Some(i) != exclude_idx && self.slots[i].is_boundary)
     }
 
     /// Enforce `max_ckpt_ram_bytes` after mutating `slots.back_mut()` (e.g.
@@ -993,6 +1023,28 @@ impl PrefixCheckpointCache {
             }
             pc.hits = pc.hits.max(old.hits);
             pc.is_boundary = pc.is_boundary || old.is_boundary;
+        }
+        // Bounded same-session ancestor pruning: a non-boundary tip keeps at
+        // most one older non-boundary strict-prefix ancestor (newest mid_ckpt),
+        // so a long chain of mid-prefill checkpoints cannot fill the cache.
+        if !pc.is_boundary {
+            let ancestors: Vec<usize> = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter(|(_, s)| {
+                    !s.is_boundary
+                        && s.qsa_kv.is_none()
+                        && s.prefix_tokens.len() < pc.prefix_tokens.len()
+                        && pc.prefix_tokens.starts_with(&s.prefix_tokens)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            if ancestors.len() > 1 {
+                for &idx in ancestors[..ancestors.len() - 1].iter().rev() {
+                    self.slots.remove(idx);
+                }
+            }
         }
         let new_bytes = pc.approx_ckpt_bytes();
         if new_bytes > self.max_ckpt_ram_bytes {
@@ -2574,6 +2626,9 @@ struct ActiveSeq {
     hit_len: usize,
     hit_kind: &'static str,
     ram_load_ms: f64,
+    /// Synchronous VRAM->RAM prefix offload wall time measured during admission
+    /// (included in `ttft`; logged once `>= 1.0` ms).
+    offload_ms: f64,
     max_c_seen: usize,
 
     pos: usize,
@@ -2724,26 +2779,29 @@ fn gather_chunk_ple(
     }
 }
 
-/// Host-RAM lazy offload guard: before admitting a new request or when the
-/// shared paged KV pool is getting low (`< 16_384` available or immediately
-/// free pages), offload the oldest eligible cached VRAM prefix (`> 4096`
-/// tokens, `qsa_kv.is_none()`, valid `page_gen`) to Host RAM so sessions
-/// later evicted from VRAM still restore in ~150 ms instead of cold prefill.
+/// Host-RAM lazy offload guard: when admitting `needed_new_pages` would evict
+/// cached VRAM prefix pages (`eviction_cutoff_stamp`), offload the oldest
+/// eligible cached VRAM prefix (`> 4096` tokens, `qsa_kv.is_none()`, valid
+/// `page_gen`, inside the imminent eviction window, not the incoming prompt's
+/// own prefix) to Host RAM so sessions later evicted from VRAM still restore
+/// in ~150 ms instead of cold prefill. Returns the measured offload wall time
+/// in milliseconds (0.0 when nothing was offloaded).
 fn maybe_offload_oldest_vram_prefix(
     st: &mut ServeState,
     needed_new_pages: usize,
-) -> Result<(), SchedulerError> {
+    incoming_prompt: &[u32],
+) -> Result<f64, SchedulerError> {
     if st.prefix.max_kv_ram_bytes == 0 {
-        return Ok(());
+        return Ok(0.0);
     }
-    let pressure_floor = needed_new_pages.max(16_384);
-    if st.kv_pool.n_pages_available() >= 16_384
-        && st.kv_pool.n_pages_free_immediate() >= pressure_floor
-    {
-        return Ok(());
-    }
-    let Some(out_idx) = st.prefix.find_oldest_offloadable_vram_slot_idx(&st.kv_pool) else {
-        return Ok(());
+    let Some(cutoff) = st.kv_pool.eviction_cutoff_stamp(needed_new_pages, 1024) else {
+        return Ok(0.0);
+    };
+    let Some(out_idx) = st
+        .prefix
+        .find_oldest_imminent_offloadable_vram_slot_idx(&st.kv_pool, cutoff, incoming_prompt)
+    else {
+        return Ok(0.0);
     };
     let n_pages = st.prefix.slots[out_idx].vram_pages.len();
     let est_bytes = n_pages.saturating_mul(45_000);
@@ -2757,13 +2815,15 @@ fn maybe_offload_oldest_vram_prefix(
             .iter()
             .map(|&(p, _)| p)
             .collect();
+        let t_off = std::time::Instant::now();
         let backup = st
             .backend
             .save_qsa_kv_pages(&phys_ids)
             .map_err(|e| SchedulerError::Global(format!("save_qsa_kv_pages offload: {e}")))?;
         st.prefix.attach_qsa_kv(out_idx, backup);
+        return Ok(t_off.elapsed().as_secs_f64() * 1000.0);
     }
-    Ok(())
+    Ok(0.0)
 }
 
 /// Outcome of applying a prefix cache lookup to a freshly admitted (or
@@ -3195,9 +3255,8 @@ fn admit_pending_requests(
         for s in slots.iter_mut().flatten() {
             drain_inflight_draft(st, s)?;
         }
-        maybe_offload_oldest_vram_prefix(st, needed_new_pages)?;
-
         let t0 = std::time::Instant::now();
+        let offload_ms = maybe_offload_oldest_vram_prefix(st, needed_new_pages, &req.prompt_ids)?;
         let other_active = slots.iter().any(|s| s.is_some());
         let outcome = apply_prefix_hit_to_slot(st, free_slot, &req.prompt_ids, other_active, false)?;
 
@@ -3255,6 +3314,7 @@ fn admit_pending_requests(
             hit_len: outcome.hit_len,
             hit_kind: outcome.hit_kind,
             ram_load_ms: outcome.ram_load_ms,
+            offload_ms,
             max_c_seen: active_c_now,
             pos: outcome.hit_len,
             generated: 0,
@@ -3358,6 +3418,7 @@ fn finish_prefill_to_decode(
             })?;
         let seq = slots[slot].as_mut().expect("active slot");
         seq.last_ckpt_at = hi;
+        st.prefix.prune_dead_entries(&st.kv_pool);
         st.prefix.store(PrefixCheckpoint {
             prefix_tokens: seq.prompt_ids.clone(),
             ckpt,
@@ -3851,6 +3912,7 @@ fn step_prefill_chunk(
             };
             let seq = slots[slot].as_mut().expect("active slot");
             seq.last_ckpt_at = hi;
+            st.prefix.prune_dead_entries(&st.kv_pool);
             st.prefix.store(PrefixCheckpoint {
                 prefix_tokens: seq.prompt_ids[..hi].to_vec(),
                 ckpt,
@@ -4957,9 +5019,14 @@ fn retire_slot(
     } else {
         String::new()
     };
+    let offload_note = if seq.offload_ms >= 1.0 {
+        format!(" offload={:.0}ms", seq.offload_ms)
+    } else {
+        String::new()
+    };
     eprintln!(
         "ferrited serve: prompt={} gen={} ttft={:.0}ms decode={:.1}tok/s accept={:.0}% \
-         steps={} stop={} suffix={} series={} prefix_hit={}/{} ({}) temp={:.2} slot={} max_c={}{}",
+         steps={} stop={} suffix={} series={} prefix_hit={}/{} ({}) temp={:.2} slot={} max_c={}{}{}",
         seq.prompt_ids.len(),
         seq.generated,
         seq.ttft.as_secs_f64() * 1000.0,
@@ -4976,6 +5043,7 @@ fn retire_slot(
         slot,
         seq.max_c_seen,
         ram_swap_note,
+        offload_note,
     );
 
     let (finish_status, finish_detail): (u8, &str) = match stop_override {
@@ -8695,5 +8763,156 @@ mod tests {
         assert_eq!(choose_prefill_slot(&almost), Some(1));
 
         assert_eq!(choose_prefill_slot(&[]), None);
+    }
+
+    #[test]
+    fn prefix_cache_63_hit_slots_do_not_starve_new_sessions_or_mid_ckpts() {
+        // 63 historical sessions with hits > 0 must not pin the 64-slot cache:
+        // eviction is pure LRU among non-protected (non-boundary) slots.
+        let mut c = PrefixCheckpointCache::with_budgets(64, 10_000_000, 10_000_000);
+        for i in 0..63u32 {
+            let mut s = ckpt_at(vec![i + 1; (i as usize) + 1]);
+            s.hits = 1 + u64::from(i);
+            c.store(s);
+        }
+        assert_eq!(c.slots.len(), 63);
+        let fresh: Vec<u32> = (500..600).collect();
+        c.store(ckpt_at(fresh.clone()));
+        assert_eq!(c.slots.len(), 64);
+        // A mid-prefill checkpoint of the fresh session must get a slot: the
+        // victim is the pure-LRU oldest hit slot, never the fresh entries.
+        let mut mid = ckpt_at(fresh[..50].to_vec());
+        mid.first_token = None;
+        c.store(mid);
+        assert_eq!(c.slots.len(), 64, "cache stays capped at max_slots");
+        assert!(
+            c.slots.iter().any(|s| s.prefix_tokens == fresh),
+            "new session checkpoint must survive hit-pinned history"
+        );
+        assert!(
+            c.slots
+                .iter()
+                .any(|s| s.prefix_tokens == fresh[..50] && s.first_token.is_none()),
+            "mid-prefill checkpoint must survive"
+        );
+        assert!(
+            !c.slots.iter().any(|s| s.prefix_tokens == vec![1]),
+            "oldest hit slot is the LRU victim"
+        );
+    }
+
+    #[test]
+    fn prefix_cache_prunes_dead_vram_entries_before_evicting_live_sessions() {
+        use ferrite_kv::{KvDtype, PagedKvPool, QsaKvGeometry};
+        let mut pool =
+            PagedKvPool::new(QsaKvGeometry::qwen4_35b_a3b(KvDtype::I8), KvDtype::I8, 8, 64);
+        pool.ensure_seq_slot(0);
+        pool.ensure_seq_slot(1);
+        let dead_prompt: Vec<u32> = (0..16).collect();
+        pool.ensure_writable_range(0, 0, 16).unwrap();
+        pool.set_committed_len(0, 16, false).unwrap();
+        let dead_pages = pool.snapshot_page_gens(0, 4).unwrap();
+        pool.free_seq(0, true).unwrap();
+
+        let mut dead = ckpt_at(dead_prompt.clone());
+        dead.vram_pages = dead_pages.clone();
+        dead.hits = 10;
+        let live_ram_prompt: Vec<u32> = (500..532).collect();
+        let mut live_ram = ckpt_at(live_ram_prompt.clone());
+        live_ram.qsa_kv = Some(dummy_qsa_kv(8, 1000));
+        let mut c = PrefixCheckpointCache::with_budgets(2, 10_000_000, 10_000_000);
+        c.store(dead);
+        c.store(live_ram);
+        assert_eq!(c.slots.len(), 2);
+
+        // Consume the whole pool: dead's VRAM generations are invalidated.
+        pool.reset_seq(1, false).unwrap();
+        pool.ensure_writable_range(1, 0, 32).unwrap();
+        assert!(!pool.are_cached_pages_valid(&dead_pages));
+
+        // Pruning drops the dead high-hit entry so the live entry is untouched
+        // and the newly arriving session fits without evicting live_ram.
+        c.prune_dead_entries(&pool);
+        assert_eq!(c.slots.len(), 1, "dead VRAM entry pruned");
+        assert!(
+            !c.slots.iter().any(|s| s.prefix_tokens == dead_prompt),
+            "dead VRAM entry removed"
+        );
+        let fresh: Vec<u32> = (900..1400).collect();
+        let mut fresh_pc = ckpt_at(fresh.clone());
+        fresh_pc.qsa_kv = Some(dummy_qsa_kv(125, 1000));
+        c.store(fresh_pc);
+        assert_eq!(c.slots.len(), 2, "live session kept, dead slot reused");
+        assert!(
+            c.slots.iter().any(|s| s.prefix_tokens == live_ram_prompt),
+            "existing live RAM-backed session survives"
+        );
+        assert!(
+            c.slots.iter().any(|s| s.prefix_tokens == fresh && s.qsa_kv.is_some()),
+            "fresh session stored cleanly"
+        );
+    }
+
+    #[test]
+    fn offload_skips_incoming_prompt_prefix_and_non_imminent_vram_slots() {
+        use ferrite_kv::{KvDtype, PagedKvPool, QsaKvGeometry};
+        // Pool of 2500 pages (10,000 tokens): holds two >4096-token sessions.
+        let mut pool =
+            PagedKvPool::new(QsaKvGeometry::qwen4_35b_a3b(KvDtype::I8), KvDtype::I8, 2500, 64);
+        pool.ensure_seq_slot(0);
+        pool.ensure_seq_slot(1);
+
+        // Session A (4100 tokens = 1025 pages) cached first (front of cached_lru).
+        let prompt_a: Vec<u32> = (0..4100).collect();
+        pool.ensure_writable_range(0, 0, 4100).unwrap();
+        pool.set_committed_len(0, 4100, false).unwrap();
+        let pages_a = pool.snapshot_page_gens(0, 1025).unwrap();
+        pool.free_seq(0, true).unwrap();
+
+        // Session B (4100 tokens = 1025 pages) cached second (back of cached_lru).
+        let prompt_b: Vec<u32> = (10_000..14_100).collect();
+        pool.ensure_writable_range(1, 0, 4100).unwrap();
+        pool.set_committed_len(1, 4100, false).unwrap();
+        let pages_b = pool.snapshot_page_gens(1, 1025).unwrap();
+        pool.free_seq(1, true).unwrap();
+        assert_eq!(pool.n_pages_free_immediate(), 450);
+        assert_eq!(pool.n_pages_cached(), 2050);
+
+        let mut c = PrefixCheckpointCache::with_budgets(8, 10_000_000, 10_000_000);
+        let mut pc_a = ckpt_at(prompt_a.clone());
+        pc_a.vram_pages = pages_a;
+        let mut pc_b = ckpt_at(prompt_b.clone());
+        pc_b.vram_pages = pages_b;
+        c.store(pc_a);
+        c.store(pc_b);
+
+        // Free list (450 pages) covers a 400-page allocation -> no eviction window.
+        assert!(pool.eviction_cutoff_stamp(400, 0).is_none());
+
+        // Need 550 pages (450 free + 100 evicted from front -> only Session A is
+        // in the eviction window; Session B at the back is NOT threatened).
+        let cutoff = pool.eviction_cutoff_stamp(550, 0).expect("eviction imminent");
+        let mut extend_a = prompt_a.clone();
+        extend_a.extend_from_slice(&[99_001, 99_002, 99_003, 99_004]);
+        assert_eq!(
+            c.find_oldest_imminent_offloadable_vram_slot_idx(&pool, cutoff, &extend_a),
+            None,
+            "incoming prompt's own VRAM prefix is skipped and back-of-LRU Session B is non-imminent"
+        );
+
+        // An unrelated prompt threatens Session A at the front -> Session A selected.
+        let unrelated: Vec<u32> = (50_000..54_100).collect();
+        assert_eq!(
+            c.find_oldest_imminent_offloadable_vram_slot_idx(&pool, cutoff, &unrelated),
+            Some(0),
+            "oldest threatened unrelated VRAM slot is selected"
+        );
+
+        // Cutoff 0 sits below every cached page stamp -> nothing imminent.
+        assert_eq!(
+            c.find_oldest_imminent_offloadable_vram_slot_idx(&pool, 0, &unrelated),
+            None,
+            "slots outside the imminent eviction window are skipped"
+        );
     }
 }

@@ -9479,18 +9479,52 @@ impl Gfx1201LiveBackend {
         let copy_scale_bytes = (n_pages as u64 * scale_stride) as usize;
         let copy_bkey_bytes = (n_pages as u64 * bkey_stride) as usize;
 
-        let mut backup = QsaKvPrefixBackup {
-            n_pages,
-            k_pages: (0..n_qsa).map(|_| vec![0u8; copy_page_bytes]).collect(),
-            v_pages: (0..n_qsa).map(|_| vec![0u8; copy_page_bytes]).collect(),
-            k_scales: (0..n_qsa).map(|_| vec![0u8; copy_scale_bytes]).collect(),
-            v_scales: (0..n_qsa).map(|_| vec![0u8; copy_scale_bytes]).collect(),
-            blk_k: (0..n_qsa).map(|_| vec![0u8; copy_bkey_bytes]).collect(),
-        };
         if n_pages == 0 {
-            return Ok(backup);
+            return Ok(QsaKvPrefixBackup {
+                n_pages: 0,
+                k_pages: (0..n_qsa).map(|_| Vec::new()).collect(),
+                v_pages: (0..n_qsa).map(|_| Vec::new()).collect(),
+                k_scales: (0..n_qsa).map(|_| Vec::new()).collect(),
+                v_scales: (0..n_qsa).map(|_| Vec::new()).collect(),
+                blk_k: (0..n_qsa).map(|_| Vec::new()).collect(),
+            });
         }
         let runs = coalesce_physical_page_runs(phys_pages);
+        // Verify `runs` covers every logical page offset `0..n_pages` contiguously
+        // before allocating uninitialized destination buffers for D2H overwrites.
+        let mut covered = 0usize;
+        for &(_, run_len, backup_off) in &runs {
+            if backup_off != covered {
+                return Err(RuntimeError::Backend(format!(
+                    "save_qsa_kv_pages: non-contiguous run offset {backup_off} != {covered}"
+                )));
+            }
+            covered += run_len;
+        }
+        if covered != n_pages {
+            return Err(RuntimeError::Backend(format!(
+                "save_qsa_kv_pages: covered {covered} pages != expected {n_pages}"
+            )));
+        }
+        // SAFETY: `u8` has no invalid bit patterns; every byte of each returned
+        // vector is overwritten by the verified contiguous D2H copies below and
+        // synchronized before `backup` is returned to the caller.
+        let alloc_uninit_bytes = |len: usize| -> Vec<u8> {
+            let mut v = Vec::with_capacity(len);
+            #[allow(clippy::uninit_vec)]
+            unsafe {
+                v.set_len(len);
+            }
+            v
+        };
+        let mut backup = QsaKvPrefixBackup {
+            n_pages,
+            k_pages: (0..n_qsa).map(|_| alloc_uninit_bytes(copy_page_bytes)).collect(),
+            v_pages: (0..n_qsa).map(|_| alloc_uninit_bytes(copy_page_bytes)).collect(),
+            k_scales: (0..n_qsa).map(|_| alloc_uninit_bytes(copy_scale_bytes)).collect(),
+            v_scales: (0..n_qsa).map(|_| alloc_uninit_bytes(copy_scale_bytes)).collect(),
+            blk_k: (0..n_qsa).map(|_| alloc_uninit_bytes(copy_bkey_bytes)).collect(),
+        };
         let sh = self.stream.handle();
         let kp_base = self.arena.slice_device_ptr(&exact.qsa_k_pages_all);
         let vp_base = self.arena.slice_device_ptr(&exact.qsa_v_pages_all);

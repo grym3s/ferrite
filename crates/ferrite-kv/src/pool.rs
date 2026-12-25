@@ -524,6 +524,53 @@ impl PagedKvPool {
         self.maybe_compact_cached_lru();
     }
 
+    /// LRU stamp of the cached page that `alloc_page` would evict when servicing
+    /// an allocation of `alloc_pages` pages, plus a `margin` safety buffer.
+    ///
+    /// Returns `None` when `free_list` alone covers the allocation (zero cached
+    /// pages will be evicted) or when `cached_lru` holds no valid entries.
+    /// Otherwise walks `cached_lru` from the front (oldest first), skipping stale
+    /// entries (`!in_cached_lru[p]` or `lru_stamp[p] != stamp`), counts valid
+    /// cached entries until `need_evict = alloc_pages - free_list.len() + margin`
+    /// is reached (or the queue ends), and returns the last counted stamp. Any
+    /// cached page with `lru_stamp[p] <= cutoff` sits inside the imminent
+    /// eviction window.
+    pub fn eviction_cutoff_stamp(&self, alloc_pages: usize, margin: usize) -> Option<u64> {
+        if alloc_pages <= self.free_list.len() {
+            return None;
+        }
+        let need_evict = alloc_pages
+            .saturating_sub(self.free_list.len())
+            .saturating_add(margin);
+        let mut counted = 0usize;
+        let mut last_stamp: Option<u64> = None;
+        for &(p, stamp) in &self.cached_lru {
+            let idx = p as usize;
+            if !self.in_cached_lru[idx] || self.lru_stamp[idx] != stamp {
+                continue;
+            }
+            counted += 1;
+            last_stamp = Some(stamp);
+            if counted >= need_evict {
+                break;
+            }
+        }
+        last_stamp
+    }
+
+    /// Returns `true` if any `(page, gen)` in `pages` is currently a valid cached
+    /// page (`page_gen` matches and `in_cached_lru`) whose LRU stamp is at or
+    /// below `cutoff_stamp` — i.e. genuinely inside the imminent eviction window.
+    pub fn any_page_at_or_below_stamp(&self, pages: &[(PageId, u64)], cutoff_stamp: u64) -> bool {
+        pages.iter().any(|&(p, expected_gen)| {
+            let idx = p as usize;
+            idx < self.n_pages
+                && self.page_gen[idx] == expected_gen
+                && self.in_cached_lru[idx]
+                && self.lru_stamp[idx] <= cutoff_stamp
+        })
+    }
+
     /// Ensure every logical page covering `start_pos .. start_pos + count` is
     /// mapped and exclusively owned (`refcount == 1`) by `seq`.
     ///
@@ -1454,6 +1501,97 @@ mod tests {
 
         pool.free_seq(1, false).unwrap();
         assert_eq!(pool.n_pages_in_use(), 0, "zero leaked pages after upgrade");
+        assert_pool_invariants(&pool);
+    }
+
+    #[test]
+    fn eviction_cutoff_none_when_free_list_covers_alloc() {
+        let mut pool = pool_i8(4);
+        // Fresh pool: free_list == n_pages, any reasonable alloc returns None.
+        assert_eq!(pool.eviction_cutoff_stamp(4, 1024), None);
+        let seq = pool.new_seq();
+        pool.commit_tokens_full_for_test(seq, 4); // page 0
+        assert_eq!(pool.eviction_cutoff_stamp(3, 0), None, "3 <= 3 free pages");
+        pool.free_seq(seq, true).unwrap();
+        // free_list has 3 pages again (0, 2, 3): 3-page alloc evicts nothing.
+        assert_eq!(pool.eviction_cutoff_stamp(3, 0), None);
+        // 4 > 3 free: must evict 1 cached page (margin 0) -> oldest stamp.
+        let cutoff = pool.eviction_cutoff_stamp(4, 0).expect("one eviction imminent");
+        assert!(pool.any_page_at_or_below_stamp(&[(0, 1)], cutoff));
+    }
+
+    #[test]
+    fn eviction_cutoff_with_drained_free_list_skips_stale_entries() {
+        let mut pool = pool_i8(4);
+        let seq = pool.new_seq();
+        pool.commit_tokens_full_for_test(seq, 8); // pages 0, 1
+        let retained = pool.snapshot_page_gens(seq, 2).unwrap();
+        pool.free_seq(seq, true).unwrap(); // cached: [0, 1]; free_list: [2, 3]
+        assert_eq!(pool.n_pages_free_immediate(), 2);
+        let _p2 = pool.alloc_page().unwrap();
+        let _p3 = pool.alloc_page().unwrap();
+        assert_eq!(pool.n_pages_free_immediate(), 0, "free_list drained");
+        assert_eq!(pool.n_pages_cached(), 2);
+
+        // Touch page 0: pushes a fresh MRU entry and leaves a stale front entry.
+        pool.touch_cached_pages(&retained[..1]);
+        assert!(pool.cached_lru.len() >= 3, "stale entry remains in queue");
+
+        // need_evict = 1 - 0 + 0 = 1: the walk must skip the stale front entry
+        // and return the stamp of the next valid entry (page 1).
+        let cutoff = pool.eviction_cutoff_stamp(1, 0).expect("eviction window exists");
+        assert!(
+            pool.any_page_at_or_below_stamp(&[(1, 1)], cutoff),
+            "page 1 (valid front) sits inside the cutoff window"
+        );
+        // Page 0 was just touched to MRU: its fresh stamp is above the cutoff.
+        assert!(
+            !pool.any_page_at_or_below_stamp(&[(0, 1)], cutoff),
+            "touched page 0 must be above the front cutoff"
+        );
+
+        // A wide margin covers both pages: cutoff >= page 0's fresh stamp.
+        let wide = pool.eviction_cutoff_stamp(2, 0).expect("two evictions");
+        assert!(pool.any_page_at_or_below_stamp(&[(0, 1)], wide));
+        assert!(pool.any_page_at_or_below_stamp(&[(1, 1)], wide));
+        assert_pool_invariants(&pool);
+    }
+
+    #[test]
+    fn eviction_cutoff_none_when_no_valid_cached_entries() {
+        let pool = pool_i8(4);
+        // free_list empty AND cached_lru empty -> nothing to evict, no cutoff.
+        let mut drained = pool_i8(2);
+        let seq = drained.new_seq();
+        drained.commit_tokens_full_for_test(seq, 8); // both pages in use
+        assert_eq!(drained.eviction_cutoff_stamp(1, 0), None, "no cached entries");
+        assert_eq!(pool.eviction_cutoff_stamp(0, 0), None);
+    }
+
+    #[test]
+    fn any_page_at_or_below_stamp_rejects_invalidated_gens() {
+        let mut pool = pool_i8(4);
+        let seq = pool.new_seq();
+        pool.commit_tokens_full_for_test(seq, 8); // pages 0, 1 (gen 1)
+        let _retained = pool.snapshot_page_gens(seq, 2).unwrap();
+        pool.free_seq(seq, true).unwrap();
+        let _p2 = pool.alloc_page().unwrap();
+        let _p3 = pool.alloc_page().unwrap();
+        // Evict page 0 (gen bumps to 2): its retained (0, 1) pair is dead.
+        let ev0 = pool.alloc_page().unwrap();
+        assert_eq!(ev0, 0);
+        let cutoff = pool
+            .eviction_cutoff_stamp(1, 0)
+            .expect("page 1 still cached");
+        assert!(
+            !pool.any_page_at_or_below_stamp(&[(0, 1)], cutoff),
+            "stale gen (0, 1) must not count even below the cutoff"
+        );
+        assert!(pool.any_page_at_or_below_stamp(&[(1, 1)], cutoff));
+        // Out-of-range page id is rejected, not a panic.
+        assert!(!pool.any_page_at_or_below_stamp(&[(99, 1)], cutoff));
+        // Mixed list: one live cached page is enough for true.
+        assert!(pool.any_page_at_or_below_stamp(&[(0, 1), (1, 1)], cutoff));
         assert_pool_invariants(&pool);
     }
 }
