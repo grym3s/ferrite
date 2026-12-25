@@ -2605,8 +2605,9 @@ fn kernel_spans(
                 span("grp_weights", u(6), mg * 64 * 4),
             ]
         }
-        // Wave 83: M=128 wide-prefill group builder (9 args, stride-128 descriptors).
-        "ferrite_w83_moe_build_groups_m128_fast" if a.count() == 9 => {
+        // Wave 83 / Wave 99: M=128 wide-prefill group builders (9 args, stride-128 descriptors).
+        "ferrite_w83_moe_build_groups_m128_fast"
+        | "ferrite_w99_moe_build_groups_m128_atomic" if a.count() == 9 => {
             let nt = a.at_u32(7) as u64;
             let mg = a.at_u32(8) as u64;
             vec![

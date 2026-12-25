@@ -1008,7 +1008,7 @@ impl DecodeGraphPlan {
         let w91_shexp_wmma = w91_shexp_wmma_default();
         let w91_gdn_ab_wmma = w91_gdn_ab_wmma_default();
         let w91_router_wmma = w91_router_wmma_default();
-        let use_w91_shexp = batched && t <= 16 && w91_shexp_wmma;
+        let use_w91_shexp = batched && t <= 32 && w91_shexp_wmma && !use_w81_t64;
         let use_iqr_pre = t >= 256;
         let k_trellis_u5 = if t >= 64 {
             "ferrite_w81_trellis_u5_wmma_t64"
@@ -1072,7 +1072,7 @@ impl DecodeGraphPlan {
         } else {
             k_dense_i8_bf16
         };
-        let k_dense_i8_bf16_2048_out = if batched && t <= 16 && w90_dense_t16 {
+        let k_dense_i8_bf16_2048_out = if batched && t <= 32 && w90_dense_t16 && !use_w81_t64 {
             "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
         } else {
             k_dense_i8_bf16_2048
@@ -1083,7 +1083,7 @@ impl DecodeGraphPlan {
             k_dense_i8_bf16_512_wide
         };
         let push_qsa_kv = |steps: &mut Vec<KernelStep>, layer: usize| {
-            if batched && t <= 16 && w90_dense_t16 {
+            if batched && t <= 32 && w90_dense_t16 && !use_w81_t64 {
                 push_step(
                     steps,
                     "ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16",
@@ -1269,7 +1269,7 @@ impl DecodeGraphPlan {
         // (`T=64/128/256` wide prefill), `grid.y >= 4` (>= 256 CTAs) can
         // deadlock the inter-CTA spin barrier; T > 32 falls back cleanly to
         // the barrier-free 3-kernel BF16 WMMA HC path.
-        let k_hc_fused = batched && ((t >= 4 && t <= 8) || (t >= 16 && t <= 32));
+        let k_hc_fused = batched && t >= 4 && t <= 32;
         let k_hc_write_f32_fused = if w90_hc_64cu {
             "ferrite_w90_hc_write_f32_norm_read_fused_64cu"
         } else {
@@ -1406,7 +1406,7 @@ impl DecodeGraphPlan {
             match cfg.layer_kind(layer) {
                 LayerKind::Gdn => {
                     if w92_opts.gdn_in_proj_affine_i8 {
-                        let k_in = if batched && t <= 16 && w90_in_proj {
+                        let k_in = if batched && t <= 32 && w90_in_proj && !use_w81_t64 {
                             "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
                         } else {
                             k_dense_i8_bf16
@@ -1446,7 +1446,7 @@ impl DecodeGraphPlan {
                         &mut steps,
                         if t >= 64 {
                             "ferrite_w83_dense_bf16_proj_wmma_t32"
-                        } else if batched && t <= 16 && w91_gdn_ab_wmma {
+                        } else if batched && t <= 32 && w91_gdn_ab_wmma {
                             "ferrite_w91_dense_bf16_proj_wmma_t16"
                         } else {
                             "ferrite_dense_bf16_proj"
@@ -1595,7 +1595,7 @@ impl DecodeGraphPlan {
                         continue;
                     }
                     if w92_opts.qsa_qg_proj_affine_i8 {
-                        let k_qg = if batched && t <= 16 && w90_in_proj {
+                        let k_qg = if batched && t <= 32 && w90_in_proj && !use_w81_t64 {
                             "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
                         } else {
                             k_dense_i8_bf16
@@ -1689,8 +1689,8 @@ impl DecodeGraphPlan {
             // two-kernel pair. The fused step keeps the ExactRouter
             // phase: the grid ([T,1,1]) and the per-layer counts are
             // unchanged; only the builder step disappears.
-            if moe_grouped && t <= 16 {
-                if w90_router_split {
+            if moe_grouped && (t <= 16 || (t <= 32 && batched && w91_router_wmma && !w90_router_split)) {
+                if w90_router_split && t <= 16 {
                     push_step(
                         &mut steps,
                         "ferrite_w90_router_scores_e32_bf16",
@@ -1745,7 +1745,7 @@ impl DecodeGraphPlan {
                         &mut steps,
                         if use_moe_w84 {
                             if t >= 1024 {
-                                "ferrite_w83_moe_build_groups_m128_fast"
+                                "ferrite_w99_moe_build_groups_m128_atomic"
                             } else {
                                 "ferrite_w82_moe_build_groups_m64_fast"
                             }
@@ -3554,8 +3554,8 @@ mod tests {
             for (phase, _single, batched, batched_t16) in w30a_routing() {
                 let steps: Vec<_> = plan.steps.iter().filter(|s| s.phase == phase).collect();
                 let n1 = plan1.steps.iter().filter(|s| s.phase == phase).count();
-                if phase == PlanPhase::ExactQsaVProj && t <= 16 {
-                    // Wave 90B: QSA K+V fuse into one launch on ExactQsaKProj at 2 <= T <= 16.
+                if phase == PlanPhase::ExactQsaVProj && t <= 32 {
+                    // Wave 90B+: QSA K+V fuse into one launch on ExactQsaKProj at 2 <= T <= 32.
                     assert!(steps.is_empty(), "ExactQsaVProj omitted at T={t}");
                     continue;
                 }
@@ -3581,18 +3581,18 @@ mod tests {
                 } else if matches!(
                     phase,
                     PlanPhase::ExactGdnOutProj | PlanPhase::ExactQsaOutProj
-                ) && t <= 16
+                ) && t <= 32
                 {
-                    // Wave 90B: high-occupancy INT8 WMMA T<=16.
+                    // Wave 90B+: high-occupancy INT8 WMMA across 2 <= T <= 32.
                     "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
-                } else if phase == PlanPhase::ExactQsaKProj && t <= 16 {
-                    // Wave 90B: fused QSA K+V INT8 WMMA T<=16.
+                } else if phase == PlanPhase::ExactQsaKProj && t <= 32 {
+                    // Wave 90B+: fused QSA K+V INT8 WMMA across 2 <= T <= 32.
                     "ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16"
-                } else if phase == PlanPhase::ExactShexpGateUp && t <= 16 {
-                    // Wave 91B: high-occupancy INT8 WMMA SharedExp gate+up+SiLU across 2 <= T <= 16.
+                } else if phase == PlanPhase::ExactShexpGateUp && t <= 32 {
+                    // Wave 91B+: high-occupancy INT8 WMMA SharedExp gate+up+SiLU across 2 <= T <= 32.
                     "ferrite_w91_shexp_gate_up_silu_wmma_t16"
-                } else if phase == PlanPhase::ExactShexpDown && t <= 16 {
-                    // Wave 91B: high-occupancy FWHT-128 + INT8 WMMA SharedExp down across 2 <= T <= 16.
+                } else if phase == PlanPhase::ExactShexpDown && t <= 32 {
+                    // Wave 91B+: high-occupancy FWHT-128 + INT8 WMMA SharedExp down across 2 <= T <= 32.
                     "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
                 } else if t > 8 {
                     batched_t16
@@ -3682,7 +3682,7 @@ mod tests {
                 .steps
                 .iter()
                 .filter(|s| s.phase == PlanPhase::ExactShexpGateUp)
-                .all(|s| s.kernel == "ferrite_shexp_i8_gate_up_silu_had_batched")
+                .all(|s| s.kernel == "ferrite_w91_shexp_gate_up_silu_wmma_t16")
         );
         // The batched routing is phase-keyed only: a batched-decode range
         // plan (any layer window) carries the same companions. Wave 45A:
@@ -3852,7 +3852,7 @@ mod tests {
         assert!(p1024.steps.iter().any(|s| s.kernel == "ferrite_w87_hc_grouped_rmsnorm_scale_only"));
         assert!(!p1024.steps.iter().any(|s| s.kernel == "ferrite_w85_hc_down_inj_pf2_bal"));
         assert!(!p1024.steps.iter().any(|s| s.kernel == "ferrite_w85_hc_up_mix_pf4_quant_i8"));
-        assert!(p1024.steps.iter().any(|s| s.kernel == "ferrite_w83_moe_build_groups_m128_fast"));
+        assert!(p1024.steps.iter().any(|s| s.kernel == "ferrite_w99_moe_build_groups_m128_atomic"));
         assert!(p1024.steps.iter().any(|s| s.kernel == "ferrite_w84_moe_dotrun_gu_m128_split_bf16"));
         assert!(p1024.steps.iter().any(|s| s.kernel == "ferrite_w84_moe_gu_bf16_silu_fwht128_quant_i8"));
         assert!(p1024.steps.iter().any(|s| s.kernel == "ferrite_w85_moe_dotrun_dn_m128_bf16"));
@@ -4861,7 +4861,7 @@ mod tests {
             .steps
             .iter()
             .filter(|s| s.phase == PlanPhase::ExactGdnInProj)
-            .all(|s| s.kernel == "ferrite_dense_i8_proj_bf16_batched"));
+            .all(|s| s.kernel == "ferrite_w90_dense_i8_proj_bf16_wmma_t16"));
 
         unsafe { std::env::set_var("FERRITE_W81_T17", "1") };
         let p24_t17 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(

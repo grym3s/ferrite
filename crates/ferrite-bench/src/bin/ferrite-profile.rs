@@ -728,6 +728,9 @@ fn label_for_step(phase: PlanPhase, kernel: &str) -> String {
         (PlanPhase::ExactMoeBuildGroups, "ferrite_w90_router_topk8_buildgrp_from_logits") => {
             "moe_build_groups (w90 from_logits)".to_owned()
         }
+        (PlanPhase::ExactMoeBuildGroups, "ferrite_w99_moe_build_groups_m128_atomic") => {
+            "moe_build_groups (w99 m128 atomic)".to_owned()
+        }
         (PlanPhase::ExactMoeBuildGroups, "ferrite_w83_moe_build_groups_m128_fast") => {
             "moe_build_groups (w83 m128 fast)".to_owned()
         }

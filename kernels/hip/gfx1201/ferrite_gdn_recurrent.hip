@@ -2643,8 +2643,9 @@ void ferrite_w58_gdn_conv_recurrent_spec(
     // gdn_state_all slot (verbatim manifest tail).
     #pragma unroll
     for (uint32_t ei = 0u; ei < E; ++ei) {
-        *reinterpret_cast<float4*>(state_wave_ptr + ei * 128u) =
-            make_float4(st0[ei], st1[ei], st2[ei], st3[ei]);
+        const ferrite_w68a_f4v s4 = {st0[ei], st1[ei], st2[ei], st3[ei]};
+        __builtin_nontemporal_store(
+            s4, reinterpret_cast<ferrite_w68a_f4v*>(state_wave_ptr + ei * 128u));
     }
 }
 
@@ -3564,8 +3565,9 @@ void ferrite_w71_gdn_conv_recurrent_norm_gate_had_spec(
 
     #pragma unroll
     for (uint32_t ei = 0u; ei < E; ++ei) {
-        *reinterpret_cast<float4*>(state_wave_ptr + ei * 128u) =
-            make_float4(st0[ei], st1[ei], st2[ei], st3[ei]);
+        const ferrite_w68a_f4v s4 = {st0[ei], st1[ei], st2[ei], st3[ei]};
+        __builtin_nontemporal_store(
+            s4, reinterpret_cast<ferrite_w68a_f4v*>(state_wave_ptr + ei * 128u));
     }
     __syncthreads();
 
@@ -3938,8 +3940,9 @@ void ferrite_w81_gdn_prefill_fused(
     // Store final recurrent state and final conv history ONCE.
     #pragma unroll
     for (uint32_t ei = 0u; ei < E; ++ei) {
-        *reinterpret_cast<float4*>(state_wave_ptr + ei * 128u) =
-            make_float4(st0[ei], st1[ei], st2[ei], st3[ei]);
+        const ferrite_w68a_f4v s4 = {st0[ei], st1[ei], st2[ei], st3[ei]};
+        __builtin_nontemporal_store(
+            s4, reinterpret_cast<ferrite_w68a_f4v*>(state_wave_ptr + ei * 128u));
     }
     if (tid < 128u) {
         if (write_qk) {
@@ -4348,7 +4351,7 @@ __device__ __forceinline__ ferrite_w68a_f4v ferrite_w90_fp16x4_to_f32x4(ferrite_
     return ferrite_w68a_f4v{f01.x, f01.y, f23.x, f23.y};
 }
 
-extern "C" __global__ __launch_bounds__(256)
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(12)))
 void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
     const StepControlSlot* __restrict__ ctrl,
     const uint16_t* __restrict__ x,        // qkv_bf16 conv input rows [T, x_row_stride]
@@ -4409,12 +4412,20 @@ void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
         state_snaps += static_cast<uint64_t>(slot) * seq_snap_stride;
     }
 
-    __shared__ __attribute__((aligned(16))) uint16_t s_conv[8 * 384u];
-    __shared__ __attribute__((aligned(16))) float s_q[8 * 128u];
-    __shared__ __attribute__((aligned(16))) float s_k[8 * 128u];
-    __shared__ __attribute__((aligned(16))) uint16_t s_y[8][128u];
-    __shared__ float s_decay_a[32];
-    __shared__ float s_beta_a[32];
+    union W90GdnSmem {
+        struct {
+            __align__(16) uint16_t qk[8u * 256u];
+        } conv;
+        struct {
+            __align__(16) uint16_t y[8u][128u];
+        } out;
+    };
+    __shared__ W90GdnSmem s_io;
+    __shared__ __attribute__((aligned(16))) uint16_t s_conv_v[8u * 128u];
+    __shared__ __attribute__((aligned(16))) float s_q[8u * 128u];
+    __shared__ __attribute__((aligned(16))) float s_k[8u * 128u];
+    __shared__ float s_decay_a[8];
+    __shared__ float s_beta_a[8];
 
     // ---- conv phase: waves 0..3 handle q+k (128+128), waves 4..7 handle v (128) ----
     const uint32_t k_dim = n_k_heads * 128u;
@@ -4457,8 +4468,8 @@ void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
                              fmaf(wk1, ferrite_bf16_to_f32(kh1_r),
                              fmaf(wk2, ferrite_bf16_to_f32(kh0_r),
                              fmaf(wk3, ferrite_bf16_to_f32(xk_r), bk))));
-            s_conv[t * 384u + tid] = ferrite_f32_to_bf16(aq / (1.0f + __expf(-aq)));
-            s_conv[t * 384u + 128u + tid] = ferrite_f32_to_bf16(ak / (1.0f + __expf(-ak)));
+            s_io.conv.qk[t * 256u + tid] = ferrite_f32_to_bf16(aq / (1.0f + __expf(-aq)));
+            s_io.conv.qk[t * 256u + 128u + tid] = ferrite_f32_to_bf16(ak / (1.0f + __expf(-ak)));
 
             qh2_r = qh1_r; qh1_r = qh0_r; qh0_r = xq_r;
             kh2_r = kh1_r; kh1_r = kh0_r; kh0_r = xk_r;
@@ -4505,7 +4516,7 @@ void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
                              fmaf(wv1, ferrite_bf16_to_f32(vh1_r),
                              fmaf(wv2, ferrite_bf16_to_f32(vh0_r),
                              fmaf(wv3, ferrite_bf16_to_f32(xv_r), bv))));
-            s_conv[t * 384u + 256u + tv] = ferrite_f32_to_bf16(av / (1.0f + __expf(-av)));
+            s_conv_v[t * 128u + tv] = ferrite_f32_to_bf16(av / (1.0f + __expf(-av)));
 
             vh2_r = vh1_r; vh1_r = vh0_r; vh0_r = xv_r;
 
@@ -4539,9 +4550,9 @@ void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
     __syncthreads();
 
     for (uint32_t tt = wave; tt < t_count; tt += 8u) {
-        const uint32_t tbase = tt * 384u;
-        const uint2 qv = *reinterpret_cast<const uint2*>(s_conv + tbase + lane * 4u);
-        const uint2 kv = *reinterpret_cast<const uint2*>(s_conv + tbase + 128u + lane * 4u);
+        const uint32_t tbase = tt * 256u;
+        const uint2 qv = *reinterpret_cast<const uint2*>(s_io.conv.qk + tbase + lane * 4u);
+        const uint2 kv = *reinterpret_cast<const uint2*>(s_io.conv.qk + tbase + 128u + lane * 4u);
         const float q0 = ferrite_bf16_to_f32(static_cast<uint16_t>(qv.x & 0xFFFFu));
         const float q1 = ferrite_bf16_to_f32(static_cast<uint16_t>(qv.x >> 16));
         const float q2 = ferrite_bf16_to_f32(static_cast<uint16_t>(qv.y & 0xFFFFu));
@@ -4581,14 +4592,15 @@ void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
     } else {
         #pragma unroll
         for (uint32_t ei = 0u; ei < E; ++ei) {
-            const float4 s4 = *reinterpret_cast<const float4*>(state_wave_ptr + ei * 128u);
-            st0[ei] = s4.x; st1[ei] = s4.y; st2[ei] = s4.z; st3[ei] = s4.w;
+            const ferrite_w68a_f4v s4 = __builtin_nontemporal_load(
+                reinterpret_cast<const ferrite_w68a_f4v*>(state_wave_ptr + ei * 128u));
+            st0[ei] = s4[0]; st1[ei] = s4[1]; st2[ei] = s4[2]; st3[ei] = s4[3];
         }
     }
 
     #pragma unroll 1
     for (uint32_t t = 0u; t < t_count; ++t) {
-        const uint32_t tbase = t * 384u;
+        const uint32_t tbase_v = t * 128u;
         const float decay = s_decay_a[t];
         const float beta = s_beta_a[t];
         const float4 qv4 = *reinterpret_cast<const float4*>(s_q + t * 128u + lane * 4u);
@@ -4607,7 +4619,7 @@ void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
 
             s0 *= decay; s1 *= decay; s2 *= decay; s3 *= decay;
             const float sk2 = ferrite_w64c_dpp_reduce_sum(fmaf(s0, k0, fmaf(s1, k1, fmaf(s2, k2, s3 * k3))));
-            const float v_val = ferrite_bf16_to_f32(s_conv[tbase + 256u + e_wave + ei]);
+            const float v_val = ferrite_bf16_to_f32(s_conv_v[tbase_v + e_wave + ei]);
             const float uu = beta * (v_val - sk2);
             s0 = fmaf(uu, k0, s0);
             s1 = fmaf(uu, k1, s1);
@@ -4627,20 +4639,21 @@ void ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap(
             }
         }
         if (lane < 16u) {
-            s_y[t][e_wave + lane] = my_y;
+            s_io.out.y[t][e_wave + lane] = my_y;
         }
     }
 
     #pragma unroll
     for (uint32_t ei = 0u; ei < E; ++ei) {
-        *reinterpret_cast<float4*>(state_wave_ptr + ei * 128u) =
-            make_float4(st0[ei], st1[ei], st2[ei], st3[ei]);
+        const ferrite_w68a_f4v s4 = {st0[ei], st1[ei], st2[ei], st3[ei]};
+        __builtin_nontemporal_store(
+            s4, reinterpret_cast<ferrite_w68a_f4v*>(state_wave_ptr + ei * 128u));
     }
     __syncthreads();
 
     // ---- fused norm + SiLU(z) gate + FWHT-128 + quant_i8 epilogue --------
     for (uint32_t t = wave; t < t_count; t += 8u) {
-        const uint2 rv = *reinterpret_cast<const uint2*>(&s_y[t][lane * 4u]);
+        const uint2 rv = *reinterpret_cast<const uint2*>(&s_io.out.y[t][lane * 4u]);
         const uint64_t z_base = static_cast<uint64_t>(t) * x_row_stride + hv * 128u + lane * 4u;
         const uint2 zv = *reinterpret_cast<const uint2*>(z_bf16 + z_base);
         const float4 wv = *reinterpret_cast<const float4*>(norm_w + lane * 4u);
@@ -4720,13 +4733,14 @@ void ferrite_w90_gdn_spec_restore_state_fp16snap(
         const ferrite_w90_u2v p1 = __builtin_nontemporal_load(src + v + 256u);
         const ferrite_w90_u2v p2 = __builtin_nontemporal_load(src + v + 512u);
         const ferrite_w90_u2v p3 = __builtin_nontemporal_load(src + v + 768u);
-        dst[v] = ferrite_w90_fp16x4_to_f32x4(p0);
-        dst[v + 256u] = ferrite_w90_fp16x4_to_f32x4(p1);
-        dst[v + 512u] = ferrite_w90_fp16x4_to_f32x4(p2);
-        dst[v + 768u] = ferrite_w90_fp16x4_to_f32x4(p3);
+        __builtin_nontemporal_store(ferrite_w90_fp16x4_to_f32x4(p0), dst + v);
+        __builtin_nontemporal_store(ferrite_w90_fp16x4_to_f32x4(p1), dst + v + 256u);
+        __builtin_nontemporal_store(ferrite_w90_fp16x4_to_f32x4(p2), dst + v + 512u);
+        __builtin_nontemporal_store(ferrite_w90_fp16x4_to_f32x4(p3), dst + v + 768u);
     }
     for (; v < v_end; v += 256u) {
-        dst[v] = ferrite_w90_fp16x4_to_f32x4(__builtin_nontemporal_load(src + v));
+        __builtin_nontemporal_store(
+            ferrite_w90_fp16x4_to_f32x4(__builtin_nontemporal_load(src + v)), dst + v);
     }
 }
 

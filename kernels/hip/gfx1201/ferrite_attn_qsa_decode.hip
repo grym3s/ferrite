@@ -2412,7 +2412,7 @@ __device__ __forceinline__ void qsa_pair_epilogue(
 
 } // namespace
 
-extern "C" __global__ __launch_bounds__(32)
+extern "C" __global__ __launch_bounds__(32) __attribute__((amdgpu_waves_per_eu(6)))
 void ferrite_w81_attn_qsa_pair_i8(
     const uint16_t* __restrict__ q_bf16,           // [T, 16, 256] bf16
     const uint16_t* __restrict__ qg_bf16,          // [T, 16, 512] bf16 (gate at +256)
@@ -3071,7 +3071,7 @@ void ferrite_w88_attn_qsa_pair_i8_lds(
 // stay in the same split with 0 B LDS and 0 spills, writing `(o_part, m_part,
 // l_part)` for `ferrite_w83_attn_qsa_pair_splitkv_combine`.
 // ============================================================================
-extern "C" __global__ __launch_bounds__(32)
+extern "C" __global__ __launch_bounds__(32) __attribute__((amdgpu_waves_per_eu(6)))
 void ferrite_w83_attn_qsa_pair_splitkv_i8(
     const uint16_t* __restrict__ q_bf16,           // [T, 16, 256] bf16
     const int8_t* __restrict__ k_pages,            // [max_pages, 2, 4, 256] i8
@@ -3891,7 +3891,7 @@ void ferrite_w97_attn_qsa_splitkv4_i8_paged(
 // Grid: (2, tiles_per_seq * C, n_splits), Block: 128 (4 Wave32s, 8 toks/tile;
 // also adapts cleanly if launched with block = 32, 2 toks/tile).
 // Guarantees paired tokens `(tok0, tok1)` belong to the SAME physical `slot`.
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(6)))
 void ferrite_w97_attn_qsa_pair_splitkv_i8_paged(
     const uint16_t* __restrict__ q_bf16,           // [T, 16, 256] bf16
     const int8_t* __restrict__ k_pages,            // [pool_pages, 2, 4, 256] i8
@@ -4403,8 +4403,10 @@ void ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged(
     }
 }
 
-// 5e: Paged LDS-staged BQ=2 GQA-8 f16-WMMA QSA pair prefill (`grid = (2, ceil(T/2), 1)`, `block = 32`).
-extern "C" __global__ __launch_bounds__(32)
+// 5e: Paged register-resident BQ=2 GQA-8 f16-WMMA QSA pair prefill (`grid = (2, ceil(T/2), 1)`, `block = 32`).
+// Uses the zero-LDS `ferrite_w81_attn_qsa_pair_i8` register body (16 f16x8 Q + 16 f32x8 acc in VGPRs)
+// with per-page `page_table` logical->physical translation in the 4-block lockstep merge loop.
+extern "C" __global__ __launch_bounds__(32) __attribute__((amdgpu_waves_per_eu(6)))
 void ferrite_w97_attn_qsa_pair_i8_lds_paged(
     const uint16_t* __restrict__ q_bf16,           // [T, 16, 256] bf16
     const uint16_t* __restrict__ qg_bf16,          // [T, 16, 512] bf16 (gate at +256)
@@ -4454,45 +4456,36 @@ void ferrite_w97_attn_qsa_pair_i8_lds_paged(
     const uint32_t tok       = (qi == 0u) ? r0 : (has1 ? r1 : r0);
     const bool     valid_row = (qi == 0u) ? true : has1;
 
-    __shared__ QsaPairW88Smem smem;
+    // Load Q into 16 f16x8 WMMA B-fragments (64 VGPRs, 0 B LDS).
+    qsa_pair_v8hf qf[16];
     {
         const uint16_t* qp = q_bf16 + (static_cast<uint64_t>(tok) * 16u + q_head) * 256u;
-        #pragma unroll 1
+        #pragma unroll
         for (int t = 0; t < 16; ++t) {
             const uint4 u = *reinterpret_cast<const uint4*>(
                 qp + static_cast<uint32_t>(16 * t) + 8u * h);
-            smem.q[t][lane] = make_uint4(
-                qsa_pair_from_bf16w(u.x), qsa_pair_from_bf16w(u.y),
-                qsa_pair_from_bf16w(u.z), qsa_pair_from_bf16w(u.w));
-            __builtin_amdgcn_sched_barrier(0);
+            qf[t] = qsa_pair_mk_v8hf(
+                make_uint2(qsa_pair_from_bf16w(u.x), qsa_pair_from_bf16w(u.y)),
+                make_uint2(qsa_pair_from_bf16w(u.z), qsa_pair_from_bf16w(u.w)));
         }
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-    #if defined(__GFX12__)
-        asm volatile("s_wait_dscnt 0" ::: "memory");
-    #endif
-        __builtin_amdgcn_wave_barrier();
-        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
     }
 
-    qsa_pair_v8f acc[14];
+    qsa_pair_v8f acc[16];
     const qsa_pair_v8f zero_v8f = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
     #pragma unroll
-    for (int dt = 0; dt < 14; ++dt) {
+    for (int dt = 0; dt < 16; ++dt) {
         acc[dt] = zero_v8f;
-    }
-    {
-        const float4 z4 = make_float4(0.f, 0.f, 0.f, 0.f);
-        smem.acc_tail.lo[0][lane] = z4;
-        smem.acc_tail.hi[0][lane] = z4;
-        smem.acc_tail.lo[1][lane] = z4;
-        smem.acc_tail.hi[1][lane] = z4;
-        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-    #if defined(__GFX12__)
-        asm volatile("s_wait_dscnt 0" ::: "memory");
-    #endif
     }
     float m_ref = -3.0e38f;
     float l_i   = 0.0f;
+
+    auto resolve_phys = [&](int32_t lp) -> int32_t {
+        if (lp >= 0 && static_cast<uint32_t>(lp) < pt_stride) {
+            const uint32_t phys = pt[lp];
+            return (phys != 0xFFFFFFFFu) ? static_cast<int32_t>(phys) : -1;
+        }
+        return -1;
+    };
 
     if (n0 > 0 || n1 > 0) {
         const int32_t* bt0 = selected_pages + static_cast<uint64_t>(r0) * 512u;
@@ -4522,9 +4515,12 @@ void ferrite_w97_attn_qsa_pair_i8_lds_paged(
                     const int32_t p0 = __builtin_amdgcn_readlane(w0, off0);
                     const int32_t p1 = __builtin_amdgcn_readlane(w1, off1);
                     if (p0 == p1) {
-                        blk_id[b] = p0;
-                        m0 |= qsa_pair_page_mask4(p0, max_pg0, tail_mask0) << (4 * b);
-                        m1 |= qsa_pair_page_mask4(p1, max_pg1, tail_mask1) << (4 * b);
+                        const int32_t phys = resolve_phys(p0);
+                        blk_id[b] = phys;
+                        if (phys >= 0) {
+                            m0 |= qsa_pair_page_mask4(p0, max_pg0, tail_mask0) << (4 * b);
+                            m1 |= qsa_pair_page_mask4(p1, max_pg1, tail_mask1) << (4 * b);
+                        }
                         ++i0;
                         ++i1;
                     } else {
@@ -4535,63 +4531,49 @@ void ferrite_w97_attn_qsa_pair_i8_lds_paged(
                         const int d1 = hit1 ? (__builtin_ctz(hit1) - off1) : 64;
                         const int d0 = hit0 ? (__builtin_ctz(hit0) - off0) : 64;
                         if ((d1 < 64 && d1 <= d0) || (d1 == 64 && d0 == 64 && i0 > i1)) {
-                            blk_id[b] = p1;
-                            m1 |= qsa_pair_page_mask4(p1, max_pg1, tail_mask1) << (4 * b);
+                            const int32_t phys = resolve_phys(p1);
+                            blk_id[b] = phys;
+                            if (phys >= 0) {
+                                m1 |= qsa_pair_page_mask4(p1, max_pg1, tail_mask1) << (4 * b);
+                            }
                             ++i1;
                         } else {
-                            blk_id[b] = p0;
-                            m0 |= qsa_pair_page_mask4(p0, max_pg0, tail_mask0) << (4 * b);
+                            const int32_t phys = resolve_phys(p0);
+                            blk_id[b] = phys;
+                            if (phys >= 0) {
+                                m0 |= qsa_pair_page_mask4(p0, max_pg0, tail_mask0) << (4 * b);
+                            }
                             ++i0;
                         }
                     }
                 } else if (i0 < n0) {
                     const int32_t p0 = __builtin_amdgcn_readlane(w0, i0 - base0);
-                    blk_id[b] = p0;
-                    m0 |= qsa_pair_page_mask4(p0, max_pg0, tail_mask0) << (4 * b);
+                    const int32_t phys = resolve_phys(p0);
+                    blk_id[b] = phys;
+                    if (phys >= 0) {
+                        m0 |= qsa_pair_page_mask4(p0, max_pg0, tail_mask0) << (4 * b);
+                    }
                     ++i0;
                 } else if (i1 < n1) {
                     const int32_t p1 = __builtin_amdgcn_readlane(w1, i1 - base1);
-                    blk_id[b] = p1;
-                    m1 |= qsa_pair_page_mask4(p1, max_pg1, tail_mask1) << (4 * b);
+                    const int32_t phys = resolve_phys(p1);
+                    blk_id[b] = phys;
+                    if (phys >= 0) {
+                        m1 |= qsa_pair_page_mask4(p1, max_pg1, tail_mask1) << (4 * b);
+                    }
                     ++i1;
                 } else {
                     blk_id[b] = blk_id[0];
                 }
             }
             const uint32_t my_mask = (qi == 0u) ? m0 : m1;
-            qsa_pair_step_16keys_lds_paged(
-                k_pages, k_scales, v_pages, v_scales, pt, pt_stride, kv_head,
+            qsa_pair_step_16keys(
+                k_pages, k_scales, v_pages, v_scales, kv_head,
                 blk_id, my_mask, mul,
-                smem, acc, m_ref, l_i, lane, c, h
+                qf, acc, m_ref, l_i, c, h
             );
         }
     }
 
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-#if defined(__GFX12__)
-    asm volatile("s_wait_dscnt 0" ::: "memory");
-#endif
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-    #pragma unroll
-    for (int dt = 0; dt < 6; ++dt) {
-        const qsa_pair_v8f a = acc[8 + dt];
-        smem.acc_hi.lo[dt][lane] = make_float4(a[0], a[1], a[2], a[3]);
-        smem.acc_hi.hi[dt][lane] = make_float4(a[4], a[5], a[6], a[7]);
-    }
-    smem.acc_hi.lo[6][lane] = smem.acc_tail.lo[0][lane];
-    smem.acc_hi.hi[6][lane] = smem.acc_tail.hi[0][lane];
-    smem.acc_hi.lo[7][lane] = smem.acc_tail.lo[1][lane];
-    smem.acc_hi.hi[7][lane] = smem.acc_tail.hi[1][lane];
-    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-#if defined(__GFX12__)
-    asm volatile("s_wait_dscnt 0" ::: "memory");
-#endif
-    __builtin_amdgcn_wave_barrier();
-    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-
-    qsa_pair_epilogue_lds(
-        qg_bf16, out_i8, out_scales, smem,
-        acc[0], acc[1], acc[2], acc[3], acc[4], acc[5], acc[6], acc[7],
-        l_i, lane, tok, q_head, valid_row, h);
+    qsa_pair_epilogue(qg_bf16, out_i8, out_scales, acc, l_i, tok, q_head, valid_row, h);
 }

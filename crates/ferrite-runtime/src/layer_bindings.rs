@@ -1661,6 +1661,7 @@ impl ActivationScratchLayout {
                         + LORA_B_BYTES
                         + t * LORA_MAX_IN * 4
                         + LORA_MAX_OUT * 4
+                        + 256
                 } else {
                     0
                 },
@@ -3663,10 +3664,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             a_lora.lora_side_branch.byte_len,
-            LORA_DESC_BYTES + LORA_A_BYTES + LORA_B_BYTES + 2048 * LORA_MAX_IN * 4 + LORA_MAX_OUT * 4
+            LORA_DESC_BYTES + LORA_A_BYTES + LORA_B_BYTES + 2048 * LORA_MAX_IN * 4 + LORA_MAX_OUT * 4 + 256
         );
         let lora_saved = a_lora.lora_side_branch.byte_len;
-        assert_eq!(lora_saved, 36_798_464); // 35.09 MiB (fold-in-place, 16-word desc, 4096-wide in)
+        assert_eq!(lora_saved, 36_798_720); // 35.09 MiB (fold-in-place, 16-word desc, 4096-wide in + 256 B loss tail)
         let act_scale_saved = (a_lora.qsa_k_scales.byte_len - a_idle.qsa_k_scales.byte_len)
             + (a_lora.qsa_v_scales.byte_len - a_idle.qsa_v_scales.byte_len);
         assert_eq!(act_scale_saved, 131_072); // 0.125 MiB
@@ -3699,6 +3700,6 @@ mod tests {
             + (e_i4r.qsa_v_scales_all.byte_len - e_i8.qsa_v_scales_all.byte_len);
         assert_eq!(exact_scale_saved, 104_857_600); // 100.00 MiB
         let total_reclaimed = lora_saved + act_scale_saved + exact_scale_saved;
-        assert_eq!(total_reclaimed, 141_787_136); // 135.22 MiB (fold-in-place LoRA cuts opt-in carve from 82.53 to 35.09 MiB)
+        assert_eq!(total_reclaimed, 141_787_392); // 135.22 MiB (fold-in-place LoRA + 256 B zero-alloc TTT loss tail)
     }
 }

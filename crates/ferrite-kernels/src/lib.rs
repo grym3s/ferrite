@@ -524,6 +524,8 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_w82_moe_dotrun_dn_m64",
             // Wave 83 — M=128 (NT=8) double-buffered, w=A/x=B 0-shfl wide-prefill MoE trio.
             "ferrite_w83_moe_build_groups_m128_fast",
+            // Wave 99 — 1024-thread vectorized hardware-LDS-atomic M=128 MoE group builder.
+            "ferrite_w99_moe_build_groups_m128_atomic",
             "ferrite_w83_moe_dotrun_gu_m128",
             "ferrite_w83_moe_dotrun_dn_m128",
             // Wave 84 — Wide-prefill split-GU bf16 + SiLU/FWHT/i8 + atomic-down MoE quintet.

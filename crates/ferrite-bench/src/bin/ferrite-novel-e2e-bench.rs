@@ -279,6 +279,9 @@ fn run() -> Result<(), String> {
 
         let x_rot: Vec<f32> = (0..2048).map(|i| ((i as f32) * 0.013).sin() * 0.05).collect();
         let target_dy: Vec<f32> = (0..2048).map(|i| ((i as f32) * 0.029).cos() * 0.15).collect();
+        // Enforce strict zero-alloc steady state across all 200 live Micro-TTT steps:
+        // any hipMalloc after freeze() fails closed immediately.
+        rt.counters.freeze();
         let t_m1 = Instant::now();
         let mut loss0 = 0.0f32;
         let mut loss_end = 0.0f32;
@@ -298,10 +301,11 @@ fn run() -> Result<(), String> {
             }
             loss_end = loss;
         }
+        rt.counters.unfreeze();
         let m1_ms = t_m1.elapsed().as_secs_f64() * 1e3;
         let drop_pct = 100.0 * (1.0 - (loss_end / loss0.max(1e-12)));
         println!(
-            "  [W{wave} 1/5 Module #1 LoRA FP8 + Micro-TTT] loss {loss0:.5} -> {loss_end:.5} ({drop_pct:.2}% drop in 200 live steps, {m1_ms:.1} ms, 0 master weights) : PASS"
+            "  [W{wave} 1/5 Module #1 LoRA FP8 + Micro-TTT] loss {loss0:.5} -> {loss_end:.5} ({drop_pct:.2}% drop in 200 live steps, {m1_ms:.1} ms, 0 master weights, 0 post-freeze hipMalloc) : PASS"
         );
         if drop_pct < 95.0 {
             return Err(format!("Module #1 Micro-TTT drop {drop_pct:.2}% < 95%"));

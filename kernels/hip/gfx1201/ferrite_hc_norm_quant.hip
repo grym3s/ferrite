@@ -4018,6 +4018,30 @@ void ferrite_w63c_hc_fused_pre(
 //     out_scales. Last arriver on bar[1] (16 blocks) resets bar[0] = bar[1] = 0
 //     for hipGraph replay safety.
 // ===========================================================================
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t ferrite_hc_make_wave_rsrc(
+    const void* base, uint32_t size_bytes
+) {
+    const uint64_t addr_raw = reinterpret_cast<uint64_t>(base);
+    const uint64_t lo = static_cast<uint32_t>(
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr_raw)));
+    const uint64_t hi = static_cast<uint32_t>(
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr_raw >> 32)));
+    const uint32_t sz = static_cast<uint32_t>(
+        __builtin_amdgcn_readfirstlane(size_bytes));
+    return __builtin_amdgcn_make_buffer_rsrc(
+        reinterpret_cast<void*>((hi << 32) | lo), 0, sz, 0x31004000u);
+}
+
+__device__ __forceinline__ uint2 ferrite_hc_load_rt_nt_u2(
+    __amdgpu_buffer_rsrc_t rsrc, uint32_t voff
+) {
+    // RDNA4 (gfx1201) TH_LOAD_RT_NT (aux = 5): temporal in L0/L1/L2 (100% cache-line
+    // reuse across ks = 0..7), non-temporal in the 64 MiB MALL so 336 MiB/step of HC
+    // FP8 weights never evict hot QSA KV pages, GDN states, or DFlash2 weights.
+    const auto v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff, 0, 5);
+    return make_uint2(static_cast<uint32_t>(v[0]), static_cast<uint32_t>(v[1]));
+}
+
 union FerriteW71HcLds {
     struct {
         float sPart[8 * 256];             // 8192 B
@@ -4180,7 +4204,9 @@ __device__ __forceinline__ void ferrite_w71_hc_read_body(
     }
     __syncthreads();
 
-    const uint8_t* __restrict__ codes = w_down + static_cast<uint64_t>(n0 + c) * hn;
+    const __amdgpu_buffer_rsrc_t wd_rsrc = ferrite_hc_make_wave_rsrc(
+        w_down + static_cast<uint64_t>(n0) * hn, 16u * hn);
+    const uint32_t wd_row_off = c * hn;
     const uint32_t g_lo = (sp * 8u + wave) * 4u;
     ferrite_w51_f32v acc_a = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll 1
@@ -4189,7 +4215,7 @@ __device__ __forceinline__ void ferrite_w71_hc_read_body(
         #pragma unroll 8
         for (uint32_t ks = 0u; ks < 8u; ++ks) {
             const uint32_t k0 = g * 128u + ks * 16u + h * 8u;
-            const uint2 cv = *reinterpret_cast<const uint2*>(codes + k0);
+            const uint2 cv = ferrite_hc_load_rt_nt_u2(wd_rsrc, wd_row_off + k0);
             const ferrite_w51_bf16v af = ferrite_w63c_e4m3x8_to_bf16(cv);
             const uint4 nv = *reinterpret_cast<const uint4*>(norm_bf16 + nrow + k0);
             const ferrite_w51_bf16v bf = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv);
@@ -4302,8 +4328,10 @@ __device__ __forceinline__ void ferrite_w71_hc_read_body(
 
     #pragma unroll 1
     for (uint32_t strm = 0u; strm < 4u; ++strm) {
-        const uint64_t row0 = static_cast<uint64_t>(strm) * n + ch_base + c;
-        const uint8_t* __restrict__ codes_up = w_up + row0 * lr;
+        const uint64_t base_row = static_cast<uint64_t>(strm) * n + ch_base;
+        const __amdgpu_buffer_rsrc_t wu_rsrc = ferrite_hc_make_wave_rsrc(
+            w_up + base_row * lr, 16u * lr);
+        const uint32_t wu_row_off = c * lr;
         ferrite_w51_f32v acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll 2
         for (uint32_t g = 0u; g < 4u; ++g) {
@@ -4311,7 +4339,7 @@ __device__ __forceinline__ void ferrite_w71_hc_read_body(
             #pragma unroll 4
             for (uint32_t ks = 0u; ks < 4u; ++ks) {
                 const uint32_t k0 = g * 64u + ks * 16u + h * 8u;
-                const uint2 cv = *reinterpret_cast<const uint2*>(codes_up + k0);
+                const uint2 cv = ferrite_hc_load_rt_nt_u2(wu_rsrc, wu_row_off + k0);
                 const ferrite_w51_bf16v af = ferrite_w63c_e4m3x8_to_bf16(cv);
                 const uint4 nv = *reinterpret_cast<const uint4*>(lds.sZ + c * 264u + k0);
                 const ferrite_w51_bf16v bf = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv);
@@ -7115,6 +7143,7 @@ void ferrite_w88_hc_down_inj_pf2_bal_folded(
 //     L2-hot `out_x`. Last arriver on `bar[1]` resets `bar[0] = bar[1] = 0`
 //     for hipGraph replay safety.
 // ===========================================================================
+
 union FerriteW90HcLds {
     struct {
         float s_part[8];                          // 32 B
@@ -7124,8 +7153,8 @@ union FerriteW90HcLds {
         float sScale[32u * 16u];                  // 2048 B -> 10240 B
     } a;
     struct {
-        __align__(16) uint16_t sZ[16 * 264];      // 8448 B
-        float sContrib[4][16][33];                // 8448 B -> 16896 B
+        __align__(16) uint16_t sZ[32 * 264];      // 16896 B (supports dual-M-tile T<=32)
+        float sContrib[4][16][33];                // 8448 B -> 25344 B (2 WG/CU on RDNA4)
     } b;
 };
 
@@ -7258,10 +7287,16 @@ __device__ __forceinline__ void ferrite_w90_hc_read_body_64cu(
     __syncthreads();
 
     // Phase A: down_inj across all 64 CTAs (16 N-tiles x 4 K-splits).
+    // Supports single-weight-pass dual-M-tile for 17 <= t_cnt <= 32 (t_cnt0=16, t_cnt1=t_cnt-16).
+    const uint32_t t_cnt0 = min(16u, t_cnt);
+    const uint32_t t_cnt1 = (t_cnt > 16u) ? (t_cnt - 16u) : 0u;
+    const bool dual = (t_cnt1 != 0u);
+
     const uint32_t nt = bx & 15u;
     const uint32_t sp = bx >> 4;
     const uint32_t n0 = nt * 16u;
-    const uint64_t nrow = static_cast<uint64_t>(t0 + min(c, t_cnt - 1u)) * hn;
+    const uint64_t nrow0 = static_cast<uint64_t>(t0 + min(c, t_cnt0 - 1u)) * hn;
+    const uint64_t nrow1 = static_cast<uint64_t>(t0 + 16u + (dual ? min(c, t_cnt1 - 1u) : 0u)) * hn;
 
     const uint32_t g_per_sp = nsc / n_sp;
     const uint32_t g_base = sp * g_per_sp;
@@ -7278,33 +7313,43 @@ __device__ __forceinline__ void ferrite_w90_hc_read_body_64cu(
     }
     __syncthreads();
 
-    const uint8_t* __restrict__ codes = w_down + static_cast<uint64_t>(n0 + c) * hn;
+    const __amdgpu_buffer_rsrc_t wd_rsrc = ferrite_hc_make_wave_rsrc(
+        w_down + static_cast<uint64_t>(n0) * hn, 16u * hn);
+    const uint32_t wd_row_off = c * hn;
     const uint32_t g_cnt = g_per_sp >> 3; // 2 when 64 CTAs, 4 when 32 CTAs
     const uint32_t g_lo_loc = wave * g_cnt;
-    ferrite_w51_f32v acc_a = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    ferrite_w51_f32v acc_a0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    ferrite_w51_f32v acc_a1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll 1
     for (uint32_t gi = 0u; gi < g_cnt; ++gi) {
         const uint32_t g_loc = g_lo_loc + gi;
         const uint32_t g = g_base + g_loc;
-        ferrite_w51_f32v raw = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_w51_f32v raw0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_w51_f32v raw1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll 8
         for (uint32_t ks = 0u; ks < 8u; ++ks) {
             const uint32_t k0 = g * 128u + ks * 16u + h * 8u;
-            const uint2 cv = *reinterpret_cast<const uint2*>(codes + k0);
+            const uint2 cv = ferrite_hc_load_rt_nt_u2(wd_rsrc, wd_row_off + k0);
             const ferrite_w51_bf16v af = ferrite_w63c_e4m3x8_to_bf16(cv);
-            const uint4 nv = *reinterpret_cast<const uint4*>(norm_bf16 + nrow + k0);
-            const ferrite_w51_bf16v bf = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv);
-            raw = ferrite_w51_bf16_step(af, bf, raw);
+            const uint4 nv0 = *reinterpret_cast<const uint4*>(norm_bf16 + nrow0 + k0);
+            const ferrite_w51_bf16v bf0 = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv0);
+            raw0 = ferrite_w51_bf16_step(af, bf0, raw0);
+            if (dual) {
+                const uint4 nv1 = *reinterpret_cast<const uint4*>(norm_bf16 + nrow1 + k0);
+                const ferrite_w51_bf16v bf1 = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv1);
+                raw1 = ferrite_w51_bf16_step(af, bf1, raw1);
+            }
         }
         const float* srow = lds.a.sScale + g_loc * 16u + h * 8u;
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
-            acc_a[j] = fmaf(raw[j], srow[j], acc_a[j]);
+            acc_a0[j] = fmaf(raw0[j], srow[j], acc_a0[j]);
+            if (dual) acc_a1[j] = fmaf(raw1[j], srow[j], acc_a1[j]);
         }
     }
     #pragma unroll
     for (uint32_t j = 0u; j < 8u; ++j) {
-        lds.a.sPart[(wave * 16u + c) * 16u + h * 8u + j] = acc_a[j];
+        lds.a.sPart[(wave * 16u + c) * 16u + h * 8u + j] = acc_a0[j];
     }
     __syncthreads();
 
@@ -7312,13 +7357,29 @@ __device__ __forceinline__ void ferrite_w90_hc_read_body_64cu(
     const uint32_t tc = tid >> 4;
     float* const tmp_sp_base = reinterpret_cast<float*>(out_x + static_cast<uint64_t>(t0) * n);
     float* const tmp_sp = tmp_sp_base + static_cast<uint64_t>(sp) * t_cnt * lr;
-    if (tc < t_cnt) {
+    if (tc < t_cnt0) {
         float s = 0.0f;
         #pragma unroll
         for (uint32_t w = 0u; w < 8u; ++w) {
             s += lds.a.sPart[(w * 16u + tc) * 16u + row];
         }
         tmp_sp[static_cast<uint64_t>(tc) * lr + n0 + row] = s;
+    }
+    if (dual) {
+        __syncthreads();
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            lds.a.sPart[(wave * 16u + c) * 16u + h * 8u + j] = acc_a1[j];
+        }
+        __syncthreads();
+        if (tc < t_cnt1) {
+            float s = 0.0f;
+            #pragma unroll
+            for (uint32_t w = 0u; w < 8u; ++w) {
+                s += lds.a.sPart[(w * 16u + tc) * 16u + row];
+            }
+            tmp_sp[static_cast<uint64_t>(16u + tc) * lr + n0 + row] = s;
+        }
     }
     __syncthreads();
     if (tid == 0u) {
@@ -7330,22 +7391,28 @@ __device__ __forceinline__ void ferrite_w90_hc_read_body_64cu(
     if (bx < hc && w_inj != nullptr && out_inj != nullptr) {
         const uint16_t* __restrict__ wr = w_inj + static_cast<uint64_t>(bx) * hn;
         const uint32_t ks_lo = wave * (hn / 16u / 8u);
-        ferrite_w51_f32v raw = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_w51_f32v raw0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_w51_f32v raw1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll 1
         for (uint32_t ks = ks_lo; ks < ks_lo + hn / 16u / 8u; ++ks) {
             const uint32_t k0 = ks * 16u + h * 8u;
             const uint4 wv = *reinterpret_cast<const uint4*>(wr + k0);
-            const uint4 nv = *reinterpret_cast<const uint4*>(norm_bf16 + nrow + k0);
             const ferrite_w51_bf16v af = *reinterpret_cast<const ferrite_w51_bf16v*>(&wv);
-            const ferrite_w51_bf16v bf = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv);
-            raw = ferrite_w51_bf16_step(af, bf, raw);
+            const uint4 nv0 = *reinterpret_cast<const uint4*>(norm_bf16 + nrow0 + k0);
+            const ferrite_w51_bf16v bf0 = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv0);
+            raw0 = ferrite_w51_bf16_step(af, bf0, raw0);
+            if (dual) {
+                const uint4 nv1 = *reinterpret_cast<const uint4*>(norm_bf16 + nrow1 + k0);
+                const ferrite_w51_bf16v bf1 = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv1);
+                raw1 = ferrite_w51_bf16_step(af, bf1, raw1);
+            }
         }
         #pragma unroll
         for (uint32_t j = 0u; j < 8u; ++j) {
-            lds.a.sPart[(wave * 16u + c) * 16u + h * 8u + j] = raw[j];
+            lds.a.sPart[(wave * 16u + c) * 16u + h * 8u + j] = raw0[j];
         }
         __syncthreads();
-        if (tc < t_cnt && row == bx) {
+        if (tc < t_cnt0 && row == bx) {
             float si = 0.0f;
             #pragma unroll
             for (uint32_t w = 0u; w < 8u; ++w) {
@@ -7353,6 +7420,23 @@ __device__ __forceinline__ void ferrite_w90_hc_read_body_64cu(
             }
             out_inj[static_cast<uint64_t>(t0 + tc) * hc + bx] =
                 2.0f * ferrite_sigmoid_f32(si * inv_hc);
+        }
+        if (dual) {
+            __syncthreads();
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                lds.a.sPart[(wave * 16u + c) * 16u + h * 8u + j] = raw1[j];
+            }
+            __syncthreads();
+            if (tc < t_cnt1 && row == bx) {
+                float si = 0.0f;
+                #pragma unroll
+                for (uint32_t w = 0u; w < 8u; ++w) {
+                    si += lds.a.sPart[(w * 16u + tc) * 16u + bx];
+                }
+                out_inj[static_cast<uint64_t>(t0 + 16u + tc) * hc + bx] =
+                    2.0f * ferrite_sigmoid_f32(si * inv_hc);
+            }
         }
     }
 
@@ -7365,10 +7449,11 @@ __device__ __forceinline__ void ferrite_w90_hc_read_body_64cu(
     }
     __syncthreads();
 
-    // Fuse tmp_sp[0..n_sp-1] -> global z and lds.b.sZ.
+    // Fuse tmp_sp[0..n_sp-1] -> global z and lds.b.sZ (up to 32 rows when dual).
     const uint64_t sp_stride = static_cast<uint64_t>(t_cnt) * lr;
-    #pragma unroll
-    for (uint32_t k = 0u; k < 4u; ++k) {
+    const uint32_t n_z_iters = dual ? 8u : 4u;
+    #pragma unroll 1
+    for (uint32_t k = 0u; k < n_z_iters; ++k) {
         const uint32_t i = tid + k * 256u;
         const uint32_t srow = i >> 6;
         const uint32_t sc = (i & 63u) * 4u;
@@ -7412,7 +7497,8 @@ __device__ __forceinline__ void ferrite_w90_hc_read_body_64cu(
     // up_mix: 64 channel-tiles of 32 channels each (8 waves = 4 streams x 2 N-tiles).
     const uint32_t strm = wave >> 1;
     const uint32_t n_sub = wave & 1u;
-    const uint32_t tok = t0 + c;
+    const uint32_t tok0 = t0 + c;
+    const uint32_t tok1 = t0 + 16u + c;
     const uint32_t tok_slot = tid >> 4;
     const uint32_t ch_pair = tid & 15u;
 
@@ -7420,39 +7506,49 @@ __device__ __forceinline__ void ferrite_w90_hc_read_body_64cu(
     for (uint32_t tile = bx; tile < 64u; tile += active_ctas) {
         const uint32_t ch_base = tile * 32u;
         const uint32_t ch0 = ch_base + n_sub * 16u;
-        const uint64_t row0 = static_cast<uint64_t>(strm) * n + ch0 + c;
-        const uint8_t* __restrict__ codes_up = w_up + row0 * lr;
+        const __amdgpu_buffer_rsrc_t wu_rsrc = ferrite_hc_make_wave_rsrc(
+            w_up + (static_cast<uint64_t>(strm) * n + ch0) * lr, 16u * lr);
+        const uint32_t wu_row_off = c * lr;
 
-        ferrite_w51_f32v acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_w51_f32v acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_w51_f32v acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         #pragma unroll 4
         for (uint32_t g = 0u; g < 4u; ++g) {
-            ferrite_w51_f32v raw = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            ferrite_w51_f32v raw0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            ferrite_w51_f32v raw1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
             #pragma unroll 4
             for (uint32_t ks = 0u; ks < 4u; ++ks) {
                 const uint32_t k0 = g * 64u + ks * 16u + h * 8u;
-                const uint2 cv = *reinterpret_cast<const uint2*>(codes_up + k0);
+                const uint2 cv = ferrite_hc_load_rt_nt_u2(wu_rsrc, wu_row_off + k0);
                 const ferrite_w51_bf16v af = ferrite_w63c_e4m3x8_to_bf16(cv);
-                const uint4 nv = *reinterpret_cast<const uint4*>(lds.b.sZ + c * 264u + k0);
-                const ferrite_w51_bf16v bf = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv);
-                raw = ferrite_w51_bf16_step(af, bf, raw);
+                const uint4 nv0 = *reinterpret_cast<const uint4*>(lds.b.sZ + c * 264u + k0);
+                const ferrite_w51_bf16v bf0 = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv0);
+                raw0 = ferrite_w51_bf16_step(af, bf0, raw0);
+                if (dual) {
+                    const uint4 nv1 = *reinterpret_cast<const uint4*>(lds.b.sZ + (16u + c) * 264u + k0);
+                    const ferrite_w51_bf16v bf1 = *reinterpret_cast<const ferrite_w51_bf16v*>(&nv1);
+                    raw1 = ferrite_w51_bf16_step(af, bf1, raw1);
+                }
             }
             const float* ss = ws_up + (static_cast<uint64_t>(strm) * n + ch0 + h * 8u) * 4u + g;
             #pragma unroll
             for (uint32_t j = 0u; j < 8u; ++j) {
-                acc[j] = fmaf(raw[j], ss[j * 4u], acc[j]);
+                const float sc_j = ss[j * 4u];
+                acc0[j] = fmaf(raw0[j], sc_j, acc0[j]);
+                if (dual) acc1[j] = fmaf(raw1[j], sc_j, acc1[j]);
             }
         }
 
-        if (c < t_cnt) {
-            const uint64_t nrow_b = static_cast<uint64_t>(tok) * hn
+        if (c < t_cnt0) {
+            const uint64_t nrow_b = static_cast<uint64_t>(tok0) * hn
                 + static_cast<uint64_t>(strm) * n + ch0 + h * 8u;
             const uint4 nv = *reinterpret_cast<const uint4*>(norm_bf16 + nrow_b);
             const uint32_t words[4] = { nv.x, nv.y, nv.z, nv.w };
             const uint32_t ch_loc = n_sub * 16u + h * 8u;
             #pragma unroll
             for (uint32_t j = 0u; j < 4u; ++j) {
-                const float g0 = ferrite_bf16_round(ferrite_sigmoid_f32(acc[2u * j + 0u]));
-                const float g1 = ferrite_bf16_round(ferrite_sigmoid_f32(acc[2u * j + 1u]));
+                const float g0 = ferrite_bf16_round(ferrite_sigmoid_f32(acc0[2u * j + 0u]));
+                const float g1 = ferrite_bf16_round(ferrite_sigmoid_f32(acc0[2u * j + 1u]));
                 const float n0f = ferrite_bf16_to_f32(static_cast<uint16_t>(words[j] & 0xFFFFu));
                 const float n1f = ferrite_bf16_to_f32(static_cast<uint16_t>(words[j] >> 16));
                 lds.b.sContrib[strm][c][ch_loc + 2u * j + 0u] = g0 * n0f;
@@ -7468,7 +7564,7 @@ __device__ __forceinline__ void ferrite_w90_hc_read_body_64cu(
         }
         __syncthreads();
 
-        if (tok_slot < t_cnt) {
+        if (tok_slot < t_cnt0) {
             const float x0 = ((lds.b.sContrib[0][tok_slot][ch_pair * 2u + 0u]
                              + lds.b.sContrib[1][tok_slot][ch_pair * 2u + 0u])
                              + lds.b.sContrib[2][tok_slot][ch_pair * 2u + 0u])
@@ -7481,6 +7577,40 @@ __device__ __forceinline__ void ferrite_w90_hc_read_body_64cu(
                               | (static_cast<uint32_t>(ferrite_f32_to_bf16(x1 * inv_hc)) << 16);
             *reinterpret_cast<uint32_t*>(
                 out_x + static_cast<uint64_t>(t0 + tok_slot) * n + ch_base + ch_pair * 2u) = pk;
+        }
+        if (dual) {
+            __syncthreads();
+            if (c < t_cnt1) {
+                const uint64_t nrow_b = static_cast<uint64_t>(tok1) * hn
+                    + static_cast<uint64_t>(strm) * n + ch0 + h * 8u;
+                const uint4 nv = *reinterpret_cast<const uint4*>(norm_bf16 + nrow_b);
+                const uint32_t words[4] = { nv.x, nv.y, nv.z, nv.w };
+                const uint32_t ch_loc = n_sub * 16u + h * 8u;
+                #pragma unroll
+                for (uint32_t j = 0u; j < 4u; ++j) {
+                    const float g0 = ferrite_bf16_round(ferrite_sigmoid_f32(acc1[2u * j + 0u]));
+                    const float g1 = ferrite_bf16_round(ferrite_sigmoid_f32(acc1[2u * j + 1u]));
+                    const float n0f = ferrite_bf16_to_f32(static_cast<uint16_t>(words[j] & 0xFFFFu));
+                    const float n1f = ferrite_bf16_to_f32(static_cast<uint16_t>(words[j] >> 16));
+                    lds.b.sContrib[strm][c][ch_loc + 2u * j + 0u] = g0 * n0f;
+                    lds.b.sContrib[strm][c][ch_loc + 2u * j + 1u] = g1 * n1f;
+                }
+            }
+            __syncthreads();
+            if (tok_slot < t_cnt1) {
+                const float x0 = ((lds.b.sContrib[0][tok_slot][ch_pair * 2u + 0u]
+                                 + lds.b.sContrib[1][tok_slot][ch_pair * 2u + 0u])
+                                 + lds.b.sContrib[2][tok_slot][ch_pair * 2u + 0u])
+                                 + lds.b.sContrib[3][tok_slot][ch_pair * 2u + 0u];
+                const float x1 = ((lds.b.sContrib[0][tok_slot][ch_pair * 2u + 1u]
+                                 + lds.b.sContrib[1][tok_slot][ch_pair * 2u + 1u])
+                                 + lds.b.sContrib[2][tok_slot][ch_pair * 2u + 1u])
+                                 + lds.b.sContrib[3][tok_slot][ch_pair * 2u + 1u];
+                const uint32_t pk = static_cast<uint32_t>(ferrite_f32_to_bf16(x0 * inv_hc))
+                                  | (static_cast<uint32_t>(ferrite_f32_to_bf16(x1 * inv_hc)) << 16);
+                *reinterpret_cast<uint32_t*>(
+                    out_x + static_cast<uint64_t>(t0 + 16u + tok_slot) * n + ch_base + ch_pair * 2u) = pk;
+            }
         }
         if (tile + active_ctas < 64u) {
             __syncthreads();
@@ -7570,9 +7700,10 @@ void ferrite_w90_hc_write_bf16_norm_read_fused_64cu(
     uint32_t hc,
     uint32_t t_total
 ) {
-    const uint32_t t0 = ferrite_block_y() * 16u;
+    const uint32_t tile_t = (gridDim.y == 1u && t_total <= 32u) ? 32u : 16u;
+    const uint32_t t0 = ferrite_block_y() * tile_t;
     if (t0 >= t_total) return;
-    const uint32_t t_cnt = min(16u, t_total - t0);
+    const uint32_t t_cnt = min(tile_t, t_total - t0);
     const uint32_t bx = blockIdx.x;
     const uint32_t gx = gridDim.x;
     const uint32_t tid = threadIdx.x;
@@ -7653,9 +7784,10 @@ void ferrite_w90_hc_write_f32_norm_read_fused_64cu(
     uint32_t top_k,
     uint32_t t_total
 ) {
-    const uint32_t t0 = ferrite_block_y() * 16u;
+    const uint32_t tile_t = (gridDim.y == 1u && t_total <= 32u) ? 32u : 16u;
+    const uint32_t t0 = ferrite_block_y() * tile_t;
     if (t0 >= t_total) return;
-    const uint32_t t_cnt = min(16u, t_total - t0);
+    const uint32_t t_cnt = min(tile_t, t_total - t0);
     const uint32_t bx = blockIdx.x;
     const uint32_t gx = gridDim.x;
     const uint32_t tid = threadIdx.x;

@@ -25,8 +25,8 @@ use std::sync::Arc;
 use libloading::{Library, Symbol};
 
 use crate::aql::{
-    AqlTape, HsaKernelDispatchPacket, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_SYSTEM,
-    HSA_PACKET_HEADER_BARRIER, HSA_PACKET_TYPE_KERNEL_DISPATCH,
+    AqlTape, HsaKernelDispatchPacket, HSA_FENCE_SCOPE_AGENT, HSA_FENCE_SCOPE_NONE,
+    HSA_FENCE_SCOPE_SYSTEM, HSA_PACKET_HEADER_BARRIER, HSA_PACKET_TYPE_KERNEL_DISPATCH,
 };
 use crate::aql_code::{pack_kernargs, HsaKernelMeta};
 use crate::arena::{align_up, VramArenaPlanner, VramSlice};
@@ -1808,6 +1808,32 @@ impl OwnedAqlPassTape {
         steps: &[AqlCompiledStep<'_>],
         faulted: Arc<AtomicBool>,
     ) -> Result<Self, HalError> {
+        Self::compile_with_fence_mode(
+            rt, agent, pool, pool_align, hdp_flush, steps, faulted, false, false,
+        )
+    }
+
+    /// Compile `steps` into a contiguous 64B-aligned kernarg slab inside `pool`
+    /// and pre-built `HsaKernelDispatchPacket` templates with optional fence
+    /// elision:
+    /// - `chained_no_acq = true`: packet 0 keeps `acq = SYSTEM`, packets `1..N`
+    ///   emit `acq = NONE`.
+    /// - `no_intermediate_rel = true`: packets `0..N-1` emit `rel = NONE`
+    ///   (safe on write-through GL1->GL2 architectures when every packet sets
+    ///   `barrier = 1` and the next packet keeps `acq = AGENT`), while the
+    ///   final packet `N-1` retains `rel = SYSTEM`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn compile_with_fence_mode(
+        rt: Arc<HsaRuntime>,
+        agent: HsaAgent,
+        pool: HsaMemoryPool,
+        pool_align: usize,
+        hdp_flush: *mut u32,
+        steps: &[AqlCompiledStep<'_>],
+        faulted: Arc<AtomicBool>,
+        chained_no_acq: bool,
+        no_intermediate_rel: bool,
+    ) -> Result<Self, HalError> {
         if steps.is_empty() {
             return Err(HalError::InvalidInput {
                 op: "OwnedAqlPassTape::compile",
@@ -1901,11 +1927,15 @@ impl OwnedAqlPassTape {
 
             let acq = if i == 0 {
                 HSA_FENCE_SCOPE_SYSTEM
+            } else if chained_no_acq {
+                HSA_FENCE_SCOPE_NONE
             } else {
                 HSA_FENCE_SCOPE_AGENT
             };
             let rel = if i + 1 == n {
                 HSA_FENCE_SCOPE_SYSTEM
+            } else if no_intermediate_rel {
+                HSA_FENCE_SCOPE_NONE
             } else {
                 HSA_FENCE_SCOPE_AGENT
             };
@@ -2038,8 +2068,10 @@ pub struct OwnedAqlTapeDispatcher {
     agent: HsaAgent,
     queue: *mut HsaQueue,
     done_signal: HsaSignal,
+    mid_signal: Option<HsaSignal>,
     wr: u64,
     rd: u64,
+    inflight: Option<(u64, u64)>,
     faulted: Arc<AtomicBool>,
 }
 
@@ -2099,8 +2131,10 @@ impl OwnedAqlTapeDispatcher {
             agent,
             queue,
             done_signal,
+            mid_signal: None,
             wr,
             rd,
+            inflight: None,
             faulted,
         })
     }
@@ -2172,24 +2206,40 @@ impl OwnedAqlTapeDispatcher {
         Ok(base)
     }
 
-    /// Replay `tape` onto the live HSA queue:
-    /// 1. Ring `reserve()` flow control (no `sleep(1ms)` `wait_drained`),
-    /// 2. Reset reusable completion signal to `0`,
-    /// 3. Write all `N` packet bodies (`4..64`) + `completion_signal` on packet `N-1`,
-    ///    then `Release`-store each packet's leading `header|setup` word,
-    /// 4. `hsa_queue_store_write_index_screlease(queue, base + N)`,
-    /// 5. `hsa_signal_store_relaxed(doorbell, base + N - 1)`,
-    /// 6. Wait via `hsa_signal_wait_scacquire` up to `timeout_ns` (marks faulted on timeout).
-    pub fn submit_pass_tape(
+    /// Returns `true` when an async pass tape submission is currently in flight.
+    pub const fn has_inflight(&self) -> bool {
+        self.inflight.is_some()
+    }
+
+    /// Submit `tape` asynchronously onto the live HSA queue without waiting for
+    /// completion. Call [`Self::wait_inflight_tape`] before consuming GPU outputs.
+    pub fn submit_pass_tape_async(
         &mut self,
         tape: &OwnedAqlPassTape,
         timeout_ns: u64,
     ) -> Result<(), HalError> {
+        self.submit_pass_tape_async_with_mid(tape, None, timeout_ns)
+    }
+
+    /// Submit `tape` asynchronously in ONE zero-bubble doorbell ring, optionally
+    /// attaching `self.mid_signal` (with `SYSTEM` release fence scope) to packet
+    /// `mid_pkt_idx` so the host can wake via [`Self::wait_mid_signal`] as soon
+    /// as intermediate outputs (e.g. Layer-35 DFlash2 taps) are coherent in VRAM
+    /// while the remaining packets keep executing uninterrupted on the GPU.
+    pub fn submit_pass_tape_async_with_mid(
+        &mut self,
+        tape: &OwnedAqlPassTape,
+        mid_pkt_idx: Option<usize>,
+        timeout_ns: u64,
+    ) -> Result<(), HalError> {
         if self.is_faulted() {
             return Err(HalError::Hip {
-                op: "OwnedAqlTapeDispatcher::submit_pass_tape (already faulted)",
+                op: "OwnedAqlTapeDispatcher::submit_pass_tape_async (already faulted)",
                 code: -1,
             });
+        }
+        if self.inflight.is_some() {
+            self.wait_inflight_tape(timeout_ns)?;
         }
         let packets = tape.packets();
         let n = packets.len();
@@ -2202,6 +2252,20 @@ impl OwnedAqlTapeDispatcher {
         let mask = cap - 1;
         let ring_base = unsafe { (*self.queue).base_address.cast::<u8>() };
         let done_handle = self.done_signal.handle;
+        let mid_idx = mid_pkt_idx.filter(|&idx| idx + 1 < n);
+        let mid_handle = if mid_idx.is_some() {
+            if self.mid_signal.is_none() {
+                let mut sig = HsaSignal::default();
+                let code = unsafe { (self.rt.f_signal_create)(0, 0, std::ptr::null(), &mut sig) };
+                self.rt.hsa("hsa_signal_create(mid)", code)?;
+                self.mid_signal = Some(sig);
+            }
+            let sig = self.mid_signal.unwrap();
+            unsafe { (self.rt.f_signal_store_screlease)(sig, 0) };
+            sig.handle
+        } else {
+            0
+        };
 
         unsafe { (self.rt.f_signal_store_screlease)(self.done_signal, 0) };
 
@@ -2218,10 +2282,16 @@ impl OwnedAqlTapeDispatcher {
                     dst.cast::<u8>().add(4),
                     std::mem::size_of::<HsaKernelDispatchPacket>() - 4,
                 );
-                if i + 1 == n {
+                let mut hdr = packet.header;
+                if Some(i) == mid_idx {
+                    (*dst).completion_signal = mid_handle;
+                    // Force SYSTEM release scope so intermediate writes are
+                    // globally visible to host + aux HIP streams on wakeup.
+                    hdr = (hdr & !(0x3u16 << 11)) | ((HSA_FENCE_SCOPE_SYSTEM & 0x3) << 11);
+                } else if i + 1 == n {
                     (*dst).completion_signal = done_handle;
                 }
-                let header_setup = u32::from(packet.header) | (u32::from(packet.setup) << 16);
+                let header_setup = u32::from(hdr) | (u32::from(packet.setup) << 16);
                 (*dst.cast::<AtomicU32>()).store(header_setup, Ordering::Release);
             }
         }
@@ -2233,7 +2303,63 @@ impl OwnedAqlTapeDispatcher {
         let doorbell = unsafe { (*self.queue).doorbell_signal };
         self.rt
             .signal_store_relaxed(doorbell, (next_wr - 1) as i64);
+        self.inflight = Some((base, next_wr));
+        Ok(())
+    }
 
+    /// Wait for the mid-tape completion signal armed by
+    /// [`Self::submit_pass_tape_async_with_mid`] while the tail of the tape
+    /// continues executing asynchronously on the GPU.
+    pub fn wait_mid_signal(&mut self, timeout_ns: u64) -> Result<(), HalError> {
+        let Some(mid_sig) = self.mid_signal else {
+            return Ok(());
+        };
+        if self.inflight.is_none() {
+            return Ok(());
+        }
+        let submit_t0 = std::time::Instant::now();
+        let deadline = submit_t0 + std::time::Duration::from_nanos(timeout_ns);
+        let observed = loop {
+            let now = std::time::Instant::now();
+            let remaining_ns = deadline
+                .saturating_duration_since(now)
+                .as_nanos()
+                .min(u128::from(WAIT_CHUNK_NS)) as u64;
+            let obs = self
+                .rt
+                .signal_wait_ne(mid_sig, 0, remaining_ns.max(1));
+            if obs != 0 {
+                break obs;
+            }
+            if std::time::Instant::now() >= deadline {
+                break obs;
+            }
+        };
+        if observed == 0 {
+            self.mark_faulted();
+            return Err(HalError::Hip {
+                op: "hsa_signal_wait_scacquire (mid_signal timeout)",
+                code: -1,
+            });
+        }
+        Ok(())
+    }
+
+    /// Wait for any in-flight async tape submission (`submit_pass_tape_async`)
+    /// to complete via `hsa_signal_wait_scacquire`.
+    pub fn wait_inflight_tape(&mut self, timeout_ns: u64) -> Result<(), HalError> {
+        self.wait_inflight_with_names(timeout_ns, None)
+    }
+
+    fn wait_inflight_with_names(
+        &mut self,
+        timeout_ns: u64,
+        step_names: Option<&[String]>,
+    ) -> Result<(), HalError> {
+        let Some((base, next_wr)) = self.inflight.take() else {
+            return Ok(());
+        };
+        let n = (next_wr - base) as usize;
         let submit_t0 = std::time::Instant::now();
         let deadline = submit_t0 + std::time::Duration::from_nanos(timeout_ns);
         let mut last_rptr = unsafe { (self.rt.f_queue_load_read_index_scacquire)(self.queue) };
@@ -2243,9 +2369,8 @@ impl OwnedAqlTapeDispatcher {
         let step_at_rptr = |rptr: u64| -> (usize, &str) {
             if rptr >= base && rptr < next_wr {
                 let idx = (rptr - base) as usize;
-                let name = tape
-                    .step_names()
-                    .get(idx)
+                let name = step_names
+                    .and_then(|s| s.get(idx))
                     .map(String::as_str)
                     .unwrap_or("?");
                 (idx, name)
@@ -2299,12 +2424,25 @@ impl OwnedAqlTapeDispatcher {
         }
         Ok(())
     }
+
+    /// Replay `tape` onto the live HSA queue and wait for completion.
+    pub fn submit_pass_tape(
+        &mut self,
+        tape: &OwnedAqlPassTape,
+        timeout_ns: u64,
+    ) -> Result<(), HalError> {
+        self.submit_pass_tape_async(tape, timeout_ns)?;
+        self.wait_inflight_with_names(timeout_ns, Some(tape.step_names()))
+    }
 }
 
 impl Drop for OwnedAqlTapeDispatcher {
     fn drop(&mut self) {
         if self.faulted.load(Ordering::Acquire) {
             return; // fail-stop: skip teardown after any fault/timeout.
+        }
+        if let Some(mid_sig) = self.mid_signal {
+            let _ = unsafe { (self.rt.f_signal_destroy)(mid_sig) };
         }
         let _ = unsafe { (self.rt.f_signal_destroy)(self.done_signal) };
         let _ = unsafe { (self.rt.f_queue_destroy)(self.queue) };
@@ -3581,6 +3719,35 @@ long fake_get(const char* name) {
         assert_eq!(fake_get(&rt, "store_write_index"), 2);
         assert_eq!(fake_get(&rt, "last_doorbell_val"), 3); // base(3) + n(1) - 1 = 3
         assert_eq!(disp.write_index(), 4);
+
+        // Chained zero-acquire + no-intermediate-release mode.
+        let chained_tape = OwnedAqlPassTape::compile_with_fence_mode(
+            rt.clone(),
+            gpu,
+            pool,
+            align,
+            hdp,
+            &steps,
+            faulted.clone(),
+            true,
+            true,
+        )
+        .unwrap();
+        let cpkts = chained_tape.packets();
+        assert_eq!((cpkts[0].header >> 9) & 0x3, HSA_FENCE_SCOPE_SYSTEM);
+        assert_eq!((cpkts[0].header >> 11) & 0x3, HSA_FENCE_SCOPE_NONE);
+        assert_eq!((cpkts[1].header >> 9) & 0x3, HSA_FENCE_SCOPE_NONE);
+        assert_eq!((cpkts[1].header >> 11) & 0x3, HSA_FENCE_SCOPE_NONE);
+        assert_eq!((cpkts[2].header >> 9) & 0x3, HSA_FENCE_SCOPE_NONE);
+        assert_eq!((cpkts[2].header >> 11) & 0x3, HSA_FENCE_SCOPE_SYSTEM);
+
+        // Async submit + explicit wait advances write index and clears inflight.
+        assert!(!disp.has_inflight());
+        disp.submit_pass_tape_async(&chained_tape, 5_000_000_000).unwrap();
+        assert!(disp.has_inflight());
+        assert_eq!(disp.write_index(), 7);
+        disp.wait_inflight_tape(5_000_000_000).unwrap();
+        assert!(!disp.has_inflight());
 
         drop(disp);
         drop(single_tape);

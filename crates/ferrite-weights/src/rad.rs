@@ -527,6 +527,12 @@ impl RadContainer {
         Some(&self.mmap[start..end])
     }
 
+    /// Entire read-only mmap backing slice (used for startup `madvise` page-cache hygiene).
+    #[must_use]
+    pub fn mmap_slice(&self) -> &[u8] {
+        &self.mmap
+    }
+
     pub fn plane_bytes(&self, plane: RadFilePlane) -> Result<&[u8], RadError> {
         let start = plane.offset as usize;
         let end = start

@@ -1961,6 +1961,29 @@ void ferrite_w90_router_topk8_buildgrp_from_logits(
 //          softmax + 8-pass tie-broken top-8 + renorm, and executes the
 //          bitmask buildgrp pass directly from LDS.
 // ===========================================================================
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t ferrite_w91_router_make_rsrc(
+    const void* base, uint32_t size_bytes
+) {
+    const uint64_t addr_raw = reinterpret_cast<uint64_t>(base);
+    const uint64_t lo = static_cast<uint32_t>(
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr_raw)));
+    const uint64_t hi = static_cast<uint32_t>(
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr_raw >> 32)));
+    const uint32_t sz = static_cast<uint32_t>(
+        __builtin_amdgcn_readfirstlane(size_bytes));
+    return __builtin_amdgcn_make_buffer_rsrc(
+        reinterpret_cast<void*>((hi << 32) | lo), 0, sz, 0x31004000u);
+}
+
+__device__ __forceinline__ uint4 ferrite_w91_router_load_rt_nt_u4(
+    __amdgpu_buffer_rsrc_t rsrc, uint32_t voff
+) {
+    // RDNA4 (gfx1201) TH_LOAD_RT_NT (aux = 5): L0/L1/L2 temporal, MALL non-temporal
+    // so 41.9 MiB/step of once-read router_w never evicts MALL right before MoE.
+    const auto v = __builtin_amdgcn_raw_buffer_load_b128(rsrc, voff, 0, 5);
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
 extern "C" __global__ __launch_bounds__(256, 2)
 void ferrite_w91_router_topk8_wmma_fused_buildgrp(
     const uint16_t* __restrict__ hidden_bf16, // [T, hidden_size] BF16
@@ -1978,7 +2001,7 @@ void ferrite_w91_router_topk8_wmma_fused_buildgrp(
     uint32_t n_tokens,
     uint32_t max_groups
 ) {
-    if (n_tokens > 16u) return;
+    if (n_tokens > 32u) return;
 
     const uint32_t tid     = threadIdx.x;
     const uint32_t lane    = tid & 31u;
@@ -1987,26 +2010,36 @@ void ferrite_w91_router_topk8_wmma_fused_buildgrp(
     const uint32_t k_split = blockIdx.x >> 4;    // 0 or 1
 
     __shared__ __align__(16) float s_reduce[8][16][20]; // 10,240 B (bank-conflict-free)
-    __shared__ int32_t s_ids[128];                      // 512 B (T <= 16 -> <= 128 slots)
-    __shared__ float s_w[128];                          // 512 B
+    __shared__ int32_t s_ids[256];                      // 1024 B (T <= 32 -> <= 256 slots)
+    __shared__ float s_w[256];                          // 1024 B
     __shared__ uint32_t s_part[8];                      // 32 B
     __shared__ uint32_t s_done;                         // 4 B
 
     // ------------------------------------------------------------------
     // Phase 1: 8-wave BF16 WMMA GEMM over [T, hidden_size] @ [16, hidden_size]^T
+    //          (T <= 16: 1 M-tile; 17 <= T <= 32: 2 M-tiles sharing router_w).
     // ------------------------------------------------------------------
     if (n_tokens > 0u) {
         const uint32_t c = lane & 15u;           // 0..15
         const uint32_t h = lane >> 4;            // 0 or 1
-        const uint32_t tok_idx = min(c, n_tokens - 1u);
+        const uint32_t n_tok0 = min(n_tokens, 16u);
+        const uint32_t tok_idx0 = min(c, n_tok0 - 1u);
         const uint32_t exp_idx = e_tile * 16u + c;
 
-        const uint16_t* __restrict__ x_row =
-            hidden_bf16 + static_cast<uint64_t>(tok_idx) * hidden_size + h * 8u;
-        const uint16_t* __restrict__ w_row =
-            router_w + static_cast<uint64_t>(exp_idx) * hidden_size + h * 8u;
+        const uint16_t* __restrict__ x_row0 =
+            hidden_bf16 + static_cast<uint64_t>(tok_idx0) * hidden_size + h * 8u;
+        const __amdgpu_buffer_rsrc_t rw_rsrc = ferrite_w91_router_make_rsrc(
+            router_w + static_cast<uint64_t>(e_tile * 16u) * hidden_size,
+            16u * hidden_size * 2u);
+        const uint32_t w_row_off = (c * hidden_size + h * 8u) * 2u;
 
-        ferrite_w83_f32v acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_w83_f32v acc0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        ferrite_w83_f32v acc1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        const bool dual_tile = (n_tokens > 16u);
+        const uint32_t n_tok1 = dual_tile ? (n_tokens - 16u) : 0u;
+        const uint32_t tok_idx1 = dual_tile ? (16u + min(c, n_tok1 - 1u)) : 0u;
+        const uint16_t* __restrict__ x_row1 =
+            hidden_bf16 + static_cast<uint64_t>(tok_idx1) * hidden_size + h * 8u;
 
         for (uint32_t k_outer = 0u; k_outer < hidden_size; k_outer += 2048u) {
             const uint32_t k_base = k_outer + k_split * 1024u + wave * 128u;
@@ -2014,50 +2047,69 @@ void ferrite_w91_router_topk8_wmma_fused_buildgrp(
                 #pragma unroll 2
                 for (uint32_t k_off = 0u; k_off < 128u; k_off += 32u) {
                     const uint32_t k = k_base + k_off;
-                    const uint4 xv0 = *reinterpret_cast<const uint4*>(x_row + k);
-                    const uint4 wv0 = *reinterpret_cast<const uint4*>(w_row + k);
-                    const uint4 xv1 = *reinterpret_cast<const uint4*>(x_row + k + 16u);
-                    const uint4 wv1 = *reinterpret_cast<const uint4*>(w_row + k + 16u);
-
-                    const ferrite_w83_bf16v bf0 = *reinterpret_cast<const ferrite_w83_bf16v*>(&xv0);
+                    const uint4 wv0 = ferrite_w91_router_load_rt_nt_u4(rw_rsrc, w_row_off + k * 2u);
+                    const uint4 wv1 = ferrite_w91_router_load_rt_nt_u4(rw_rsrc, w_row_off + (k + 16u) * 2u);
                     const ferrite_w83_bf16v af0 = *reinterpret_cast<const ferrite_w83_bf16v*>(&wv0);
-                    acc = ferrite_w83_bf16_wmma(af0, bf0, acc);
-
-                    const ferrite_w83_bf16v bf1 = *reinterpret_cast<const ferrite_w83_bf16v*>(&xv1);
                     const ferrite_w83_bf16v af1 = *reinterpret_cast<const ferrite_w83_bf16v*>(&wv1);
-                    acc = ferrite_w83_bf16_wmma(af1, bf1, acc);
+
+                    const uint4 xv0 = *reinterpret_cast<const uint4*>(x_row0 + k);
+                    const uint4 xv1 = *reinterpret_cast<const uint4*>(x_row0 + k + 16u);
+                    const ferrite_w83_bf16v bf0 = *reinterpret_cast<const ferrite_w83_bf16v*>(&xv0);
+                    const ferrite_w83_bf16v bf1 = *reinterpret_cast<const ferrite_w83_bf16v*>(&xv1);
+                    acc0 = ferrite_w83_bf16_wmma(af0, bf0, acc0);
+                    acc0 = ferrite_w83_bf16_wmma(af1, bf1, acc0);
+
+                    if (dual_tile) {
+                        const uint4 xv0b = *reinterpret_cast<const uint4*>(x_row1 + k);
+                        const uint4 xv1b = *reinterpret_cast<const uint4*>(x_row1 + k + 16u);
+                        const ferrite_w83_bf16v bf0b = *reinterpret_cast<const ferrite_w83_bf16v*>(&xv0b);
+                        const ferrite_w83_bf16v bf1b = *reinterpret_cast<const ferrite_w83_bf16v*>(&xv1b);
+                        acc1 = ferrite_w83_bf16_wmma(af0, bf0b, acc1);
+                        acc1 = ferrite_w83_bf16_wmma(af1, bf1b, acc1);
+                    }
                 }
             } else if (k_base < hidden_size) {
                 const uint32_t k_end = min(hidden_size, k_base + 128u);
                 uint32_t k = k_base;
                 for (; k + 16u <= k_end; k += 16u) {
-                    const uint4 xv = *reinterpret_cast<const uint4*>(x_row + k);
-                    const uint4 wv = *reinterpret_cast<const uint4*>(w_row + k);
-                    const ferrite_w83_bf16v bf = *reinterpret_cast<const ferrite_w83_bf16v*>(&xv);
+                    const uint4 wv = ferrite_w91_router_load_rt_nt_u4(rw_rsrc, w_row_off + k * 2u);
                     const ferrite_w83_bf16v af = *reinterpret_cast<const ferrite_w83_bf16v*>(&wv);
-                    acc = ferrite_w83_bf16_wmma(af, bf, acc);
+                    const uint4 xv = *reinterpret_cast<const uint4*>(x_row0 + k);
+                    const ferrite_w83_bf16v bf = *reinterpret_cast<const ferrite_w83_bf16v*>(&xv);
+                    acc0 = ferrite_w83_bf16_wmma(af, bf, acc0);
+                    if (dual_tile) {
+                        const uint4 xvb = *reinterpret_cast<const uint4*>(x_row1 + k);
+                        const ferrite_w83_bf16v bfb = *reinterpret_cast<const ferrite_w83_bf16v*>(&xvb);
+                        acc1 = ferrite_w83_bf16_wmma(af, bfb, acc1);
+                    }
                 }
                 if ((k_end - k) >= 8u) {
-                    uint4 xv = {0u, 0u, 0u, 0u};
                     uint4 wv = {0u, 0u, 0u, 0u};
+                    uint4 xv = {0u, 0u, 0u, 0u};
+                    uint4 xvb = {0u, 0u, 0u, 0u};
                     if (h == 0u) {
-                        xv = *reinterpret_cast<const uint4*>(x_row + k);
-                        wv = *reinterpret_cast<const uint4*>(w_row + k);
+                        wv = ferrite_w91_router_load_rt_nt_u4(rw_rsrc, w_row_off + k * 2u);
+                        xv = *reinterpret_cast<const uint4*>(x_row0 + k);
+                        if (dual_tile) xvb = *reinterpret_cast<const uint4*>(x_row1 + k);
                     }
-                    const ferrite_w83_bf16v bf = *reinterpret_cast<const ferrite_w83_bf16v*>(&xv);
                     const ferrite_w83_bf16v af = *reinterpret_cast<const ferrite_w83_bf16v*>(&wv);
-                    acc = ferrite_w83_bf16_wmma(af, bf, acc);
+                    const ferrite_w83_bf16v bf = *reinterpret_cast<const ferrite_w83_bf16v*>(&xv);
+                    acc0 = ferrite_w83_bf16_wmma(af, bf, acc0);
+                    if (dual_tile) {
+                        const ferrite_w83_bf16v bfb = *reinterpret_cast<const ferrite_w83_bf16v*>(&xvb);
+                        acc1 = ferrite_w83_bf16_wmma(af, bfb, acc1);
+                    }
                 }
             }
         }
 
         *reinterpret_cast<float4*>(&s_reduce[wave][c][h * 8u + 0u]) =
-            make_float4(acc[0], acc[1], acc[2], acc[3]);
+            make_float4(acc0[0], acc0[1], acc0[2], acc0[3]);
         *reinterpret_cast<float4*>(&s_reduce[wave][c][h * 8u + 4u]) =
-            make_float4(acc[4], acc[5], acc[6], acc[7]);
+            make_float4(acc0[4], acc0[5], acc0[6], acc0[7]);
         __syncthreads();
 
-        if (tid < n_tokens * 16u) {
+        if (tid < n_tok0 * 16u) {
             const uint32_t tok = tid >> 4;
             const uint32_t e_local = tid & 15u;
             const float sum = s_reduce[0][tok][e_local]
@@ -2073,6 +2125,32 @@ void ferrite_w91_router_topk8_wmma_fused_buildgrp(
                 + static_cast<uint64_t>(tok) * 256u
                 + e_tile * 16u + e_local;
             scratch_logits[out_idx] = sum;
+        }
+        if (dual_tile) {
+            __syncthreads();
+            *reinterpret_cast<float4*>(&s_reduce[wave][c][h * 8u + 0u]) =
+                make_float4(acc1[0], acc1[1], acc1[2], acc1[3]);
+            *reinterpret_cast<float4*>(&s_reduce[wave][c][h * 8u + 4u]) =
+                make_float4(acc1[4], acc1[5], acc1[6], acc1[7]);
+            __syncthreads();
+
+            if (tid < n_tok1 * 16u) {
+                const uint32_t tok_l = tid >> 4;
+                const uint32_t e_local = tid & 15u;
+                const float sum = s_reduce[0][tok_l][e_local]
+                                + s_reduce[1][tok_l][e_local]
+                                + s_reduce[2][tok_l][e_local]
+                                + s_reduce[3][tok_l][e_local]
+                                + s_reduce[4][tok_l][e_local]
+                                + s_reduce[5][tok_l][e_local]
+                                + s_reduce[6][tok_l][e_local]
+                                + s_reduce[7][tok_l][e_local];
+                const uint64_t out_idx =
+                    static_cast<uint64_t>(k_split) * (static_cast<uint64_t>(n_tokens) * 256u)
+                    + static_cast<uint64_t>(16u + tok_l) * 256u
+                    + e_tile * 16u + e_local;
+                scratch_logits[out_idx] = sum;
+            }
         }
     }
 
@@ -2189,25 +2267,44 @@ void ferrite_w91_router_topk8_wmma_fused_buildgrp(
     __syncthreads();
 
     // ------------------------------------------------------------------
-    // Phase 2c: single-WG group builder from LDS (64/128-bit bitmask fast path).
+    // Phase 2c: single-WG group builder from LDS (64/128/256-bit bitmask fast path).
     // ------------------------------------------------------------------
     const uint32_t n_slots = n_tokens * 8u;
     uint32_t cnt = 0u;
-    uint64_t m_lo = 0ull;
-    uint64_t m_hi = 0ull;
+    uint64_t m0 = 0ull;
+    uint64_t m1 = 0ull;
+    uint64_t m2 = 0ull;
+    uint64_t m3 = 0ull;
     if (n_slots <= 64u) {
         for (uint32_t s = 0u; s < n_slots; ++s) {
-            if (static_cast<uint32_t>(s_ids[s]) == tid) m_lo |= (1ull << s);
+            if (static_cast<uint32_t>(s_ids[s]) == tid) m0 |= (1ull << s);
         }
-        cnt = static_cast<uint32_t>(__builtin_popcountll(m_lo));
-    } else {
+        cnt = static_cast<uint32_t>(__builtin_popcountll(m0));
+    } else if (n_slots <= 128u) {
         for (uint32_t s = 0u; s < 64u; ++s) {
-            if (static_cast<uint32_t>(s_ids[s]) == tid) m_lo |= (1ull << s);
+            if (static_cast<uint32_t>(s_ids[s]) == tid) m0 |= (1ull << s);
         }
         for (uint32_t s = 64u; s < n_slots; ++s) {
-            if (static_cast<uint32_t>(s_ids[s]) == tid) m_hi |= (1ull << (s - 64u));
+            if (static_cast<uint32_t>(s_ids[s]) == tid) m1 |= (1ull << (s - 64u));
         }
-        cnt = static_cast<uint32_t>(__builtin_popcountll(m_lo) + __builtin_popcountll(m_hi));
+        cnt = static_cast<uint32_t>(__builtin_popcountll(m0) + __builtin_popcountll(m1));
+    } else {
+        for (uint32_t s = 0u; s < 64u; ++s) {
+            if (static_cast<uint32_t>(s_ids[s]) == tid) m0 |= (1ull << s);
+        }
+        for (uint32_t s = 64u; s < 128u; ++s) {
+            if (static_cast<uint32_t>(s_ids[s]) == tid) m1 |= (1ull << (s - 64u));
+        }
+        const uint32_t lim2 = min(n_slots, 192u);
+        for (uint32_t s = 128u; s < lim2; ++s) {
+            if (static_cast<uint32_t>(s_ids[s]) == tid) m2 |= (1ull << (s - 128u));
+        }
+        for (uint32_t s = 192u; s < n_slots; ++s) {
+            if (static_cast<uint32_t>(s_ids[s]) == tid) m3 |= (1ull << (s - 192u));
+        }
+        cnt = static_cast<uint32_t>(
+            __builtin_popcountll(m0) + __builtin_popcountll(m1)
+            + __builtin_popcountll(m2) + __builtin_popcountll(m3));
     }
     const uint32_t ntiles = (cnt + 15u) >> 4;
 
@@ -2239,35 +2336,28 @@ void ferrite_w91_router_topk8_wmma_fused_buildgrp(
 
     uint32_t within = 0u;
     uint32_t g = g_base;
-    while (m_lo != 0ull) {
-        const uint32_t s = static_cast<uint32_t>(__builtin_ctzll(m_lo));
-        m_lo &= (m_lo - 1ull);
-        const uint32_t row = g * 16u + within;
-        grp_tok_ids[row] = s >> 3;
-        grp_out_slots[row] = s;
-        grp_weights[row] = s_w[s];
-        ++within;
-        if (within == 16u) {
-            grp_exp_ids[g] = tid;
-            grp_counts[g] = 16u;
-            within = 0u;
-            ++g;
+    auto emit_mask = [&](uint64_t m, uint32_t base_slot) {
+        while (m != 0ull) {
+            const uint32_t s = base_slot + static_cast<uint32_t>(__builtin_ctzll(m));
+            m &= (m - 1ull);
+            const uint32_t row = g * 16u + within;
+            grp_tok_ids[row] = s >> 3;
+            grp_out_slots[row] = s;
+            grp_weights[row] = s_w[s];
+            ++within;
+            if (within == 16u) {
+                grp_exp_ids[g] = tid;
+                grp_counts[g] = 16u;
+                within = 0u;
+                ++g;
+            }
         }
-    }
-    while (m_hi != 0ull) {
-        const uint32_t s = 64u + static_cast<uint32_t>(__builtin_ctzll(m_hi));
-        m_hi &= (m_hi - 1ull);
-        const uint32_t row = g * 16u + within;
-        grp_tok_ids[row] = s >> 3;
-        grp_out_slots[row] = s;
-        grp_weights[row] = s_w[s];
-        ++within;
-        if (within == 16u) {
-            grp_exp_ids[g] = tid;
-            grp_counts[g] = 16u;
-            within = 0u;
-            ++g;
-        }
+    };
+    emit_mask(m0, 0u);
+    emit_mask(m1, 64u);
+    if (n_slots > 128u) {
+        emit_mask(m2, 128u);
+        emit_mask(m3, 192u);
     }
     if (within != 0u) {
         grp_exp_ids[g] = tid;

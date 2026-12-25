@@ -6166,6 +6166,7 @@ __device__ __forceinline__ uint32_t ferrite_w69b_state(
     return __builtin_amdgcn_alignbit(hi, lo, s) & 0xFFFFu;
 }
 
+template <bool RT_NT = true>
 __device__ __forceinline__ FerriteW65Raw ferrite_w69b_fetch_unit(
     const uint8_t* w_units,
     uint32_t rt,
@@ -6174,26 +6175,50 @@ __device__ __forceinline__ FerriteW65Raw ferrite_w69b_fetch_unit(
     uint32_t run_tiles,
     uint32_t lane_off
 ) {
-    using GPtr8 = const __attribute__((address_space(1))) uint8_t*;
-    using GPtr32 = const __attribute__((address_space(1))) uint32_t*;
-    using GPtrU4 = const __attribute__((address_space(1))) uint4*;
     FerriteW65Raw r{};
     const uint8_t* u_base = ferrite_w65_uniform(
         w_units + (static_cast<uint64_t>(rt) * nkb + kb) * 1024ull);
-    GPtr8 unit = (GPtr8)u_base + lane_off;
-    const uint4 v0 = *reinterpret_cast<GPtrU4>(unit);
-    const uint4 v1 = *reinterpret_cast<GPtrU4>(unit + 16u);
-    r.d[0] = v0.x; r.d[1] = v0.y; r.d[2] = v0.z; r.d[3] = v0.w;
-    r.d[4] = v1.x; r.d[5] = v1.y; r.d[6] = v1.z; r.d[7] = v1.w;
-
     const uint32_t rp = (rt % run_tiles == 0u) ? (rt + run_tiles - 1u) : (rt - 1u);
     const uint8_t* up_base = ferrite_w65_uniform(
         w_units + (static_cast<uint64_t>(rp) * nkb + kb) * 1024ull);
-    GPtr32 up = reinterpret_cast<GPtr32>((GPtr8)up_base + lane_off);
-    r.p[0] = up[0];
-    r.p[1] = up[2];
-    r.p[2] = up[4];
-    r.p[3] = up[6];
+    if constexpr (RT_NT) {
+        // RDNA4 (gfx1201) raw buffer load with TH_LOAD_RT_NT (aux = 5): Regular
+        // Temporal in near L0/L1/L2 caches (preserves adjacent-tile `rp` reuse),
+        // Non-Temporal in the 64 MiB MALL so 1-2 GiB/step of sparse MoE weights
+        // do not evict hot QSA KV pages, GDN states, or DFlash2 weights from MALL.
+        // Official gfx120x SRD word 3 = 0x31004000u (raw 32-bit, OOB_SELECT=3).
+        typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+        constexpr int kThLoadRtNt = 5;
+        constexpr uint32_t kGfx12RawSrdW3 = 0x31004000u;
+        __amdgpu_buffer_rsrc_t u_rsrc = __builtin_amdgcn_make_buffer_rsrc(
+            const_cast<uint8_t*>(u_base), 0, 1024u, kGfx12RawSrdW3);
+        const u32x4 v0 = __builtin_amdgcn_raw_buffer_load_b128(u_rsrc, lane_off, 0, kThLoadRtNt);
+        const u32x4 v1 = __builtin_amdgcn_raw_buffer_load_b128(u_rsrc, lane_off, 16, kThLoadRtNt);
+        r.d[0] = v0.x; r.d[1] = v0.y; r.d[2] = v0.z; r.d[3] = v0.w;
+        r.d[4] = v1.x; r.d[5] = v1.y; r.d[6] = v1.z; r.d[7] = v1.w;
+
+        __amdgpu_buffer_rsrc_t up_rsrc = __builtin_amdgcn_make_buffer_rsrc(
+            const_cast<uint8_t*>(up_base), 0, 1024u, kGfx12RawSrdW3);
+        r.p[0] = __builtin_amdgcn_raw_buffer_load_b32(up_rsrc, lane_off, 0, kThLoadRtNt);
+        r.p[1] = __builtin_amdgcn_raw_buffer_load_b32(up_rsrc, lane_off, 8, kThLoadRtNt);
+        r.p[2] = __builtin_amdgcn_raw_buffer_load_b32(up_rsrc, lane_off, 16, kThLoadRtNt);
+        r.p[3] = __builtin_amdgcn_raw_buffer_load_b32(up_rsrc, lane_off, 24, kThLoadRtNt);
+    } else {
+        using GPtr8 = const __attribute__((address_space(1))) uint8_t*;
+        using GPtr32 = const __attribute__((address_space(1))) uint32_t*;
+        using GPtrU4 = const __attribute__((address_space(1))) uint4*;
+        GPtr8 unit = (GPtr8)u_base + lane_off;
+        const uint4 v0 = *reinterpret_cast<GPtrU4>(unit);
+        const uint4 v1 = *reinterpret_cast<GPtrU4>(unit + 16u);
+        r.d[0] = v0.x; r.d[1] = v0.y; r.d[2] = v0.z; r.d[3] = v0.w;
+        r.d[4] = v1.x; r.d[5] = v1.y; r.d[6] = v1.z; r.d[7] = v1.w;
+
+        GPtr32 up = reinterpret_cast<GPtr32>((GPtr8)up_base + lane_off);
+        r.p[0] = up[0];
+        r.p[1] = up[2];
+        r.p[2] = up[4];
+        r.p[3] = up[6];
+    }
     return r;
 }
 
@@ -6415,40 +6440,39 @@ __device__ __forceinline__ void ferrite_w69b_dn_4blk_body(
         uint8_t* const trw = u_lds.tr + wave * (16u * 128u);
 
         ferrite_f32v acc = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-        for (uint32_t kb = 0u; kb < nkb; ++kb) {
-            if constexpr (PREFETCH) {
-                if (kb + 1u < nkb) {
-                    const uint32_t rp = (rt % 16u == 0u) ? (rt + 15u) : (rt - 1u);
-                    ferrite_s_prefetch_const<8u>(w_units + (static_cast<uint64_t>(rt) * nkb + kb + 1u) * 1024ull);
-                    ferrite_s_prefetch_const<8u>(w_units + (static_cast<uint64_t>(rp) * nkb + kb + 1u) * 1024ull);
-                }
-            }
-            const float fb = (cf_exp != nullptr) ? ferrite_w65_ldg(cf_exp + kb) : 1.0f;
-            const float xsc_fb = fb * ferrite_w65_ldg(xs_c + kb);
-            const FerriteW65Raw cur = ferrite_w69b_fetch_unit(w_units, rt, kb, nkb, 16u, lane * 32u);
-            ferrite_w69b_decode_to_lds_swz<false>(cur, lane, trw);
-            __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-            __builtin_amdgcn_wave_barrier();
-            __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-            ferrite_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
-            #pragma unroll
-            for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                const ferrite_i2v a_frag = *reinterpret_cast<const ferrite_i2v*>(
-                    x_c + kb * 128u + ks * 16u + h * 8u);
-                const ferrite_i2v b_frag = *reinterpret_cast<const ferrite_i2v*>(
-                    trw + c * 128u + ferrite_w69b_swz_col(c, ks * 16u + h * 8u));
-                raw = ferrite_gx_i8_step(a_frag, b_frag, raw);
-            }
-            if (kb + 1u < nkb) {
+        if (nkb > 0u) {
+            FerriteW65Raw cur = ferrite_w69b_fetch_unit(w_units, rt, 0u, nkb, 16u, lane * 32u);
+            for (uint32_t kb = 0u; kb < nkb; ++kb) {
+                const float fb = (cf_exp != nullptr) ? ferrite_w65_ldg(cf_exp + kb) : 1.0f;
+                const float xsc_fb = fb * ferrite_w65_ldg(xs_c + kb);
+                ferrite_w69b_decode_to_lds_swz<false>(cur, lane, trw);
                 __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
                 __builtin_amdgcn_wave_barrier();
                 __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
-            }
-            #pragma unroll
-            for (uint32_t j = 0u; j < 8u; ++j) {
-                const uint32_t row_j = h * 8u + j;
-                const float sc_j = __shfl(xsc_fb, row_j, 32);
-                acc[j] = __builtin_fmaf(static_cast<float>(raw[j]), sc_j, acc[j]);
+                // Overlap next kb's TH_LOAD_RT_NT fetch with the 8 INT8 WMMAs.
+                if (kb + 1u < nkb) {
+                    cur = ferrite_w69b_fetch_unit(w_units, rt, kb + 1u, nkb, 16u, lane * 32u);
+                }
+                ferrite_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                    const ferrite_i2v a_frag = *reinterpret_cast<const ferrite_i2v*>(
+                        x_c + kb * 128u + ks * 16u + h * 8u);
+                    const ferrite_i2v b_frag = *reinterpret_cast<const ferrite_i2v*>(
+                        trw + c * 128u + ferrite_w69b_swz_col(c, ks * 16u + h * 8u));
+                    raw = ferrite_gx_i8_step(a_frag, b_frag, raw);
+                }
+                if (kb + 1u < nkb) {
+                    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+                    __builtin_amdgcn_wave_barrier();
+                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+                }
+                #pragma unroll
+                for (uint32_t j = 0u; j < 8u; ++j) {
+                    const uint32_t row_j = h * 8u + j;
+                    const float sc_j = __shfl(xsc_fb, row_j, 32);
+                    acc[j] = __builtin_fmaf(static_cast<float>(raw[j]), sc_j, acc[j]);
+                }
             }
         }
         const float rsq = ferrite_w65_ldg(rs_exp + row0 + c);
@@ -6699,27 +6723,26 @@ __device__ __forceinline__ void ferrite_w69b_gu_c12_body(
         ferrite_f32v acc_u = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
         const bool live_tile = (row_g < inter_dim);
 
-        if (live_tile) {
+        if (live_tile && kph < nkb) {
             uint8_t* const trw = u_lds.tr + wave * (16u * 128u);
+            FerriteW65Raw cur = ferrite_w69b_fetch_unit(w_units, rt_g, kph, nkb, 8u, lane * 32u);
             for (uint32_t kb = kph; kb < nkb; kb += 2u) {
-                if constexpr (PREFETCH) {
-                    if (kb + 2u < nkb) {
-                        const uint32_t rp_g = (rt_g % 8u == 0u) ? (rt_g + 7u) : (rt_g - 1u);
-                        ferrite_s_prefetch_const<8u>(w_units + (static_cast<uint64_t>(rt_g) * nkb + kb + 2u) * 1024ull);
-                        ferrite_s_prefetch_const<8u>(w_units + (static_cast<uint64_t>(rp_g) * nkb + kb + 2u) * 1024ull);
-                    }
-                }
                 const float fb = (cf_exp != nullptr) ? ferrite_w65_ldg(cf_exp + kb) : 1.0f;
                 const float xsc_fb = fb * ferrite_w65_ldg(xs_c + kb);
 
                 #pragma unroll 1
                 for (uint32_t plane = 0u; plane < 2u; ++plane) {
-                    const uint32_t rt = (plane == 0u) ? rt_g : rt_u;
-                    const FerriteW65Raw cur = ferrite_w69b_fetch_unit(w_units, rt, kb, nkb, 8u, lane * 32u);
                     ferrite_w69b_decode_to_lds_swz<true>(cur, lane, trw);
                     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
                     __builtin_amdgcn_wave_barrier();
                     __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+                    // Overlap next plane/kb TH_LOAD_RT_NT fetch with all 8 INT8 WMMAs.
+                    const bool has_nxt = (plane == 0u) || (kb + 2u < nkb);
+                    if (has_nxt) {
+                        const uint32_t nxt_rt = (plane == 0u) ? rt_u : rt_g;
+                        const uint32_t nxt_kb = (plane == 0u) ? kb : (kb + 2u);
+                        cur = ferrite_w69b_fetch_unit(w_units, nxt_rt, nxt_kb, nkb, 8u, lane * 32u);
+                    }
                     ferrite_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
                     #pragma unroll
                     for (uint32_t ks = 0u; ks < 8u; ++ks) {
@@ -6729,9 +6752,11 @@ __device__ __forceinline__ void ferrite_w69b_gu_c12_body(
                             trw + c * 128u + ferrite_w69b_swz_col(c, ks * 16u + h * 8u));
                         raw = ferrite_gx_i8_step(a_frag, b_frag, raw);
                     }
-                    __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
-                    __builtin_amdgcn_wave_barrier();
-                    __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+                    if (has_nxt) {
+                        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
+                        __builtin_amdgcn_wave_barrier();
+                        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront", "local");
+                    }
                     ferrite_f32v& acc = (plane == 0u) ? acc_g : acc_u;
                     #pragma unroll
                     for (uint32_t j = 0u; j < 8u; ++j) {
@@ -6974,7 +6999,7 @@ __device__ __forceinline__ void ferrite_w75_pk_dot_run(
                 ferrite_s_prefetch_const<8u>(w_units + (static_cast<uint64_t>(rt) * nkb + kn) * 1024ull);
             }
         }
-        const FerriteW65Raw cur = ferrite_w69b_fetch_unit(w_units, rt, kb, nkb, RUN_TILES, lane_u);
+        const FerriteW65Raw cur = ferrite_w69b_fetch_unit<false>(w_units, rt, kb, nkb, RUN_TILES, lane_u);
         uint32_t xc0;
         uint32_t xc1 = 0u;
         float s0;
@@ -7134,7 +7159,7 @@ __device__ __forceinline__ void ferrite_w75_pk_phase1(
                     #pragma unroll 1
                     for (uint32_t plane = 0u; plane < 2u; ++plane) {
                         const uint32_t rt = (plane == 0u) ? rt_g : rt_u;
-                        const FerriteW65Raw cur = ferrite_w69b_fetch_unit(w_units, rt, kb, nkb_gu, 8u, lane * 32u);
+                        const FerriteW65Raw cur = ferrite_w69b_fetch_unit<false>(w_units, rt, kb, nkb_gu, 8u, lane * 32u);
                         ferrite_w69b_decode_to_lds_swz<true>(cur, lane, trw);
                         __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
                         __builtin_amdgcn_wave_barrier();
@@ -7335,7 +7360,7 @@ __device__ __forceinline__ void ferrite_w75_pk_phase2(
                         }
                     }
                     const float xsc_fb = xs_c[kb];
-                    const FerriteW65Raw cur = ferrite_w69b_fetch_unit(w_units, rt, kb, nkb_dn, 16u, lane * 32u);
+                    const FerriteW65Raw cur = ferrite_w69b_fetch_unit<false>(w_units, rt, kb, nkb_dn, 16u, lane * 32u);
                     ferrite_w69b_decode_to_lds_swz<false>(cur, lane, trw);
                     __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront", "local");
                     __builtin_amdgcn_wave_barrier();
@@ -8397,6 +8422,155 @@ void ferrite_w83_moe_build_groups_m128_fast(
             grp_tok_ids[dst] = slot >> 3;
             grp_out_slots[dst] = slot;
             grp_weights[dst] = router_weights[slot];
+        }
+    }
+}
+
+// Wave 99 (Overnight E17D): 1024-thread (32-wave = 100% CU fill) BIT-EXACT
+// increasing-slot-order M=128 MoE group builder for wide prefill (`T >= 1024`).
+// Produces the EXACT bit-identical `(grp_exp_ids, grp_counts, grp_tok_ids,
+// grp_out_slots, grp_weights)` arrays as `ferrite_w83_moe_build_groups_m128_fast`
+// with 4x more hardware waves (32 vs 8), 4x shorter per-wave slices, and
+// overlapped `router_weights` prefetch during the ballot pass.
+// Launch geometry: grid = (1, 1, 1), block = (1024, 1, 1), LDS = 33,828 B.
+extern "C" __global__ __launch_bounds__(1024)
+void ferrite_w99_moe_build_groups_m128_atomic(
+    const int32_t* __restrict__ router_ids,
+    const float* __restrict__ router_weights,
+    uint32_t* __restrict__ grp_exp_ids,
+    uint32_t* __restrict__ grp_counts,
+    uint32_t* __restrict__ grp_tok_ids,
+    uint32_t* __restrict__ grp_out_slots,
+    float* __restrict__ grp_weights,
+    uint32_t n_tokens,
+    uint32_t max_groups
+) {
+    const uint32_t tid = threadIdx.x;   // 0..1023
+    const uint32_t lane = tid & 31u;    // 0..31
+    const uint32_t wave = tid >> 5;     // 0..31
+
+    __shared__ uint32_t s_wcnt[32u * 256u]; // 32 KiB wave-private counts/offsets
+    __shared__ uint32_t s_gbase[256u];      // 1 KiB
+    __shared__ uint32_t s_part[8u];         // 32 B
+    __shared__ uint32_t s_total;            // 4 B
+
+    #pragma unroll
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        s_wcnt[i * 1024u + tid] = 0u;
+    }
+    __syncthreads();
+
+    // Pass 1: 32-wave contiguous wave-private histogram over [seg_start, seg_end).
+    const uint32_t total_slots = n_tokens * 8u;
+    const uint32_t seg_len = (total_slots + 31u) >> 5;
+    const uint32_t seg_start = wave * seg_len;
+    const uint32_t seg_end = (seg_start + seg_len < total_slots) ? (seg_start + seg_len) : total_slots;
+    const uint32_t w_off = wave * 256u;
+
+    for (uint32_t slot = seg_start + lane; slot < seg_end; slot += 32u) {
+        const uint32_t e = static_cast<uint32_t>(router_ids[slot]);
+        if (e < 256u) {
+            atomicAdd(&s_wcnt[w_off + e], 1u);
+        }
+    }
+    __syncthreads();
+
+    // Pass 2: 256-thread exclusive inter-wave prefix sum + M=128 tile scan.
+    uint32_t cnt = 0u;
+    uint32_t ntiles = 0u;
+    uint32_t incl = 0u;
+    if (tid < 256u) {
+        #pragma unroll
+        for (uint32_t w = 0u; w < 32u; ++w) {
+            const uint32_t c = s_wcnt[w * 256u + tid];
+            s_wcnt[w * 256u + tid] = cnt;
+            cnt += c;
+        }
+        ntiles = (cnt + 127u) >> 7;
+        incl = ntiles;
+        #pragma unroll
+        for (uint32_t d = 1u; d < 32u; d <<= 1) {
+            const uint32_t o = __shfl_up(incl, d);
+            if (lane >= d) incl += o;
+        }
+        if (lane == 31u) {
+            s_part[wave] = incl;
+        }
+    }
+    __syncthreads();
+
+    if (tid < 256u) {
+        uint32_t wbase = 0u;
+        uint32_t total_groups = 0u;
+        #pragma unroll
+        for (uint32_t k = 0u; k < 8u; ++k) {
+            const uint32_t v = s_part[k];
+            if (k < wave) wbase += v;
+            total_groups += v;
+        }
+        const uint32_t g_base = wbase + incl - ntiles;
+        s_gbase[tid] = g_base;
+        if (tid == 0u) s_total = total_groups;
+        for (uint32_t t = 0u; t < ntiles; ++t) {
+            const uint32_t g = g_base + t;
+            if (g < max_groups) {
+                grp_exp_ids[g] = tid;
+                const uint32_t rem = cnt - t * 128u;
+                grp_counts[g] = (rem < 128u) ? rem : 128u;
+            }
+        }
+    }
+    __syncthreads();
+
+    const uint32_t total_groups = s_total;
+    for (uint32_t g = total_groups + tid; g < max_groups; g += 1024u) {
+        grp_exp_ids[g] = 0u;
+        grp_counts[g] = 0u;
+    }
+
+    // Pass 3: 32-wave strict increasing slot-order scatter (100% bit-identical to w83).
+    for (uint32_t base = seg_start; base < seg_end; base += 32u) {
+        const uint32_t slot = base + lane;
+        uint32_t e = 256u;
+        float w_val = 0.0f;
+        if (slot < seg_end) {
+            e = static_cast<uint32_t>(router_ids[slot]);
+            w_val = router_weights[slot];
+        }
+        const bool valid = (e < 256u);
+        bool active = valid;
+        uint32_t my_rank = 0u;
+        while (active) {
+            const uint32_t cur_exp = __builtin_amdgcn_readfirstlane(e);
+            const bool match = (e == cur_exp);
+            const uint32_t mask = __builtin_amdgcn_ballot_w32(match);
+            if (match) {
+                const uint32_t lane_mask = (lane == 0u) ? 0u : ((1u << lane) - 1u);
+                const uint32_t local_rank = __popc(mask & lane_mask);
+                const uint32_t count = __popc(mask);
+                const uint32_t first_lane = static_cast<uint32_t>(__builtin_ctz(mask));
+                uint32_t base_rank = 0u;
+                if (local_rank == 0u) {
+                    const uint32_t idx = w_off + cur_exp;
+                    base_rank = s_wcnt[idx];
+                    s_wcnt[idx] = base_rank + count;
+                }
+                base_rank = __builtin_amdgcn_readlane(base_rank, first_lane);
+                my_rank = base_rank + local_rank;
+                active = false;
+            }
+        }
+#if defined(__GFX12__)
+        asm volatile("s_wait_dscnt 0" ::: "memory");
+#endif
+        if (valid) {
+            const uint32_t g = s_gbase[e] + (my_rank >> 7);
+            if (g < max_groups) {
+                const uint32_t dst = (g << 7) + (my_rank & 127u);
+                grp_tok_ids[dst] = slot >> 3;
+                grp_out_slots[dst] = slot;
+                grp_weights[dst] = w_val;
+            }
         }
     }
 }

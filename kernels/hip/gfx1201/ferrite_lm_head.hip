@@ -1,5 +1,49 @@
 #include "ferrite_common.h"
 
+// RDNA4 (gfx1201) non-temporal streaming loads (`th:TH_LOAD_NT`): the 508 MiB
+// `output.weight` table has zero cross-step cache reuse, so streaming it with
+// `TH_LOAD_NT` prevents LM-head scans from evicting hot DFlash2 weights, GDN
+// states, and QSA KV pages out of R9700's 64 MiB MALL (Infinity Cache).
+typedef uint32_t ferrite_lm_u4v __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ uint4 ferrite_lm_load_nt_u4(const void* ptr) {
+    const ferrite_lm_u4v v = __builtin_nontemporal_load(
+        reinterpret_cast<const ferrite_lm_u4v*>(ptr));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+__device__ __forceinline__ __amdgpu_buffer_rsrc_t ferrite_lm_make_wave_rsrc(
+    const void* base, uint32_t size_bytes
+) {
+    const uint64_t addr_raw = reinterpret_cast<uint64_t>(base);
+    const uint64_t lo = static_cast<uint32_t>(
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr_raw)));
+    const uint64_t hi = static_cast<uint32_t>(
+        __builtin_amdgcn_readfirstlane(static_cast<uint32_t>(addr_raw >> 32)));
+    const uint32_t sz = static_cast<uint32_t>(
+        __builtin_amdgcn_readfirstlane(size_bytes));
+    return __builtin_amdgcn_make_buffer_rsrc(
+        reinterpret_cast<void*>((hi << 32) | lo), 0, sz, 0x31004000u);
+}
+
+__device__ __forceinline__ ferrite_w38_i2v ferrite_lm_load_rt_nt_i2v(
+    __amdgpu_buffer_rsrc_t rsrc, uint32_t voff
+) {
+    // RDNA4 (gfx1201) TH_LOAD_RT_NT (aux = 5): Regular Temporal in near L0/L1/L2
+    // caches (100% cache-line reuse across ks = 0..7), Non-Temporal in the 64 MiB
+    // MALL so the 508 MiB LM head never evicts hot DFlash2 weights or QSA KV.
+    const auto v = __builtin_amdgcn_raw_buffer_load_b64(rsrc, voff, 0, 5);
+    return {static_cast<int32_t>(v[0]), static_cast<int32_t>(v[1])};
+}
+
+__device__ __forceinline__ ferrite_w38_i2v ferrite_lm_load_nt_i2v(const void* ptr) {
+    return *reinterpret_cast<const ferrite_w38_i2v*>(ptr);
+}
+
+__device__ __forceinline__ uint16_t ferrite_lm_load_nt_u16(const uint16_t* ptr) {
+    return __builtin_nontemporal_load(ptr);
+}
+
 // Zero-spill LM head (248K vocab) for Qwen4-35B-A3B on gfx1201: unrotated i8 GEMV/GEMM with
 // per-workgroup partial argmax. Instead of copying the full logit row to the host per step, the
 // argmax runs on-card in two stages (per-workgroup partials, then a tiny host-side reduce), so
@@ -79,10 +123,10 @@ void ferrite_lm_head_i8_argmax(
         #pragma unroll 1
         for (uint32_t step = 0; step * 512u < hidden; ++step) {
             const uint32_t byte0 = step * 512u + lane * 16u;
-            const uint4 wv = *reinterpret_cast<const uint4*>(w_row + byte0);
+            const uint4 wv = ferrite_lm_load_nt_u4(w_row + byte0);
             const uint4 xv = *reinterpret_cast<const uint4*>(s_x + byte0);
             const uint32_t g = step * 4u + (lane >> 3);
-            const float comb = s_xs[g] * ferrite_bf16_to_f32(ws_row[g]);
+            const float comb = s_xs[g] * ferrite_bf16_to_f32(ferrite_lm_load_nt_u16(ws_row + g));
             int32_t iacc = 0;
             iacc = __builtin_amdgcn_sudot4(true, wv.x, true, xv.x, iacc, false);
             iacc = __builtin_amdgcn_sudot4(true, wv.y, true, xv.y, iacc, false);
@@ -180,9 +224,78 @@ void ferrite_lm_head_i8_argmax_batched_scalar(
     __syncthreads();
 
     // Each wave scores its 4 vocab rows; per row all 32 lanes stream
-    // w_i8[vocab_id, 0..hidden] ONCE in coalesced uint4 loads and fold the
-    // step's 4 sudot4 partials into EVERY staged token's accumulator
-    // (the single-token kernel's chain, replicated per token).
+    // w_i8[vocab_id, 0..hidden] ONCE via non-temporal uint4 loads (`TH_LOAD_NT`)
+    // and fold the step's 4 sudot4 partials into the staged tokens' accumulators.
+    // Specialize `t_cnt <= 4` (`T = 2..=4` adaptive spec decode) so we never
+    // waste 2x LDS reads, sudot4s, and wave reductions on inactive tokens 4..7.
+    if (t_cnt <= 4u) {
+        float best[4];
+        int32_t best_id[4];
+        #pragma unroll
+        for (uint32_t tt = 0u; tt < 4u; ++tt) {
+            best[tt] = -1e30f;
+            best_id[tt] = -1;
+        }
+        for (uint32_t r = 0; r < 4u; ++r) {
+            const uint32_t vocab_id = chunk * 32u + wave * 4u + r;
+            if (vocab_id >= vocab) break;
+            const int8_t* w_row = w_i8 + static_cast<uint64_t>(vocab_id) * hidden;
+            const uint16_t* ws_row = w_scales_bf16 + static_cast<uint64_t>(vocab_id) * groups;
+            float acc[4];
+            #pragma unroll
+            for (uint32_t tt = 0u; tt < 4u; ++tt) acc[tt] = 0.0f;
+            #pragma unroll 1
+            for (uint32_t step = 0; step * 512u < hidden; ++step) {
+                const uint32_t byte0 = step * 512u + lane * 16u;
+                const uint4 wv = ferrite_lm_load_nt_u4(w_row + byte0);
+                const uint32_t g = step * 4u + (lane >> 3);
+                const float wsc = ferrite_bf16_to_f32(ferrite_lm_load_nt_u16(ws_row + g));
+                #pragma unroll
+                for (uint32_t tt = 0u; tt < 4u; ++tt) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(s_x + tt * 2048 + byte0);
+                    int32_t iacc = 0;
+                    iacc = __builtin_amdgcn_sudot4(true, wv.x, true, xv.x, iacc, false);
+                    iacc = __builtin_amdgcn_sudot4(true, wv.y, true, xv.y, iacc, false);
+                    iacc = __builtin_amdgcn_sudot4(true, wv.z, true, xv.z, iacc, false);
+                    iacc = __builtin_amdgcn_sudot4(true, wv.w, true, xv.w, iacc, false);
+                    acc[tt] = fmaf(static_cast<float>(iacc), s_xs[tt * 32 + g] * wsc, acc[tt]);
+                }
+            }
+            #pragma unroll
+            for (uint32_t tt = 0u; tt < 4u; ++tt) {
+                const float score = wave32_reduce_sum(acc[tt]);
+                if (score > best[tt]) {
+                    best[tt] = score;
+                    best_id[tt] = static_cast<int32_t>(vocab_id);
+                }
+            }
+        }
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t tt = 0u; tt < 4u; ++tt) {
+                s_best_val[wave * 8u + tt] = best[tt];
+                s_best_id[wave * 8u + tt] = best_id[tt];
+            }
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            for (uint32_t tt = 0u; tt < t_cnt; ++tt) {
+                float gmax = -1e30f;
+                int32_t gid = -1;
+                for (uint32_t w = 0; w < n_waves; ++w) {
+                    if (s_best_val[w * 8u + tt] > gmax) {
+                        gmax = s_best_val[w * 8u + tt];
+                        gid = s_best_id[w * 8u + tt];
+                    }
+                }
+                const uint64_t p = (static_cast<uint64_t>(t0) + tt) * n_chunks + chunk;
+                partial_max_logit[p] = gmax;
+                partial_argmax_id[p] = gid;
+            }
+        }
+        return;
+    }
+
     float best[8];
     int32_t best_id[8];
     #pragma unroll
@@ -202,9 +315,9 @@ void ferrite_lm_head_i8_argmax_batched_scalar(
         #pragma unroll 1
         for (uint32_t step = 0; step * 512u < hidden; ++step) {
             const uint32_t byte0 = step * 512u + lane * 16u;
-            const uint4 wv = *reinterpret_cast<const uint4*>(w_row + byte0);
+            const uint4 wv = ferrite_lm_load_nt_u4(w_row + byte0);
             const uint32_t g = step * 4u + (lane >> 3);
-            const float wsc = ferrite_bf16_to_f32(ws_row[g]);
+            const float wsc = ferrite_bf16_to_f32(ferrite_lm_load_nt_u16(ws_row + g));
             #pragma unroll
             for (uint32_t tt = 0u; tt < 8u; ++tt) {
                 const uint4 xv = *reinterpret_cast<const uint4*>(s_x + tt * 2048 + byte0);
@@ -377,7 +490,7 @@ __device__ __forceinline__ void ferrite_w45_lm_head_body(
         // clamp; their logits lose the argmax below).
         for (uint32_t i = tid; i < 128u; i += blockDim.x) {
             const uint32_t rs_i = min(row_block + i, vocab - 1u);
-            s_ws[i] = w_scales_bf16[static_cast<uint64_t>(rs_i) * groups + g];
+            s_ws[i] = ferrite_lm_load_nt_u16(w_scales_bf16 + static_cast<uint64_t>(rs_i) * groups + g);
         }
         // Wave 45A WSTAGE: the block's 128-row x 128-K weight tile into
         // LDS — 1024 coalesced uint4 tasks (row = task >> 3, quarter =
@@ -389,7 +502,7 @@ __device__ __forceinline__ void ferrite_w45_lm_head_body(
                 const uint32_t rs_w = min(row_block + r_i, vocab - 1u);
                 const int8_t* src = w_i8 + static_cast<uint64_t>(rs_w) * hidden + k0 + q * 16u;
                 *reinterpret_cast<uint4*>(s_w + r_i * 144u + q * 16u) =
-                    *reinterpret_cast<const uint4*>(src);
+                    ferrite_lm_load_nt_u4(src);
             }
         }
         __syncthreads();
@@ -403,8 +516,7 @@ __device__ __forceinline__ void ferrite_w45_lm_head_body(
             const ferrite_w38_i2v af = WSTAGE
                 ? *reinterpret_cast<const ferrite_w38_i2v*>(
                       s_w + (wave * 16u + c) * 144u + ks * 16u + h * 8u)
-                : *reinterpret_cast<const ferrite_w38_i2v*>(
-                      w_row + k0 + ks * 16u + h * 8u);
+                : ferrite_lm_load_nt_i2v(w_row + k0 + ks * 16u + h * 8u);
             const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(
                 s_x + c * 136u + ks * 16u + h * 8u);
             raw = ferrite_w38_i8_step(af, bf, raw);
@@ -547,7 +659,7 @@ __device__ __forceinline__ void ferrite_w61c_lm_head_wmma_body(FERRITE_W45_LM_HE
     __shared__ int32_t s_wi[8u * NT];
 
     const uint32_t tid = threadIdx.x;
-    const uint32_t wave = tid >> 5u;
+    const uint32_t wave = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(tid >> 5u));
     const uint32_t lane = tid & 31u;
     const uint32_t c = lane & 15u;
     const uint32_t h = lane >> 4u;
@@ -559,8 +671,13 @@ __device__ __forceinline__ void ferrite_w61c_lm_head_wmma_body(FERRITE_W45_LM_HE
     const uint32_t row_base = row_block + wave * 16u;
     const uint32_t stride = (vocab + 31u) / 32u;
 
-    const uint32_t row_c = min(row_base + c, vocab - 1u);
-    const int8_t* w_row = w_i8 + static_cast<uint64_t>(row_c) * hidden;
+    const uint32_t row_base_clamped = min(row_base, vocab - 1u);
+    const uint32_t n_wave_rows = (row_base < vocab) ? min(16u, vocab - row_base) : 1u;
+    const uint32_t local_row = min(c, n_wave_rows - 1u);
+    const int8_t* w_wave_base = w_i8 + static_cast<uint64_t>(row_base_clamped) * hidden;
+    const __amdgpu_buffer_rsrc_t w_rsrc =
+        ferrite_lm_make_wave_rsrc(w_wave_base, n_wave_rows * hidden);
+    const uint32_t w_voff0 = local_row * hidden + h * 8u;
 
     float acc[8];
     #pragma unroll
@@ -575,7 +692,7 @@ __device__ __forceinline__ void ferrite_w61c_lm_head_wmma_body(FERRITE_W45_LM_HE
         const uint32_t g0_ws = (tid & 1u) * 8u;
         const uint32_t rs_i = min(row_block + r_i, vocab - 1u);
         *reinterpret_cast<uint4*>(s_ws + r_i * 16u + g0_ws) =
-            *reinterpret_cast<const uint4*>(w_scales_bf16 + static_cast<uint64_t>(rs_i) * 16u + g0_ws);
+            ferrite_lm_load_nt_u4(w_scales_bf16 + static_cast<uint64_t>(rs_i) * 16u + g0_ws);
 
         if (t_cnt <= 8u) {
             const uint32_t n_vec = t_cnt << 7u;
@@ -596,8 +713,8 @@ __device__ __forceinline__ void ferrite_w61c_lm_head_wmma_body(FERRITE_W45_LM_HE
                 ferrite_w38_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
                 #pragma unroll 8
                 for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                    const ferrite_w38_i2v af = *reinterpret_cast<const ferrite_w38_i2v*>(
-                        w_row + k0 + ks * 16u + h * 8u);
+                    const ferrite_w38_i2v af = ferrite_lm_load_rt_nt_i2v(
+                        w_rsrc, w_voff0 + k0 + ks * 16u);
                     const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(
                         sx_g + ks * 16u + h * 8u);
                     raw = ferrite_w38_i8_step(af, bf, raw);
@@ -632,8 +749,8 @@ __device__ __forceinline__ void ferrite_w61c_lm_head_wmma_body(FERRITE_W45_LM_HE
                     ferrite_w38_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
                     #pragma unroll 8
                     for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                        const ferrite_w38_i2v af = *reinterpret_cast<const ferrite_w38_i2v*>(
-                            w_row + k0 + ks * 16u + h * 8u);
+                        const ferrite_w38_i2v af = ferrite_lm_load_rt_nt_i2v(
+                            w_rsrc, w_voff0 + k0 + ks * 16u);
                         const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(
                             sx_g + ks * 16u + h * 8u);
                         raw = ferrite_w38_i8_step(af, bf, raw);
@@ -667,14 +784,14 @@ __device__ __forceinline__ void ferrite_w61c_lm_head_wmma_body(FERRITE_W45_LM_HE
             }
             for (uint32_t i = tid; i < 128u; i += 256u) {
                 const uint32_t rs_i = min(row_block + i, vocab - 1u);
-                s_ws[i] = w_scales_bf16[static_cast<uint64_t>(rs_i) * groups + g];
+                s_ws[i] = ferrite_lm_load_nt_u16(w_scales_bf16 + static_cast<uint64_t>(rs_i) * groups + g);
             }
             __syncthreads();
             ferrite_w38_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll 8
             for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                const ferrite_w38_i2v af = *reinterpret_cast<const ferrite_w38_i2v*>(
-                    w_row + k0 + ks * 16u + h * 8u);
+                const ferrite_w38_i2v af = ferrite_lm_load_rt_nt_i2v(
+                    w_rsrc, w_voff0 + k0 + ks * 16u);
                 const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(
                     s_x + c * 136u + ks * 16u + h * 8u);
                 raw = ferrite_w38_i8_step(af, bf, raw);
@@ -745,9 +862,180 @@ void ferrite_lm_head_i8_argmax_batched(FERRITE_W45_LM_HEAD_ARGS) {
 // ABI and the same [T, vocab/32] partial-plane contract -> the partial
 // logits and ids are bit-exact vs the manifest kernel per token. The
 // routed T > 16 entry (the w55a_probe A/B decides).
+// Wave 61C Dual-M-Tile (T_TILE = 32) LM head body for hidden == 2048:
+// Combines Wave 55A's single weight pass across two 16-token WMMA M-tiles with
+// Wave 61C's 4-group K-chunking (8 barriers instead of 32), coalesced uint4
+// w_scales pre-staging, and RDNA4 TH_LOAD_RT_NT (aux = 5) MALL bypass.
+__device__ __forceinline__ void ferrite_w61c_lm_head_wmma_t32_body(FERRITE_W45_LM_HEAD_ARGS) {
+    if (hidden != 2048u) {
+        ferrite_w45_lm_head_body<8u, false, true>(x_i8, x_scales, w_i8, w_scales_bf16,
+            partial_max_logit, partial_argmax_id, hidden, vocab, t_total);
+        return;
+    }
+
+    constexpr uint32_t NT = 32u;
+    constexpr uint32_t SLOTS = 128u; // 4 groups * 32 tokens = 128 rows (exact 17,408 B)
+    __shared__ __align__(16) int8_t s_x[SLOTS * 136u];
+    __shared__ float s_xsc[NT * 16u];
+    __shared__ __align__(16) uint16_t s_ws[128u * 16u];
+    __shared__ float s_wv[8u * NT];
+    __shared__ int32_t s_wi[8u * NT];
+
+    const uint32_t tid = threadIdx.x;
+    const uint32_t wave = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(tid >> 5u));
+    const uint32_t lane = tid & 31u;
+    const uint32_t c = lane & 15u;
+    const uint32_t h = lane >> 4u;
+
+    const uint32_t t0 = ferrite_block_y() * NT;
+    const uint32_t t_cnt = min(NT, t_total - t0);
+    const uint32_t row_block = blockIdx.x * 128u;
+    const uint32_t row_base = row_block + wave * 16u;
+    const uint32_t stride = (vocab + 31u) / 32u;
+
+    const uint32_t row_base_clamped = min(row_base, vocab - 1u);
+    const uint32_t n_wave_rows = (row_base < vocab) ? min(16u, vocab - row_base) : 1u;
+    const uint32_t local_row = min(c, n_wave_rows - 1u);
+    const int8_t* w_wave_base = w_i8 + static_cast<uint64_t>(row_base_clamped) * 2048u;
+    const __amdgpu_buffer_rsrc_t w_rsrc =
+        ferrite_lm_make_wave_rsrc(w_wave_base, n_wave_rows * 2048u);
+    const uint32_t w_voff0 = local_row * 2048u + h * 8u;
+
+    float acc[8];
+    float acc2[8];
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        acc[j] = 0.0f;
+        acc2[j] = 0.0f;
+    }
+
+    // Pre-stage all 32 x 16 activation scales + all 128 x 16 bf16 weight scales once.
+    #pragma unroll
+    for (uint32_t pass = 0u; pass < 2u; ++pass) {
+        const uint32_t idx = tid + pass * 256u;
+        const uint32_t st = idx >> 4u;
+        const uint32_t sg = idx & 15u;
+        const uint32_t stok = min(st, t_cnt - 1u);
+        s_xsc[idx] = x_scales[(static_cast<uint64_t>(t0) + stok) * 16u + sg];
+    }
+    const uint32_t r_i = tid >> 1u;
+    const uint32_t g0_ws = (tid & 1u) * 8u;
+    const uint32_t rs_i = min(row_block + r_i, vocab - 1u);
+    *reinterpret_cast<uint4*>(s_ws + r_i * 16u + g0_ws) =
+        ferrite_lm_load_nt_u4(w_scales_bf16 + static_cast<uint64_t>(rs_i) * 16u + g0_ws);
+
+    // 4 K-chunk rounds (g_base = 0, 4, 8, 12): 8 barriers total instead of 32.
+    #pragma unroll 1
+    for (uint32_t g_base = 0u; g_base < 16u; g_base += 4u) {
+        for (uint32_t i = tid; i < NT * 32u; i += 256u) {
+            const uint32_t srow = i >> 5u;
+            const uint32_t gl = (i >> 3u) & 3u;
+            const uint32_t col = (i & 7u) * 16u;
+            const uint32_t smk = min(srow, t_cnt - 1u);
+            *reinterpret_cast<uint4*>(s_x + (gl * NT + srow) * 136u + col) =
+                *reinterpret_cast<const uint4*>(
+                    x_i8 + (static_cast<uint64_t>(t0) + smk) * 2048u
+                    + (g_base + gl) * 128u + col);
+        }
+        __syncthreads();
+        #pragma unroll 1
+        for (uint32_t gl = 0u; gl < 4u; ++gl) {
+            const uint32_t g = g_base + gl;
+            const uint32_t k0 = g * 128u;
+            const int8_t* sx_g0 = s_x + (gl * NT + c) * 136u;
+            const int8_t* sx_g1 = s_x + (gl * NT + 16u + c) * 136u;
+            ferrite_w38_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
+            ferrite_w38_i8v raw2 = {0, 0, 0, 0, 0, 0, 0, 0};
+            #pragma unroll 8
+            for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                const ferrite_w38_i2v af = ferrite_lm_load_rt_nt_i2v(
+                    w_rsrc, w_voff0 + k0 + ks * 16u);
+                const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(
+                    sx_g0 + ks * 16u + h * 8u);
+                const ferrite_w38_i2v bf2 = *reinterpret_cast<const ferrite_w38_i2v*>(
+                    sx_g1 + ks * 16u + h * 8u);
+                raw = ferrite_w38_i8_step(af, bf, raw);
+                raw2 = ferrite_w38_i8_step(af, bf2, raw2);
+            }
+            const float xsc = s_xsc[c * 16u + g];
+            const float xsc2 = s_xsc[(16u + c) * 16u + g];
+            const uint16_t* ws_row = s_ws + (wave * 16u) * 16u;
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const float wsc = ferrite_bf16_to_f32(ws_row[(h * 8u + j) * 16u + g]);
+                acc[j] = fmaf(static_cast<float>(raw[j]), wsc * xsc, acc[j]);
+                acc2[j] = fmaf(static_cast<float>(raw2[j]), wsc * xsc2, acc2[j]);
+            }
+        }
+        __syncthreads();
+    }
+
+    float bv = -1e30f;
+    int32_t bi = -1;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t row = row_base + h * 8u + j;
+        if (row < vocab && acc[j] > bv) {
+            bv = acc[j];
+            bi = static_cast<int32_t>(row);
+        }
+    }
+    const float pv = __shfl_xor(bv, 16, 32);
+    const float pf = __shfl_xor(static_cast<float>(bi), 16, 32);
+    if (pv > bv || (pv == bv && pf < static_cast<float>(bi))) {
+        bv = pv;
+        bi = static_cast<int32_t>(pf);
+    }
+    if (h == 0u) {
+        s_wv[wave * NT + c] = bv;
+        s_wi[wave * NT + c] = bi;
+    }
+
+    float bv2 = -1e30f;
+    int32_t bi2 = -1;
+    #pragma unroll
+    for (uint32_t j = 0u; j < 8u; ++j) {
+        const uint32_t row = row_base + h * 8u + j;
+        if (row < vocab && acc2[j] > bv2) {
+            bv2 = acc2[j];
+            bi2 = static_cast<int32_t>(row);
+        }
+    }
+    const float pv2 = __shfl_xor(bv2, 16, 32);
+    const float pf2 = __shfl_xor(static_cast<float>(bi2), 16, 32);
+    if (pv2 > bv2 || (pv2 == bv2 && pf2 < static_cast<float>(bi2))) {
+        bv2 = pv2;
+        bi2 = static_cast<int32_t>(pf2);
+    }
+    if (h == 0u) {
+        s_wv[wave * NT + 16u + c] = bv2;
+        s_wi[wave * NT + 16u + c] = bi2;
+    }
+    __syncthreads();
+
+    if (tid < 4u * NT) {
+        const uint32_t k = tid >> 5u;
+        const uint32_t ct = tid & (NT - 1u);
+        float v0 = s_wv[(2u * k) * NT + ct];
+        int32_t i0 = s_wi[(2u * k) * NT + ct];
+        const float v1 = s_wv[(2u * k + 1u) * NT + ct];
+        int32_t i1 = s_wi[(2u * k + 1u) * NT + ct];
+        if (v1 > v0) {
+            v0 = v1;
+            i0 = i1;
+        }
+        const uint32_t chunk_id = blockIdx.x * 4u + k;
+        if (chunk_id < stride && t0 + ct < t_total) {
+            const uint64_t p = (static_cast<uint64_t>(t0) + ct) * stride + chunk_id;
+            partial_max_logit[p] = v0;
+            partial_argmax_id[p] = i0;
+        }
+    }
+}
+
 extern "C" __global__ __launch_bounds__(256)
 void ferrite_lm_head_i8_argmax_batched_t32(FERRITE_W45_LM_HEAD_ARGS) {
-    ferrite_w45_lm_head_body<8u, false, true>(x_i8, x_scales, w_i8, w_scales_bf16,
+    ferrite_w61c_lm_head_wmma_t32_body(x_i8, x_scales, w_i8, w_scales_bf16,
         partial_max_logit, partial_argmax_id, hidden, vocab, t_total);
 }
 // the weight rows are packed u4 nibbles + fp8_e4m3 group scales (one per 64 K). Halves the
@@ -1202,7 +1490,7 @@ void ferrite_lm_head_i8p_screen(
 
     const uint32_t chunk = blockIdx.x;
     const uint32_t tid = threadIdx.x;
-    const uint32_t wave = tid >> 5u;
+    const uint32_t wave = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(tid >> 5u));
     const uint32_t lane = tid & 31u;
     const uint32_t groups = hidden / 128u;
     const uint32_t n_chunks = (vocab + 31u) / 32u;
@@ -1393,7 +1681,7 @@ void ferrite_lm_head_i8p_exact(
 
     const uint32_t chunk = blockIdx.x;
     const uint32_t tid = threadIdx.x;
-    const uint32_t wave = tid >> 5u;
+    const uint32_t wave = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(tid >> 5u));
     const uint32_t lane = tid & 31u;
     const uint32_t n_waves = blockDim.x >> 5u;
     const uint32_t n_chunks = (vocab + 31u) / 32u;
@@ -1573,7 +1861,7 @@ void ferrite_w87_lm_head_reduce_argmax(
     if (t >= t_total) return;
 
     const uint32_t tid = threadIdx.x;
-    const uint32_t wave = tid >> 5u;
+    const uint32_t wave = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(tid >> 5u));
     const uint32_t lane = tid & 31u;
 
     const uint64_t row_off = static_cast<uint64_t>(t) * n_chunks;
@@ -1754,7 +2042,7 @@ void ferrite_w88_lm_head_reduce_topk64(
     if (t >= batch_t) return;
 
     const uint32_t tid = threadIdx.x;
-    const uint32_t wave = tid >> 5u;
+    const uint32_t wave = static_cast<uint32_t>(__builtin_amdgcn_readfirstlane(tid >> 5u));
     const uint32_t lane = tid & 31u;
 
     const uint64_t row_off = static_cast<uint64_t>(t) * n_chunks;

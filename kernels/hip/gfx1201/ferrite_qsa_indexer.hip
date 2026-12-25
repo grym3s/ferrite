@@ -3164,7 +3164,7 @@ void ferrite_w97_qsa_index_bkey_update_paged_bf16(
 
 // Paged register-Q BF16 WMMA page scorer supporting C=1..=4 via grid.z = C.
 // Grid: (gx, ceil(tok_per_seq / 16), C), Block: 128 (4 Wave32s).
-extern "C" __global__ __launch_bounds__(128)
+extern "C" __global__ __launch_bounds__(128) __attribute__((amdgpu_waves_per_eu(8)))
 void ferrite_w97_qsa_score_pages_paged_bf16_wmma(
     const uint16_t* __restrict__ q_bf16,      // [C * tok_per_seq, 4, 128]
     const uint16_t* __restrict__ blk_k_bf16,  // [pool_pages, 128]

@@ -65,18 +65,16 @@ pub struct RtQsaBvh8DeviceLayer {
 }
 
 impl RtQsaBvh8DeviceLayer {
-    /// Fit 3-D (or 6-D dual-orthogonal) subspace, build 128-byte GFX12 BVH8 tree(s)
-    /// from BF16 block keys, and upload planes to R9700 VRAM.
-    pub fn build_and_upload(
-        rt: &Arc<HipRuntime>,
-        stream: &HipStreamGuard,
+    /// Build host BVH8 index(es) (CPU-only, safe to parallelize across layers).
+    pub fn build_host_indices(
         blk_k_bf16: &[u16],
         n_pages: usize,
         box_radius: f32,
-    ) -> Result<Self, EngineError> {
+        use_6d: bool,
+    ) -> Result<(RtQsaBvh8Index, Option<RtQsaBvh8Index>), EngineError> {
         if n_pages == 0 || blk_k_bf16.len() < n_pages * 128 {
             return Err(EngineError::Backend(format!(
-                "RtQsaBvh8DeviceLayer::build_and_upload invalid geometry n_pages={n_pages} len={}",
+                "RtQsaBvh8DeviceLayer::build_host_indices invalid geometry n_pages={n_pages} len={}",
                 blk_k_bf16.len()
             )));
         }
@@ -84,18 +82,33 @@ impl RtQsaBvh8DeviceLayer {
         // more pages would silently truncate inside the device traversal.
         if n_pages > 163_840 {
             return Err(EngineError::Backend(format!(
-                "RtQsaBvh8DeviceLayer::build_and_upload n_pages={n_pages} exceeds kernel page mask (163840)"
+                "RtQsaBvh8DeviceLayer::build_host_indices n_pages={n_pages} exceeds kernel page mask (163840)"
             )));
         }
         if !box_radius.is_finite() {
             return Err(EngineError::Backend(format!(
-                "RtQsaBvh8DeviceLayer::build_and_upload box_radius={box_radius} is not finite"
+                "RtQsaBvh8DeviceLayer::build_host_indices box_radius={box_radius} is not finite"
             )));
         }
-        let use_6d = rt_qsa_bvh8_6d_enabled_from_env();
         let (proj3_a, proj3_b) = RtQsaBvh8Index::fit_proj6_from_bf16(blk_k_bf16, n_pages);
         let idx_a = RtQsaBvh8Index::build_from_bf16_keys(blk_k_bf16, n_pages, proj3_a, box_radius);
+        let idx_b = if use_6d {
+            Some(RtQsaBvh8Index::build_from_bf16_keys(blk_k_bf16, n_pages, proj3_b, box_radius))
+        } else {
+            None
+        };
+        Ok((idx_a, idx_b))
+    }
 
+    /// Upload pre-built host BVH8 index(es) to VRAM asynchronously (caller must
+    /// call `stream.synchronize()` before dropping the host indices or launching).
+    pub fn upload_prebuilt_async(
+        rt: &Arc<HipRuntime>,
+        stream: &HipStreamGuard,
+        idx_a: &RtQsaBvh8Index,
+        idx_b: Option<&RtQsaBvh8Index>,
+        box_radius: f32,
+    ) -> Result<Self, EngineError> {
         let d_bvh = alloc_vram_guarded(rt, idx_a.bvh_bytes())?;
         let d_l2p = alloc_vram_guarded(rt, idx_a.leaf_to_page.len() * 4)?;
         let d_proj3 = alloc_vram_guarded(rt, idx_a.proj3_f32.len() * 4)?;
@@ -107,22 +120,20 @@ impl RtQsaBvh8DeviceLayer {
         rt.memcpy_htod_async(d_proj3.ptr(), idx_a.proj3_f32.as_ptr().cast(), idx_a.proj3_f32.len() * 4, stream.handle())
             .map_err(EngineError::Hal)?;
 
-        let (d_bvh_b, d_l2p_b, d_proj3_b, extra_nodes) = if use_6d {
-            let idx_b = RtQsaBvh8Index::build_from_bf16_keys(blk_k_bf16, n_pages, proj3_b, box_radius);
-            let bb = alloc_vram_guarded(rt, idx_b.bvh_bytes())?;
-            let lb = alloc_vram_guarded(rt, idx_b.leaf_to_page.len() * 4)?;
-            let pb = alloc_vram_guarded(rt, idx_b.proj3_f32.len() * 4)?;
-            rt.memcpy_htod_async(bb.ptr(), idx_b.nodes.as_ptr().cast(), idx_b.bvh_bytes(), stream.handle())
+        let (d_bvh_b, d_l2p_b, d_proj3_b, extra_nodes) = if let Some(ib) = idx_b {
+            let bb = alloc_vram_guarded(rt, ib.bvh_bytes())?;
+            let lb = alloc_vram_guarded(rt, ib.leaf_to_page.len() * 4)?;
+            let pb = alloc_vram_guarded(rt, ib.proj3_f32.len() * 4)?;
+            rt.memcpy_htod_async(bb.ptr(), ib.nodes.as_ptr().cast(), ib.bvh_bytes(), stream.handle())
                 .map_err(EngineError::Hal)?;
-            rt.memcpy_htod_async(lb.ptr(), idx_b.leaf_to_page.as_ptr().cast(), idx_b.leaf_to_page.len() * 4, stream.handle())
+            rt.memcpy_htod_async(lb.ptr(), ib.leaf_to_page.as_ptr().cast(), ib.leaf_to_page.len() * 4, stream.handle())
                 .map_err(EngineError::Hal)?;
-            rt.memcpy_htod_async(pb.ptr(), idx_b.proj3_f32.as_ptr().cast(), idx_b.proj3_f32.len() * 4, stream.handle())
+            rt.memcpy_htod_async(pb.ptr(), ib.proj3_f32.as_ptr().cast(), ib.proj3_f32.len() * 4, stream.handle())
                 .map_err(EngineError::Hal)?;
-            (Some(bb), Some(lb), Some(pb), idx_b.nodes.len())
+            (Some(bb), Some(lb), Some(pb), ib.nodes.len())
         } else {
             (None, None, None, 0)
         };
-        stream.synchronize().map_err(EngineError::Hal)?;
 
         Ok(Self {
             d_bvh,
@@ -131,10 +142,26 @@ impl RtQsaBvh8DeviceLayer {
             d_bvh_b,
             d_l2p_b,
             d_proj3_b,
-            n_indexed_pages: n_pages as u32,
+            n_indexed_pages: idx_a.n_pages as u32,
             box_radius,
             node_count: idx_a.nodes.len() + extra_nodes,
         })
+    }
+
+    /// Fit 3-D (or 6-D dual-orthogonal) subspace, build 128-byte GFX12 BVH8 tree(s)
+    /// from BF16 block keys, and upload planes to R9700 VRAM.
+    pub fn build_and_upload(
+        rt: &Arc<HipRuntime>,
+        stream: &HipStreamGuard,
+        blk_k_bf16: &[u16],
+        n_pages: usize,
+        box_radius: f32,
+    ) -> Result<Self, EngineError> {
+        let use_6d = rt_qsa_bvh8_6d_enabled_from_env();
+        let (idx_a, idx_b) = Self::build_host_indices(blk_k_bf16, n_pages, box_radius, use_6d)?;
+        let layer = Self::upload_prebuilt_async(rt, stream, &idx_a, idx_b.as_ref(), box_radius)?;
+        stream.synchronize().map_err(EngineError::Hal)?;
+        Ok(layer)
     }
 
     pub fn bvh_ptr(&self) -> u64 {

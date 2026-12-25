@@ -1,5 +1,21 @@
 #include "ferrite_common.h"
 
+// RDNA4 (gfx1201) non-temporal streaming helpers (`TH_LOAD_NT`) for coalesced
+// 512-byte/wave dense trunk weight loads (`1.22 GiB/step` across 40 layers):
+// zero cross-iteration/cross-CTA reuse -> bypass MALL so hot DFlash2 weights
+// and selected QSA KV pages stay resident in the 64 MiB Infinity Cache.
+typedef uint32_t ferrite_dense_u4v __attribute__((ext_vector_type(4)));
+
+__device__ __forceinline__ uint4 ferrite_dense_load_nt_u4(const void* ptr) {
+    const ferrite_dense_u4v v = __builtin_nontemporal_load(
+        reinterpret_cast<const ferrite_dense_u4v*>(ptr));
+    return make_uint4(v[0], v[1], v[2], v[3]);
+}
+
+__device__ __forceinline__ uint16_t ferrite_dense_load_nt_u16(const uint16_t* ptr) {
+    return __builtin_nontemporal_load(ptr);
+}
+
 // Wave 10 Slice A — zero-spill dense trunk kernels for the Qwen4-35B-A3B
 // projections that are NOT routed experts. Live `.rad` census
 // (qwen4-35b-a3b-uncensored-iq4r-v4-df2.rad): every dense trunk projection
@@ -5727,7 +5743,7 @@ void ferrite_w83_dense_i8_proj_f32_t128(
         x_i8, x_scales, w_i8, w_scales_bf16, out_f32, k_dim, out_dim, t_total);
 }
 
-extern "C" __global__ __launch_bounds__(256)
+extern "C" __global__ __launch_bounds__(256) __attribute__((amdgpu_waves_per_eu(8)))
 void ferrite_w83_dense_i8_rowscale_bf16_t128(
     const int8_t* __restrict__ x_i8,            // [T, k_dim]
     const float* __restrict__ x_scales,         // [T, k_dim / 128]
@@ -6414,15 +6430,16 @@ __device__ __forceinline__ void ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
     uint32_t out_dim,
     uint32_t t_total,
     uint32_t row_block_idx,
-    uint32_t tok_block_idx
+    uint32_t tok_block_idx,
+    bool dual_t32
 ) {
-    constexpr uint32_t kPitch = 1032u; // 1024 + 8 B -> zero ds_read_b64 bank conflicts across c=0..15
+    constexpr uint32_t kPitch = 1024u;   // 16 x 1024 B = 16 KiB; 8-B XOR swizzle -> zero ds_read_b64 conflicts, <= 32 KiB LDS (4 CTAs/WGP)
+    constexpr uint32_t kPitch32 = 520u;  // 512 + 8 B -> single-weight-pass dual-M-tile (T=17..32)
 
     const uint32_t row_base = row_block_idx * 16u;
-    const uint32_t t0 = tok_block_idx * 16u;
+    const uint32_t t0 = dual_t32 ? 0u : (tok_block_idx * 16u);
     if (row_base >= out_dim || t0 >= t_total || k_dim == 0u) return;
 
-    const uint32_t t_cnt = min(16u, t_total - t0);
     const uint32_t groups = k_dim >> 7u;
     if (groups == 0u) return;
 
@@ -6430,10 +6447,15 @@ __device__ __forceinline__ void ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
         struct {
             __align__(16) int8_t s_w[16u * kPitch];
             __align__(16) int8_t s_x[16u * kPitch];
-            __align__(16) float s_xsc[8u][16u];
-            __align__(16) uint16_t s_ws[8u][16u];
         } st;
+        struct {
+            __align__(16) int8_t s_w[16u * kPitch32];
+            __align__(16) int8_t s_x[32u * kPitch32];
+            __align__(16) float s_xsc[4u][32u];
+            __align__(16) uint16_t s_ws[4u][16u];
+        } st32;
         float s_part[8u][16u][17u];
+        float s_part32[2u][4u][16u][17u];
     };
     __shared__ W90Smem smem;
 
@@ -6448,17 +6470,158 @@ __device__ __forceinline__ void ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
     const int8_t* const w_ptr0 = w_i8 + static_cast<uint64_t>(r0) * k_dim + lane * 16u;
     const int8_t* const w_ptr1 = w_i8 + static_cast<uint64_t>(r1) * k_dim + lane * 16u;
 
+    // Single-weight-pass dual-M-tile path for T = 17..32 (`gridDim == 1`):
+    // 4 K-groups (512 K/chunk) x 2 M-halves (waves 0..3 -> toks 0..15,
+    // waves 4..7 -> toks 16..31). Reads w_i8 ONCE with TH_LOAD_NT instead of
+    // streaming 2x weight DRAM traffic across grid.y = 2.
+    if (dual_t32) {
+        const uint32_t k_grp = wave & 3u;
+        const uint32_t m_half = wave >> 2u;
+        const bool x2_live = (16u + wave < t_total);
+        const bool x3_live = (24u + wave < t_total);
+        const int8_t* const x_ptr0 = x_i8 + static_cast<uint64_t>(wave) * k_dim + lane * 16u;
+        const int8_t* const x_ptr1 = x_i8 + static_cast<uint64_t>(8u + wave) * k_dim + lane * 16u;
+        const int8_t* const x_ptr2 = x_i8 + static_cast<uint64_t>(min(16u + wave, t_total - 1u)) * k_dim + lane * 16u;
+        const int8_t* const x_ptr3 = x_i8 + static_cast<uint64_t>(min(24u + wave, t_total - 1u)) * k_dim + lane * 16u;
+
+        // Waves 0..1 load s_ws[4][16] (64 threads); waves 2..5 load s_xsc[4][32] (128 threads).
+        const uint32_t ws_g = tid >> 4u;
+        const uint32_t ws_r = tid & 15u;
+        const uint16_t* const ws_ptr32 = w_scales_bf16 + static_cast<uint64_t>(min(row_base + ws_r, out_dim - 1u)) * groups;
+        const uint32_t xs_idx = tid - 64u;
+        const uint32_t xs_g = xs_idx >> 5u;
+        const uint32_t xs_t = xs_idx & 31u;
+        const float* const xs_ptr32 = x_scales + static_cast<uint64_t>(min(xs_t, t_total - 1u)) * groups;
+
+        uint4 pw0, pw1;
+        uint4 px0, px1;
+        uint4 px2 = {0u, 0u, 0u, 0u}, px3 = {0u, 0u, 0u, 0u};
+        uint32_t pws32 = 0u;
+        float pxs32 = 0.0f;
+
+        auto prefetch32 = [&](uint32_t k0) {
+            const uint32_t g0 = k0 >> 7u;
+            if (wave < 2u) {
+                pws32 = (g0 + ws_g < groups)
+                    ? static_cast<uint32_t>(ferrite_dense_load_nt_u16(ws_ptr32 + g0 + ws_g))
+                    : 0u;
+            } else if (wave < 6u) {
+                pxs32 = (xs_t < t_total && g0 + xs_g < groups) ? xs_ptr32[g0 + xs_g] : 0.0f;
+            }
+            if (k0 + 512u <= k_dim) {
+                pw0 = ferrite_dense_load_nt_u4(w_ptr0 + k0);
+                pw1 = ferrite_dense_load_nt_u4(w_ptr1 + k0);
+                px0 = *reinterpret_cast<const uint4*>(x_ptr0 + k0);
+                px1 = *reinterpret_cast<const uint4*>(x_ptr1 + k0);
+                if (x2_live) px2 = *reinterpret_cast<const uint4*>(x_ptr2 + k0);
+                if (x3_live) px3 = *reinterpret_cast<const uint4*>(x_ptr3 + k0);
+            } else {
+                const uint32_t col = lane * 16u;
+                pw0 = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                pw1 = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                px0 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                px1 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                if (x2_live) px2 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr2 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                if (x3_live) px3 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr3 + k0) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        };
+
+        float acc32[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) acc32[j] = 0.0f;
+
+        prefetch32(0u);
+        const uint32_t k_grp_off32 = k_grp * 128u;
+        const int8_t* const sw_read32 = smem.st32.s_w + c * kPitch32 + k_grp_off32 + h * 8u;
+        const int8_t* const sx_read32 = smem.st32.s_x + (m_half * 16u + c) * kPitch32 + k_grp_off32 + h * 8u;
+
+        #pragma unroll 1
+        for (uint32_t k0 = 0u; k0 < k_dim; k0 += 512u) {
+            uint2* const sw0 = reinterpret_cast<uint2*>(smem.st32.s_w + wave * kPitch32 + lane * 16u);
+            uint2* const sw1 = reinterpret_cast<uint2*>(smem.st32.s_w + (8u + wave) * kPitch32 + lane * 16u);
+            sw0[0] = make_uint2(pw0.x, pw0.y); sw0[1] = make_uint2(pw0.z, pw0.w);
+            sw1[0] = make_uint2(pw1.x, pw1.y); sw1[1] = make_uint2(pw1.z, pw1.w);
+            uint2* const sx0 = reinterpret_cast<uint2*>(smem.st32.s_x + wave * kPitch32 + lane * 16u);
+            uint2* const sx1 = reinterpret_cast<uint2*>(smem.st32.s_x + (8u + wave) * kPitch32 + lane * 16u);
+            sx0[0] = make_uint2(px0.x, px0.y); sx0[1] = make_uint2(px0.z, px0.w);
+            sx1[0] = make_uint2(px1.x, px1.y); sx1[1] = make_uint2(px1.z, px1.w);
+            if (x2_live) {
+                uint2* const sx2 = reinterpret_cast<uint2*>(smem.st32.s_x + (16u + wave) * kPitch32 + lane * 16u);
+                sx2[0] = make_uint2(px2.x, px2.y); sx2[1] = make_uint2(px2.z, px2.w);
+            }
+            if (x3_live) {
+                uint2* const sx3 = reinterpret_cast<uint2*>(smem.st32.s_x + (24u + wave) * kPitch32 + lane * 16u);
+                sx3[0] = make_uint2(px3.x, px3.y); sx3[1] = make_uint2(px3.z, px3.w);
+            }
+            if (wave < 2u) {
+                smem.st32.s_ws[ws_g][ws_r] = static_cast<uint16_t>(pws32);
+            } else if (wave < 6u) {
+                smem.st32.s_xsc[xs_g][xs_t] = pxs32;
+            }
+            ferrite_w81_lds_barrier();
+
+            if (k0 + 512u < k_dim) {
+                prefetch32(k0 + 512u);
+            }
+
+            if (k0 + k_grp_off32 < k_dim) {
+                ferrite_w38_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                    const ferrite_w38_i2v af = *reinterpret_cast<const ferrite_w38_i2v*>(sw_read32 + ks * 16u);
+                    const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(sx_read32 + ks * 16u);
+                    raw = ferrite_w38_i8_step(af, bf, raw);
+                }
+                const float xsc = smem.st32.s_xsc[k_grp][m_half * 16u + c];
+                const uint4 ws_v = *reinterpret_cast<const uint4*>(&smem.st32.s_ws[k_grp][h * 8u]);
+                const uint32_t ws_d[4] = {ws_v.x, ws_v.y, ws_v.z, ws_v.w};
+                #pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const float wsc_lo = __uint_as_float((ws_d[p] & 0xFFFFu) << 16u);
+                    const float wsc_hi = __uint_as_float(ws_d[p] & 0xFFFF0000u);
+                    acc32[p * 2u + 0u] = fmaf(static_cast<float>(raw[p * 2u + 0u]), wsc_lo * xsc, acc32[p * 2u + 0u]);
+                    acc32[p * 2u + 1u] = fmaf(static_cast<float>(raw[p * 2u + 1u]), wsc_hi * xsc, acc32[p * 2u + 1u]);
+                }
+            }
+            ferrite_w81_lds_barrier();
+        }
+
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            smem.s_part32[m_half][k_grp][c][h * 8u + j] = acc32[j];
+        }
+        ferrite_w81_lds_barrier();
+
+        const uint32_t tok_l = tid >> 4u;
+        const uint32_t row_l = tid & 15u;
+        if (row_base + row_l < out_dim) {
+            const float sum0 = smem.s_part32[0u][0u][tok_l][row_l]
+                             + smem.s_part32[0u][1u][tok_l][row_l]
+                             + smem.s_part32[0u][2u][tok_l][row_l]
+                             + smem.s_part32[0u][3u][tok_l][row_l];
+            out_bf16[static_cast<uint64_t>(tok_l) * out_dim + (row_base + row_l)] = ferrite_f32_to_bf16(sum0);
+            if (16u + tok_l < t_total) {
+                const float sum1 = smem.s_part32[1u][0u][tok_l][row_l]
+                                 + smem.s_part32[1u][1u][tok_l][row_l]
+                                 + smem.s_part32[1u][2u][tok_l][row_l]
+                                 + smem.s_part32[1u][3u][tok_l][row_l];
+                out_bf16[static_cast<uint64_t>(16u + tok_l) * out_dim + (row_base + row_l)] = ferrite_f32_to_bf16(sum1);
+            }
+        }
+        return;
+    }
+
+    const uint32_t t_cnt = min(16u, t_total - t0);
+
     const bool x0_live = (wave < t_cnt);
     const bool x1_live = (8u + wave < t_cnt);
     const int8_t* const x_ptr0 = x_i8 + static_cast<uint64_t>(t0 + min(wave, t_cnt - 1u)) * k_dim + lane * 16u;
     const int8_t* const x_ptr1 = x_i8 + static_cast<uint64_t>(t0 + min(8u + wave, t_cnt - 1u)) * k_dim + lane * 16u;
 
-    // 8 groups * 16 entries = 128 scales: waves 0..3 load s_ws (2 groups/wave),
-    // waves 4..7 load s_xsc (2 groups/wave) via wave-uniform branches.
-    const uint32_t sc_r = lane & 15u;
-    const uint32_t sc_gl = ((wave & 3u) << 1u) | (lane >> 4u);
-    const uint16_t* const ws_ptr = w_scales_bf16 + static_cast<uint64_t>(min(row_base + sc_r, out_dim - 1u)) * groups;
-    const float* const xs_ptr = x_scales + static_cast<uint64_t>(t0 + min(sc_r, t_cnt - 1u)) * groups;
+    // Wave-local register scales (0 LDS): h==0 loads w_scales[row_base+c, g_mine],
+    // h==1 loads x_scales[t0+c, g_mine]; broadcast via readlane / __shfl.
+    const uint16_t* const ws_ptr = w_scales_bf16 + static_cast<uint64_t>(min(row_base + c, out_dim - 1u)) * groups;
+    const float* const xs_ptr = x_scales + static_cast<uint64_t>(t0 + min(c, t_cnt - 1u)) * groups;
 
     uint4 pw0a, pw0b, pw1a, pw1b;
     uint4 px0a = {0u, 0u, 0u, 0u}, px0b = {0u, 0u, 0u, 0u};
@@ -6467,14 +6630,14 @@ __device__ __forceinline__ void ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
     float pxs = 0.0f;
 
     auto prefetch_chunk = [&](uint32_t k0) {
-        const uint32_t g = (k0 >> 7u) + sc_gl;
-        pws = (wave < 4u && g < groups) ? static_cast<uint32_t>(ws_ptr[g]) : 0u;
-        pxs = (wave >= 4u && sc_r < t_cnt && g < groups) ? xs_ptr[g] : 0.0f;
+        const uint32_t g = (k0 >> 7u) + wave;
+        pws = (h == 0u && g < groups) ? static_cast<uint32_t>(ferrite_dense_load_nt_u16(ws_ptr + g)) : 0u;
+        pxs = (h == 1u && c < t_cnt && g < groups) ? xs_ptr[g] : 0.0f;
         if (k0 + 1024u <= k_dim) {
-            pw0a = *reinterpret_cast<const uint4*>(w_ptr0 + k0);
-            pw0b = *reinterpret_cast<const uint4*>(w_ptr0 + k0 + 512u);
-            pw1a = *reinterpret_cast<const uint4*>(w_ptr1 + k0);
-            pw1b = *reinterpret_cast<const uint4*>(w_ptr1 + k0 + 512u);
+            pw0a = ferrite_dense_load_nt_u4(w_ptr0 + k0);
+            pw0b = ferrite_dense_load_nt_u4(w_ptr0 + k0 + 512u);
+            pw1a = ferrite_dense_load_nt_u4(w_ptr1 + k0);
+            pw1b = ferrite_dense_load_nt_u4(w_ptr1 + k0 + 512u);
             if (x0_live) {
                 px0a = *reinterpret_cast<const uint4*>(x_ptr0 + k0);
                 px0b = *reinterpret_cast<const uint4*>(x_ptr0 + k0 + 512u);
@@ -6485,10 +6648,10 @@ __device__ __forceinline__ void ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
             }
         } else {
             const uint32_t col = lane * 16u;
-            pw0a = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
-            pw0b = (k0 + 512u + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr0 + k0 + 512u) : make_uint4(0u, 0u, 0u, 0u);
-            pw1a = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
-            pw1b = (k0 + 512u + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr1 + k0 + 512u) : make_uint4(0u, 0u, 0u, 0u);
+            pw0a = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+            pw0b = (k0 + 512u + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr0 + k0 + 512u) : make_uint4(0u, 0u, 0u, 0u);
+            pw1a = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+            pw1b = (k0 + 512u + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr1 + k0 + 512u) : make_uint4(0u, 0u, 0u, 0u);
             if (x0_live) {
                 px0a = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
                 px0b = (k0 + 512u + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr0 + k0 + 512u) : make_uint4(0u, 0u, 0u, 0u);
@@ -6507,36 +6670,41 @@ __device__ __forceinline__ void ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
     prefetch_chunk(0u);
 
     const uint32_t k_grp_off = wave * 128u;
-    const int8_t* const sw_read = smem.st.s_w + c * kPitch + k_grp_off + h * 8u;
-    const int8_t* const sx_read = smem.st.s_x + c * kPitch + k_grp_off + h * 8u;
+    const uint32_t wr0_base = wave * kPitch;
+    const uint32_t wr1_base = (8u + wave) * kPitch;
+    const uint32_t wr_col0 = (lane * 16u) ^ (wave << 3u);
+    const int8_t* const sw_read_base = smem.st.s_w + c * kPitch + k_grp_off;
+    const int8_t* const sx_read_base = smem.st.s_x + c * kPitch + k_grp_off;
+    const uint32_t ch_swiz = (c ^ h) << 3u;
 
     #pragma unroll 1
     for (uint32_t k0 = 0u; k0 < k_dim; k0 += 1024u) {
-        uint2* const sw0a = reinterpret_cast<uint2*>(smem.st.s_w + wave * kPitch + lane * 16u);
-        uint2* const sw0b = reinterpret_cast<uint2*>(smem.st.s_w + wave * kPitch + 512u + lane * 16u);
-        uint2* const sw1a = reinterpret_cast<uint2*>(smem.st.s_w + (8u + wave) * kPitch + lane * 16u);
-        uint2* const sw1b = reinterpret_cast<uint2*>(smem.st.s_w + (8u + wave) * kPitch + 512u + lane * 16u);
-        sw0a[0] = make_uint2(pw0a.x, pw0a.y); sw0a[1] = make_uint2(pw0a.z, pw0a.w);
-        sw0b[0] = make_uint2(pw0b.x, pw0b.y); sw0b[1] = make_uint2(pw0b.z, pw0b.w);
-        sw1a[0] = make_uint2(pw1a.x, pw1a.y); sw1a[1] = make_uint2(pw1a.z, pw1a.w);
-        sw1b[0] = make_uint2(pw1b.x, pw1b.y); sw1b[1] = make_uint2(pw1b.z, pw1b.w);
+        const uint32_t c0_lo = wr_col0;
+        const uint32_t c0_hi = wr_col0 ^ 8u;
+        const uint32_t c1_lo = wr_col0 ^ 64u;
+        const uint32_t c1_hi = wr_col0 ^ 72u;
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr0_base + c0_lo) = make_uint2(pw0a.x, pw0a.y);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr0_base + c0_hi) = make_uint2(pw0a.z, pw0a.w);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr0_base + 512u + c0_lo) = make_uint2(pw0b.x, pw0b.y);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr0_base + 512u + c0_hi) = make_uint2(pw0b.z, pw0b.w);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr1_base + c1_lo) = make_uint2(pw1a.x, pw1a.y);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr1_base + c1_hi) = make_uint2(pw1a.z, pw1a.w);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr1_base + 512u + c1_lo) = make_uint2(pw1b.x, pw1b.y);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr1_base + 512u + c1_hi) = make_uint2(pw1b.z, pw1b.w);
         if (x0_live) {
-            uint2* const sx0a = reinterpret_cast<uint2*>(smem.st.s_x + wave * kPitch + lane * 16u);
-            uint2* const sx0b = reinterpret_cast<uint2*>(smem.st.s_x + wave * kPitch + 512u + lane * 16u);
-            sx0a[0] = make_uint2(px0a.x, px0a.y); sx0a[1] = make_uint2(px0a.z, px0a.w);
-            sx0b[0] = make_uint2(px0b.x, px0b.y); sx0b[1] = make_uint2(px0b.z, px0b.w);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr0_base + c0_lo) = make_uint2(px0a.x, px0a.y);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr0_base + c0_hi) = make_uint2(px0a.z, px0a.w);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr0_base + 512u + c0_lo) = make_uint2(px0b.x, px0b.y);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr0_base + 512u + c0_hi) = make_uint2(px0b.z, px0b.w);
         }
         if (x1_live) {
-            uint2* const sx1a = reinterpret_cast<uint2*>(smem.st.s_x + (8u + wave) * kPitch + lane * 16u);
-            uint2* const sx1b = reinterpret_cast<uint2*>(smem.st.s_x + (8u + wave) * kPitch + 512u + lane * 16u);
-            sx1a[0] = make_uint2(px1a.x, px1a.y); sx1a[1] = make_uint2(px1a.z, px1a.w);
-            sx1b[0] = make_uint2(px1b.x, px1b.y); sx1b[1] = make_uint2(px1b.z, px1b.w);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr1_base + c1_lo) = make_uint2(px1a.x, px1a.y);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr1_base + c1_hi) = make_uint2(px1a.z, px1a.w);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr1_base + 512u + c1_lo) = make_uint2(px1b.x, px1b.y);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr1_base + 512u + c1_hi) = make_uint2(px1b.z, px1b.w);
         }
-        if (wave < 4u) {
-            smem.st.s_ws[sc_gl][sc_r] = static_cast<uint16_t>(pws);
-        } else {
-            smem.st.s_xsc[sc_gl][sc_r] = pxs;
-        }
+        const uint32_t cur_ws = pws;
+        const float cur_xs = pxs;
         ferrite_w81_lds_barrier();
 
         if (k0 + 1024u < k_dim) {
@@ -6547,19 +6715,18 @@ __device__ __forceinline__ void ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
             ferrite_w38_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
             for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                const ferrite_w38_i2v af = *reinterpret_cast<const ferrite_w38_i2v*>(sw_read + ks * 16u);
-                const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(sx_read + ks * 16u);
+                const uint32_t off = (ks << 4u) ^ ch_swiz;
+                const ferrite_w38_i2v af = *reinterpret_cast<const ferrite_w38_i2v*>(sw_read_base + off);
+                const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(sx_read_base + off);
                 raw = ferrite_w38_i8_step(af, bf, raw);
             }
-            const float xsc = smem.st.s_xsc[wave][c];
-            const uint4 ws_v = *reinterpret_cast<const uint4*>(&smem.st.s_ws[wave][h * 8u]);
-            const uint32_t ws_d[4] = {ws_v.x, ws_v.y, ws_v.z, ws_v.w};
+            const float xsc = __shfl(cur_xs, 16u + c, 32);
             #pragma unroll
-            for (uint32_t p = 0u; p < 4u; ++p) {
-                const float wsc_lo = __uint_as_float((ws_d[p] & 0xFFFFu) << 16u);
-                const float wsc_hi = __uint_as_float(ws_d[p] & 0xFFFF0000u);
-                acc[p * 2u + 0u] = fmaf(static_cast<float>(raw[p * 2u + 0u]), wsc_lo * xsc, acc[p * 2u + 0u]);
-                acc[p * 2u + 1u] = fmaf(static_cast<float>(raw[p * 2u + 1u]), wsc_hi * xsc, acc[p * 2u + 1u]);
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t w0 = __builtin_amdgcn_readlane(cur_ws, j);
+                const uint32_t w1 = __builtin_amdgcn_readlane(cur_ws, 8u + j);
+                const float wsc = __uint_as_float(((h == 0u) ? w0 : w1) << 16u);
+                acc[j] = fmaf(static_cast<float>(raw[j]), wsc * xsc, acc[j]);
             }
         }
         ferrite_w81_lds_barrier();
@@ -6597,14 +6764,15 @@ void ferrite_w90_dense_i8_proj_bf16_wmma_t16(
     uint32_t out_dim,
     uint32_t t_total
 ) {
+    const bool dual_t32 = (gridDim.y == 1u && t_total > 16u && t_total <= 32u);
     ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
         x_i8, x_scales, w_i8, w_scales_bf16, out_bf16,
-        k_dim, out_dim, t_total, blockIdx.x, ferrite_block_y());
+        k_dim, out_dim, t_total, blockIdx.x, ferrite_block_y(), dual_t32);
 }
 
-// Fused single-launch QSA K + V INT8 WMMA projection for T <= 16.
-// Grid: (ceil(out_dim_each / 16), 2, ceil(t_tokens / 16)) -> (32, 2, 1) = 64 CTAs
-// for out_dim_each=512, T<=16 (blockIdx.y == 0: K, blockIdx.y == 1: V).
+// Fused single-launch QSA K + V INT8 WMMA projection for T <= 32 (single-pass
+// dual-M-tile when gridDim.z == 1 && t_tokens > 16).
+// Grid: (ceil(out_dim_each / 16), 2, ceil(t_tokens / 32)) -> (32, 2, 1) = 64 CTAs.
 // Block: (256, 1, 1).
 extern "C" __global__ __launch_bounds__(256)
 void ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16(
@@ -6621,12 +6789,13 @@ void ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16(
     uint32_t t_tokens
 ) {
     const bool is_v = (ferrite_block_y() == 1u);
+    const bool dual_t32 = (gridDim.z == 1u && t_tokens > 16u && t_tokens <= 32u);
     ferrite_w90_dense_i8_proj_bf16_wmma_t16_body(
         x_i8, x_scales,
         is_v ? w_v_i8 : w_k_i8,
         is_v ? ws_v : ws_k,
         is_v ? out_v_bf16 : out_k_bf16,
-        in_dim, out_dim_each, t_tokens, blockIdx.x, blockIdx.z);
+        in_dim, out_dim_each, t_tokens, blockIdx.x, blockIdx.z, dual_t32);
 }
 
 // ===========================================================================
@@ -6675,28 +6844,40 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
     uint32_t inter_dim,
     uint32_t t_total
 ) {
-    constexpr uint32_t kPitch = 1032u; // 1024 + 8 B -> zero ds_read_b64 bank conflicts
+    constexpr uint32_t kPitch = 1024u;   // 16 x 1024 B = 16 KiB; 8-B XOR swizzle -> <= 32 KiB total LDS (4 CTAs/WGP)
+    constexpr uint32_t kPitch32 = 520u;  // 512 + 8 B -> single-weight-pass dual-M-tile (T=17..32)
 
     const uint32_t j0 = blockIdx.x * 8u;
-    const uint32_t t0 = ferrite_block_y() * 16u;
+    const bool dual_t32 = (gridDim.y == 1u) && (t_total > 16u) && (t_total <= 32u);
+    const uint32_t t0 = dual_t32 ? 0u : (ferrite_block_y() * 16u);
     if (j0 >= inter_dim || t0 >= t_total || k_dim == 0u) return;
 
-    const uint32_t t_cnt = min(16u, t_total - t0);
+    const uint32_t t_cnt = dual_t32 ? t_total : min(16u, t_total - t0);
     const uint32_t groups = k_dim >> 7u;
     if (groups == 0u) return;
 
     union W91GateUpSmem {
+        float s_gred[32u][8u]; // 1,024 B
         struct {
-            __align__(16) int8_t s_w[16u * kPitch];
-            __align__(16) int8_t s_x[16u * kPitch];
-            __align__(16) float s_xsc[8u][16u];
-            __align__(16) uint16_t s_ws[8u][16u];
-        } st;
-        float s_part[8u][16u][17u];
+            __align__(16) int8_t s_w[16u * kPitch]; // 16,384 B
+            __align__(16) int8_t s_x[16u * kPitch]; // 16,384 B
+        } st; // 32,768 B EXACTLY
+        struct {
+            __align__(16) int8_t s_w[16u * kPitch32]; // 8,320 B
+            __align__(16) int8_t s_x[32u * kPitch32]; // 16,640 B
+            __align__(16) float s_xsc[4u][32u];       // 512 B
+            __align__(16) uint16_t s_ws[4u][16u];     // 128 B
+        } st32; // 25,600 B
+        struct {
+            float s_part[8u][16u][17u]; // 8,704 B
+            float s_shexp[32u];         // 128 B
+        } ep;
+        struct {
+            float s_part32[2u][4u][16u][17u]; // 8,704 B
+            float s_shexp[32u];               // 128 B
+        } ep32;
     };
     __shared__ W91GateUpSmem smem;
-    __shared__ float s_gred[16u][8u];
-    __shared__ float s_shexp[16u];
 
     const uint32_t tid = threadIdx.x;
     const uint32_t wave = __builtin_amdgcn_readfirstlane(tid >> 5u);
@@ -6704,7 +6885,7 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
     const uint32_t c = lane & 15u;
     const uint32_t h = lane >> 4u;
 
-    // Phase 1: cooperative sigmoid(dot(x_bf16[t], w_gate_bf16)) across all t_cnt <= 16 tokens.
+    // Phase 1: cooperative sigmoid(dot(x_bf16[t], w_gate_bf16)) across all t_cnt <= 32 tokens.
     if (k_dim == 2048u) {
         const uint4 raw_w = *reinterpret_cast<const uint4*>(w_gate_bf16 + tid * 8u);
         #pragma unroll 1
@@ -6713,7 +6894,7 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
                 x_bf16 + static_cast<uint64_t>(t0 + tt) * 2048u + tid * 8u);
             const float d = ferrite_w91_bf16x8_dot(raw_w, raw_x, 0.0f);
             const float r = wave32_reduce_sum(d);
-            if (lane == 0u) s_gred[tt][wave] = r;
+            if (lane == 0u) smem.s_gred[tt][wave] = r;
         }
     } else {
         #pragma unroll 1
@@ -6727,21 +6908,23 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
                 d = ferrite_w91_bf16x8_dot(raw_w, raw_x, d);
             }
             const float r = wave32_reduce_sum(d);
-            if (lane == 0u) s_gred[tt][wave] = r;
+            if (lane == 0u) smem.s_gred[tt][wave] = r;
         }
     }
     ferrite_w81_lds_barrier();
 
+    float my_shexp = 0.0f;
     if (tid < t_cnt) {
-        float total = s_gred[tid][0u];
+        float total = smem.s_gred[tid][0u];
         #pragma unroll
-        for (uint32_t w = 1u; w < 8u; ++w) total += s_gred[tid][w];
+        for (uint32_t w = 1u; w < 8u; ++w) total += smem.s_gred[tid][w];
         const float g_val = 1.0f / (1.0f + expf(-total));
-        s_shexp[tid] = g_val;
+        my_shexp = g_val;
         if (blockIdx.x == 0u && shexp_gate_scalar != nullptr) {
             shexp_gate_scalar[t0 + tid] = g_val;
         }
     }
+    ferrite_w81_lds_barrier();
 
     // Phase 2: pack 8 gate rows (0..7) + 8 up rows (8..15) into ONE M=16 INT8 WMMA tile.
     const uint32_t r_ch = min(j0 + wave, inter_dim - 1u);
@@ -6750,18 +6933,160 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
     const int8_t* const w_ptr0 = w_gate_up_i8 + static_cast<uint64_t>(r0) * k_dim + lane * 16u;
     const int8_t* const w_ptr1 = w_gate_up_i8 + static_cast<uint64_t>(r1) * k_dim + lane * 16u;
 
+    if (dual_t32) {
+        // Single-weight-pass dual-M-tile path (T=17..32): 4 K-groups x 2 M-halves.
+        const uint32_t k_grp = wave & 3u;
+        const uint32_t m_half = wave >> 2u;
+        const bool x2_live = (16u + wave < t_total);
+        const bool x3_live = (24u + wave < t_total);
+        const int8_t* const x_ptr0 = x_i8 + static_cast<uint64_t>(wave) * k_dim + lane * 16u;
+        const int8_t* const x_ptr1 = x_i8 + static_cast<uint64_t>(8u + wave) * k_dim + lane * 16u;
+        const int8_t* const x_ptr2 = x_i8 + static_cast<uint64_t>(min(16u + wave, t_total - 1u)) * k_dim + lane * 16u;
+        const int8_t* const x_ptr3 = x_i8 + static_cast<uint64_t>(min(24u + wave, t_total - 1u)) * k_dim + lane * 16u;
+
+        const uint32_t ws_g = tid >> 4u;
+        const uint32_t ws_r = tid & 15u;
+        const uint32_t ws_row32 = (ws_r < 8u)
+            ? min(j0 + ws_r, inter_dim - 1u)
+            : (min(j0 + (ws_r - 8u), inter_dim - 1u) + inter_dim);
+        const uint16_t* const ws_ptr32 = ws_gate_up_bf16 + static_cast<uint64_t>(ws_row32) * groups;
+        const uint32_t xs_idx = tid - 64u;
+        const uint32_t xs_g = xs_idx >> 5u;
+        const uint32_t xs_t = xs_idx & 31u;
+        const float* const xs_ptr32 = x_scales + static_cast<uint64_t>(min(xs_t, t_total - 1u)) * groups;
+
+        uint4 pw0, pw1;
+        uint4 px0, px1;
+        uint4 px2 = {0u, 0u, 0u, 0u}, px3 = {0u, 0u, 0u, 0u};
+        uint32_t pws32 = 0u;
+        float pxs32 = 0.0f;
+
+        auto prefetch32 = [&](uint32_t k0) {
+            const uint32_t g0 = k0 >> 7u;
+            if (wave < 2u) {
+                pws32 = (g0 + ws_g < groups)
+                    ? static_cast<uint32_t>(ferrite_dense_load_nt_u16(ws_ptr32 + g0 + ws_g))
+                    : 0u;
+            } else if (wave < 6u) {
+                pxs32 = (xs_t < t_total && g0 + xs_g < groups) ? xs_ptr32[g0 + xs_g] : 0.0f;
+            }
+            if (k0 + 512u <= k_dim) {
+                pw0 = ferrite_dense_load_nt_u4(w_ptr0 + k0);
+                pw1 = ferrite_dense_load_nt_u4(w_ptr1 + k0);
+                px0 = *reinterpret_cast<const uint4*>(x_ptr0 + k0);
+                px1 = *reinterpret_cast<const uint4*>(x_ptr1 + k0);
+                if (x2_live) px2 = *reinterpret_cast<const uint4*>(x_ptr2 + k0);
+                if (x3_live) px3 = *reinterpret_cast<const uint4*>(x_ptr3 + k0);
+            } else {
+                const uint32_t col = lane * 16u;
+                pw0 = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                pw1 = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                px0 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                px1 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                if (x2_live) px2 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr2 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                if (x3_live) px3 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr3 + k0) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        };
+
+        float acc32[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) acc32[j] = 0.0f;
+
+        prefetch32(0u);
+        const uint32_t k_grp_off32 = k_grp * 128u;
+        const int8_t* const sw_read32 = smem.st32.s_w + c * kPitch32 + k_grp_off32 + h * 8u;
+        const int8_t* const sx_read32 = smem.st32.s_x + (m_half * 16u + c) * kPitch32 + k_grp_off32 + h * 8u;
+
+        #pragma unroll 1
+        for (uint32_t k0 = 0u; k0 < k_dim; k0 += 512u) {
+            uint2* const sw0 = reinterpret_cast<uint2*>(smem.st32.s_w + wave * kPitch32 + lane * 16u);
+            uint2* const sw1 = reinterpret_cast<uint2*>(smem.st32.s_w + (8u + wave) * kPitch32 + lane * 16u);
+            sw0[0] = make_uint2(pw0.x, pw0.y); sw0[1] = make_uint2(pw0.z, pw0.w);
+            sw1[0] = make_uint2(pw1.x, pw1.y); sw1[1] = make_uint2(pw1.z, pw1.w);
+            uint2* const sx0 = reinterpret_cast<uint2*>(smem.st32.s_x + wave * kPitch32 + lane * 16u);
+            uint2* const sx1 = reinterpret_cast<uint2*>(smem.st32.s_x + (8u + wave) * kPitch32 + lane * 16u);
+            sx0[0] = make_uint2(px0.x, px0.y); sx0[1] = make_uint2(px0.z, px0.w);
+            sx1[0] = make_uint2(px1.x, px1.y); sx1[1] = make_uint2(px1.z, px1.w);
+            if (x2_live) {
+                uint2* const sx2 = reinterpret_cast<uint2*>(smem.st32.s_x + (16u + wave) * kPitch32 + lane * 16u);
+                sx2[0] = make_uint2(px2.x, px2.y); sx2[1] = make_uint2(px2.z, px2.w);
+            }
+            if (x3_live) {
+                uint2* const sx3 = reinterpret_cast<uint2*>(smem.st32.s_x + (24u + wave) * kPitch32 + lane * 16u);
+                sx3[0] = make_uint2(px3.x, px3.y); sx3[1] = make_uint2(px3.z, px3.w);
+            }
+            if (wave < 2u) {
+                smem.st32.s_ws[ws_g][ws_r] = static_cast<uint16_t>(pws32);
+            } else if (wave < 6u) {
+                smem.st32.s_xsc[xs_g][xs_t] = pxs32;
+            }
+            ferrite_w81_lds_barrier();
+
+            if (k0 + 512u < k_dim) {
+                prefetch32(k0 + 512u);
+            }
+
+            if (k0 + k_grp_off32 < k_dim) {
+                ferrite_w38_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                    const ferrite_w38_i2v af = *reinterpret_cast<const ferrite_w38_i2v*>(sw_read32 + ks * 16u);
+                    const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(sx_read32 + ks * 16u);
+                    raw = ferrite_w38_i8_step(af, bf, raw);
+                }
+                const float xsc = smem.st32.s_xsc[k_grp][m_half * 16u + c];
+                const uint4 ws_v = *reinterpret_cast<const uint4*>(&smem.st32.s_ws[k_grp][h * 8u]);
+                const uint32_t ws_d[4] = {ws_v.x, ws_v.y, ws_v.z, ws_v.w};
+                #pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const float wsc_lo = __uint_as_float((ws_d[p] & 0xFFFFu) << 16u);
+                    const float wsc_hi = __uint_as_float(ws_d[p] & 0xFFFF0000u);
+                    acc32[p * 2u + 0u] = fmaf(static_cast<float>(raw[p * 2u + 0u]), wsc_lo * xsc, acc32[p * 2u + 0u]);
+                    acc32[p * 2u + 1u] = fmaf(static_cast<float>(raw[p * 2u + 1u]), wsc_hi * xsc, acc32[p * 2u + 1u]);
+                }
+            }
+            ferrite_w81_lds_barrier();
+        }
+
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            smem.ep32.s_part32[m_half][k_grp][c][h * 8u + j] = acc32[j];
+        }
+        if (tid < t_total) {
+            smem.ep32.s_shexp[tid] = my_shexp;
+        }
+        ferrite_w81_lds_barrier();
+
+        const uint32_t tok_l = tid >> 3u; // 0..31 (256 threads cover all 32 tokens x 8 channels!)
+        const uint32_t ch_l = tid & 7u;   // 0..7
+        if (tok_l < t_total && j0 + ch_l < inter_dim) {
+            const uint32_t mh = tok_l >> 4u;
+            const uint32_t tl = tok_l & 15u;
+            const float g_sum = smem.ep32.s_part32[mh][0u][tl][ch_l]
+                              + smem.ep32.s_part32[mh][1u][tl][ch_l]
+                              + smem.ep32.s_part32[mh][2u][tl][ch_l]
+                              + smem.ep32.s_part32[mh][3u][tl][ch_l];
+            const float u_sum = smem.ep32.s_part32[mh][0u][tl][8u + ch_l]
+                              + smem.ep32.s_part32[mh][1u][tl][8u + ch_l]
+                              + smem.ep32.s_part32[mh][2u][tl][8u + ch_l]
+                              + smem.ep32.s_part32[mh][3u][tl][8u + ch_l];
+            const float shexp = smem.ep32.s_shexp[tok_l];
+            mid_f32[static_cast<uint64_t>(tok_l) * inter_dim + (j0 + ch_l)] =
+                (g_sum / (1.0f + __expf(-g_sum))) * u_sum * shexp;
+        }
+        return;
+    }
+
     const bool x0_live = (wave < t_cnt);
     const bool x1_live = (8u + wave < t_cnt);
     const int8_t* const x_ptr0 = x_i8 + static_cast<uint64_t>(t0 + min(wave, t_cnt - 1u)) * k_dim + lane * 16u;
     const int8_t* const x_ptr1 = x_i8 + static_cast<uint64_t>(t0 + min(8u + wave, t_cnt - 1u)) * k_dim + lane * 16u;
 
-    const uint32_t sc_r = lane & 15u;
-    const uint32_t sc_gl = ((wave & 3u) << 1u) | (lane >> 4u);
-    const uint32_t ws_row_idx = (sc_r < 8u)
-        ? min(j0 + sc_r, inter_dim - 1u)
-        : (min(j0 + (sc_r - 8u), inter_dim - 1u) + inter_dim);
+    const uint32_t ws_row_idx = (c < 8u)
+        ? min(j0 + c, inter_dim - 1u)
+        : (min(j0 + (c - 8u), inter_dim - 1u) + inter_dim);
     const uint16_t* const ws_ptr = ws_gate_up_bf16 + static_cast<uint64_t>(ws_row_idx) * groups;
-    const float* const xs_ptr = x_scales + static_cast<uint64_t>(t0 + min(sc_r, t_cnt - 1u)) * groups;
+    const float* const xs_ptr = x_scales + static_cast<uint64_t>(t0 + min(c, t_cnt - 1u)) * groups;
 
     uint4 pw0a, pw0b, pw1a, pw1b;
     uint4 px0a = {0u, 0u, 0u, 0u}, px0b = {0u, 0u, 0u, 0u};
@@ -6770,14 +7095,14 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
     float pxs = 0.0f;
 
     auto prefetch_chunk = [&](uint32_t k0) {
-        const uint32_t g = (k0 >> 7u) + sc_gl;
-        pws = (wave < 4u && g < groups) ? static_cast<uint32_t>(ws_ptr[g]) : 0u;
-        pxs = (wave >= 4u && sc_r < t_cnt && g < groups) ? xs_ptr[g] : 0.0f;
+        const uint32_t g = (k0 >> 7u) + wave;
+        pws = (h == 0u && g < groups) ? static_cast<uint32_t>(ferrite_dense_load_nt_u16(ws_ptr + g)) : 0u;
+        pxs = (h == 1u && c < t_cnt && g < groups) ? xs_ptr[g] : 0.0f;
         if (k0 + 1024u <= k_dim) {
-            pw0a = *reinterpret_cast<const uint4*>(w_ptr0 + k0);
-            pw0b = *reinterpret_cast<const uint4*>(w_ptr0 + k0 + 512u);
-            pw1a = *reinterpret_cast<const uint4*>(w_ptr1 + k0);
-            pw1b = *reinterpret_cast<const uint4*>(w_ptr1 + k0 + 512u);
+            pw0a = ferrite_dense_load_nt_u4(w_ptr0 + k0);
+            pw0b = ferrite_dense_load_nt_u4(w_ptr0 + k0 + 512u);
+            pw1a = ferrite_dense_load_nt_u4(w_ptr1 + k0);
+            pw1b = ferrite_dense_load_nt_u4(w_ptr1 + k0 + 512u);
             if (x0_live) {
                 px0a = *reinterpret_cast<const uint4*>(x_ptr0 + k0);
                 px0b = *reinterpret_cast<const uint4*>(x_ptr0 + k0 + 512u);
@@ -6788,10 +7113,10 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
             }
         } else {
             const uint32_t col = lane * 16u;
-            pw0a = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
-            pw0b = (k0 + 512u + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr0 + k0 + 512u) : make_uint4(0u, 0u, 0u, 0u);
-            pw1a = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
-            pw1b = (k0 + 512u + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr1 + k0 + 512u) : make_uint4(0u, 0u, 0u, 0u);
+            pw0a = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+            pw0b = (k0 + 512u + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr0 + k0 + 512u) : make_uint4(0u, 0u, 0u, 0u);
+            pw1a = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+            pw1b = (k0 + 512u + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr1 + k0 + 512u) : make_uint4(0u, 0u, 0u, 0u);
             if (x0_live) {
                 px0a = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
                 px0b = (k0 + 512u + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr0 + k0 + 512u) : make_uint4(0u, 0u, 0u, 0u);
@@ -6810,36 +7135,41 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
     prefetch_chunk(0u);
 
     const uint32_t k_grp_off = wave * 128u;
-    const int8_t* const sw_read = smem.st.s_w + c * kPitch + k_grp_off + h * 8u;
-    const int8_t* const sx_read = smem.st.s_x + c * kPitch + k_grp_off + h * 8u;
+    const uint32_t wr0_base = wave * kPitch;
+    const uint32_t wr1_base = (8u + wave) * kPitch;
+    const uint32_t wr_col0 = (lane * 16u) ^ (wave << 3u);
+    const int8_t* const sw_read_base = smem.st.s_w + c * kPitch + k_grp_off;
+    const int8_t* const sx_read_base = smem.st.s_x + c * kPitch + k_grp_off;
+    const uint32_t ch_swiz = (c ^ h) << 3u;
 
     #pragma unroll 1
     for (uint32_t k0 = 0u; k0 < k_dim; k0 += 1024u) {
-        uint2* const sw0a = reinterpret_cast<uint2*>(smem.st.s_w + wave * kPitch + lane * 16u);
-        uint2* const sw0b = reinterpret_cast<uint2*>(smem.st.s_w + wave * kPitch + 512u + lane * 16u);
-        uint2* const sw1a = reinterpret_cast<uint2*>(smem.st.s_w + (8u + wave) * kPitch + lane * 16u);
-        uint2* const sw1b = reinterpret_cast<uint2*>(smem.st.s_w + (8u + wave) * kPitch + 512u + lane * 16u);
-        sw0a[0] = make_uint2(pw0a.x, pw0a.y); sw0a[1] = make_uint2(pw0a.z, pw0a.w);
-        sw0b[0] = make_uint2(pw0b.x, pw0b.y); sw0b[1] = make_uint2(pw0b.z, pw0b.w);
-        sw1a[0] = make_uint2(pw1a.x, pw1a.y); sw1a[1] = make_uint2(pw1a.z, pw1a.w);
-        sw1b[0] = make_uint2(pw1b.x, pw1b.y); sw1b[1] = make_uint2(pw1b.z, pw1b.w);
+        const uint32_t c0_lo = wr_col0;
+        const uint32_t c0_hi = wr_col0 ^ 8u;
+        const uint32_t c1_lo = wr_col0 ^ 64u;
+        const uint32_t c1_hi = wr_col0 ^ 72u;
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr0_base + c0_lo) = make_uint2(pw0a.x, pw0a.y);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr0_base + c0_hi) = make_uint2(pw0a.z, pw0a.w);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr0_base + 512u + c0_lo) = make_uint2(pw0b.x, pw0b.y);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr0_base + 512u + c0_hi) = make_uint2(pw0b.z, pw0b.w);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr1_base + c1_lo) = make_uint2(pw1a.x, pw1a.y);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr1_base + c1_hi) = make_uint2(pw1a.z, pw1a.w);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr1_base + 512u + c1_lo) = make_uint2(pw1b.x, pw1b.y);
+        *reinterpret_cast<uint2*>(smem.st.s_w + wr1_base + 512u + c1_hi) = make_uint2(pw1b.z, pw1b.w);
         if (x0_live) {
-            uint2* const sx0a = reinterpret_cast<uint2*>(smem.st.s_x + wave * kPitch + lane * 16u);
-            uint2* const sx0b = reinterpret_cast<uint2*>(smem.st.s_x + wave * kPitch + 512u + lane * 16u);
-            sx0a[0] = make_uint2(px0a.x, px0a.y); sx0a[1] = make_uint2(px0a.z, px0a.w);
-            sx0b[0] = make_uint2(px0b.x, px0b.y); sx0b[1] = make_uint2(px0b.z, px0b.w);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr0_base + c0_lo) = make_uint2(px0a.x, px0a.y);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr0_base + c0_hi) = make_uint2(px0a.z, px0a.w);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr0_base + 512u + c0_lo) = make_uint2(px0b.x, px0b.y);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr0_base + 512u + c0_hi) = make_uint2(px0b.z, px0b.w);
         }
         if (x1_live) {
-            uint2* const sx1a = reinterpret_cast<uint2*>(smem.st.s_x + (8u + wave) * kPitch + lane * 16u);
-            uint2* const sx1b = reinterpret_cast<uint2*>(smem.st.s_x + (8u + wave) * kPitch + 512u + lane * 16u);
-            sx1a[0] = make_uint2(px1a.x, px1a.y); sx1a[1] = make_uint2(px1a.z, px1a.w);
-            sx1b[0] = make_uint2(px1b.x, px1b.y); sx1b[1] = make_uint2(px1b.z, px1b.w);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr1_base + c1_lo) = make_uint2(px1a.x, px1a.y);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr1_base + c1_hi) = make_uint2(px1a.z, px1a.w);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr1_base + 512u + c1_lo) = make_uint2(px1b.x, px1b.y);
+            *reinterpret_cast<uint2*>(smem.st.s_x + wr1_base + 512u + c1_hi) = make_uint2(px1b.z, px1b.w);
         }
-        if (wave < 4u) {
-            smem.st.s_ws[sc_gl][sc_r] = static_cast<uint16_t>(pws);
-        } else {
-            smem.st.s_xsc[sc_gl][sc_r] = pxs;
-        }
+        const uint32_t cur_ws = pws;
+        const float cur_xs = pxs;
         ferrite_w81_lds_barrier();
 
         if (k0 + 1024u < k_dim) {
@@ -6850,19 +7180,18 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
             ferrite_w38_i8v raw = {0, 0, 0, 0, 0, 0, 0, 0};
             #pragma unroll
             for (uint32_t ks = 0u; ks < 8u; ++ks) {
-                const ferrite_w38_i2v af = *reinterpret_cast<const ferrite_w38_i2v*>(sw_read + ks * 16u);
-                const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(sx_read + ks * 16u);
+                const uint32_t off = (ks << 4u) ^ ch_swiz;
+                const ferrite_w38_i2v af = *reinterpret_cast<const ferrite_w38_i2v*>(sw_read_base + off);
+                const ferrite_w38_i2v bf = *reinterpret_cast<const ferrite_w38_i2v*>(sx_read_base + off);
                 raw = ferrite_w38_i8_step(af, bf, raw);
             }
-            const float xsc = smem.st.s_xsc[wave][c];
-            const uint4 ws_v = *reinterpret_cast<const uint4*>(&smem.st.s_ws[wave][h * 8u]);
-            const uint32_t ws_d[4] = {ws_v.x, ws_v.y, ws_v.z, ws_v.w};
+            const float xsc = __shfl(cur_xs, 16u + c, 32);
             #pragma unroll
-            for (uint32_t p = 0u; p < 4u; ++p) {
-                const float wsc_lo = __uint_as_float((ws_d[p] & 0xFFFFu) << 16u);
-                const float wsc_hi = __uint_as_float(ws_d[p] & 0xFFFF0000u);
-                acc[p * 2u + 0u] = fmaf(static_cast<float>(raw[p * 2u + 0u]), wsc_lo * xsc, acc[p * 2u + 0u]);
-                acc[p * 2u + 1u] = fmaf(static_cast<float>(raw[p * 2u + 1u]), wsc_hi * xsc, acc[p * 2u + 1u]);
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                const uint32_t w0 = __builtin_amdgcn_readlane(cur_ws, j);
+                const uint32_t w1 = __builtin_amdgcn_readlane(cur_ws, 8u + j);
+                const float wsc = __uint_as_float(((h == 0u) ? w0 : w1) << 16u);
+                acc[j] = fmaf(static_cast<float>(raw[j]), wsc * xsc, acc[j]);
             }
         }
         ferrite_w81_lds_barrier();
@@ -6870,7 +7199,10 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
 
     #pragma unroll
     for (uint32_t j = 0u; j < 8u; ++j) {
-        smem.s_part[wave][c][h * 8u + j] = acc[j];
+        smem.ep.s_part[wave][c][h * 8u + j] = acc[j];
+    }
+    if (tid < t_cnt) {
+        smem.ep.s_shexp[tid] = my_shexp;
     }
     ferrite_w81_lds_barrier();
 
@@ -6882,10 +7214,10 @@ void ferrite_w91_shexp_gate_up_silu_wmma_t16(
             float u_sum = 0.0f;
             #pragma unroll
             for (uint32_t w = 0u; w < 8u; ++w) {
-                g_sum += smem.s_part[w][tok_l][ch_l];
-                u_sum += smem.s_part[w][tok_l][8u + ch_l];
+                g_sum += smem.ep.s_part[w][tok_l][ch_l];
+                u_sum += smem.ep.s_part[w][tok_l][8u + ch_l];
             }
-            const float shexp = s_shexp[tok_l];
+            const float shexp = smem.ep.s_shexp[tok_l];
             const float mid = (g_sum / (1.0f + __expf(-g_sum))) * u_sum * shexp;
             mid_f32[static_cast<uint64_t>(t0 + tok_l) * inter_dim + (j0 + ch_l)] = mid;
         }
@@ -6903,21 +7235,22 @@ void ferrite_w91_shexp_fwht_down_f32_wmma_t16(
     uint32_t t_total
 ) {
     const uint32_t row_base = blockIdx.x * 16u;
-    const uint32_t t0 = ferrite_block_y() * 16u;
+    const bool dual_t32 = (gridDim.y == 1u) && (t_total > 16u) && (t_total <= 32u);
+    const uint32_t t0 = dual_t32 ? 0u : (ferrite_block_y() * 16u);
     if (row_base >= out_dim || t0 >= t_total || k_dim == 0u) return;
 
-    const uint32_t t_cnt = min(16u, t_total - t0);
+    const uint32_t t_cnt = dual_t32 ? t_total : min(16u, t_total - t0);
     const uint32_t groups = k_dim >> 7u;
     if (groups == 0u) return;
 
     union W91DownSmem {
         struct {
-            __align__(16) int8_t s_w[16u * 520u];      // 512 + 8 B pitch
-            __align__(16) int8_t s_x[4u * 16u * 136u]; // 128 + 8 B pitch
-            __align__(16) float s_xsc[4u][16u];
-            __align__(16) uint16_t s_ws[4u][16u];
-        } st;
-        float s_part[4u][16u][17u];
+            __align__(16) int8_t s_w[16u * 520u];      // 8,320 B
+            __align__(16) int8_t s_x[4u * 32u * 136u]; // 17,408 B (supports dual_t32!)
+            __align__(16) float s_xsc[4u][32u];        // 512 B
+            __align__(16) uint16_t s_ws[4u][16u];      // 128 B
+        } st; // 26,368 B <= 32,768 B!
+        float s_part[2u][4u][16u][17u]; // 8,704 B
     };
     __shared__ W91DownSmem smem;
 
@@ -6926,6 +7259,122 @@ void ferrite_w91_shexp_fwht_down_f32_wmma_t16(
     const uint32_t lane = tid & 31u;
     const uint32_t c = lane & 15u;
     const uint32_t h = lane >> 4u;
+
+    if (dual_t32) {
+        float acc0[8], acc1[8];
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) { acc0[j] = 0.0f; acc1[j] = 0.0f; }
+
+        #pragma unroll 1
+        for (uint32_t k0 = 0u; k0 < k_dim; k0 += 512u) {
+            const uint32_t g_base = k0 >> 7u;
+            const uint32_t g = g_base + wave;
+
+            uint4 pw[4];
+            #pragma unroll
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                const uint32_t r_global = min(row_base + wave + p * 4u, out_dim - 1u);
+                pw[p] = (k0 + lane * 16u < k_dim)
+                    ? ferrite_dense_load_nt_u4(
+                        w_i8 + static_cast<uint64_t>(r_global) * k_dim + k0 + lane * 16u)
+                    : make_uint4(0u, 0u, 0u, 0u);
+            }
+            if (tid < 64u) {
+                const uint32_t r = tid >> 2u;
+                const uint32_t sg = tid & 3u;
+                smem.st.s_ws[sg][r] = (g_base + sg < groups)
+                    ? ferrite_dense_load_nt_u16(w_scales_bf16 + static_cast<uint64_t>(min(row_base + r, out_dim - 1u)) * groups + (g_base + sg))
+                    : 0u;
+            }
+            if (g < groups) {
+                const float* const mid_ptr = mid_f32 + k0 + wave * 128u + lane * 4u;
+                #pragma unroll 1
+                for (uint32_t tt = 0u; tt < t_total; ++tt) {
+                    const float4 mv = *reinterpret_cast<const float4*>(
+                        mid_ptr + static_cast<uint64_t>(tt) * k_dim);
+                    float v0 = mv.x, v1 = mv.y, v2 = mv.z, v3 = mv.w;
+                    ferrite_w81_fwht128_dpp(v0, v1, v2, v3, lane);
+                    const float amax = ferrite_w81_dpp_reduce_max(
+                        fmaxf(fmaxf(fabsf(v0), fabsf(v1)), fmaxf(fabsf(v2), fabsf(v3))));
+                    const float amax_safe = fmaxf(amax, 1e-12f);
+                    const float inv_s = 127.0f / amax_safe;
+                    const uint32_t q0 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(v0 * inv_s))));
+                    const uint32_t q1 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(v1 * inv_s))));
+                    const uint32_t q2 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(v2 * inv_s))));
+                    const uint32_t q3 = static_cast<uint32_t>(static_cast<uint8_t>(static_cast<int8_t>(__float2int_rn(v3 * inv_s))));
+                    *reinterpret_cast<uint32_t*>(smem.st.s_x + (wave * 32u + tt) * 136u + lane * 4u) =
+                        q0 | (q1 << 8u) | (q2 << 16u) | (q3 << 24u);
+                    if (lane == 0u) {
+                        smem.st.s_xsc[wave][tt] = amax_safe / 127.0f;
+                    }
+                }
+            }
+            #pragma unroll
+            for (uint32_t p = 0u; p < 4u; ++p) {
+                const uint32_t r_local = wave + p * 4u;
+                uint2* const sw = reinterpret_cast<uint2*>(smem.st.s_w + r_local * 520u + lane * 16u);
+                sw[0] = make_uint2(pw[p].x, pw[p].y);
+                sw[1] = make_uint2(pw[p].z, pw[p].w);
+            }
+            ferrite_w81_lds_barrier();
+
+            if (g < groups) {
+                const int8_t* const sw_read = smem.st.s_w + c * 520u + wave * 128u + h * 8u;
+                const uint32_t t1 = min(16u + c, t_total - 1u);
+                const int8_t* const sx_read0 = smem.st.s_x + (wave * 32u + c) * 136u + h * 8u;
+                const int8_t* const sx_read1 = smem.st.s_x + (wave * 32u + t1) * 136u + h * 8u;
+                ferrite_w38_i8v raw0 = {0, 0, 0, 0, 0, 0, 0, 0};
+                ferrite_w38_i8v raw1 = {0, 0, 0, 0, 0, 0, 0, 0};
+                #pragma unroll
+                for (uint32_t ks = 0u; ks < 8u; ++ks) {
+                    const ferrite_w38_i2v af = *reinterpret_cast<const ferrite_w38_i2v*>(sw_read + ks * 16u);
+                    const ferrite_w38_i2v bf0 = *reinterpret_cast<const ferrite_w38_i2v*>(sx_read0 + ks * 16u);
+                    const ferrite_w38_i2v bf1 = *reinterpret_cast<const ferrite_w38_i2v*>(sx_read1 + ks * 16u);
+                    raw0 = ferrite_w38_i8_step(af, bf0, raw0);
+                    raw1 = ferrite_w38_i8_step(af, bf1, raw1);
+                }
+                const float xsc0 = smem.st.s_xsc[wave][c];
+                const float xsc1 = smem.st.s_xsc[wave][t1];
+                const uint4 ws_v = *reinterpret_cast<const uint4*>(&smem.st.s_ws[wave][h * 8u]);
+                const uint32_t ws_d[4] = {ws_v.x, ws_v.y, ws_v.z, ws_v.w};
+                #pragma unroll
+                for (uint32_t p = 0u; p < 4u; ++p) {
+                    const float wsc_lo = __uint_as_float((ws_d[p] & 0xFFFFu) << 16u);
+                    const float wsc_hi = __uint_as_float(ws_d[p] & 0xFFFF0000u);
+                    acc0[p * 2u + 0u] = fmaf(static_cast<float>(raw0[p * 2u + 0u]), wsc_lo * xsc0, acc0[p * 2u + 0u]);
+                    acc0[p * 2u + 1u] = fmaf(static_cast<float>(raw0[p * 2u + 1u]), wsc_hi * xsc0, acc0[p * 2u + 1u]);
+                    acc1[p * 2u + 0u] = fmaf(static_cast<float>(raw1[p * 2u + 0u]), wsc_lo * xsc1, acc1[p * 2u + 0u]);
+                    acc1[p * 2u + 1u] = fmaf(static_cast<float>(raw1[p * 2u + 1u]), wsc_hi * xsc1, acc1[p * 2u + 1u]);
+                }
+            }
+            ferrite_w81_lds_barrier();
+        }
+
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            smem.s_part[0u][wave][c][h * 8u + j] = acc0[j];
+            smem.s_part[1u][wave][c][h * 8u + j] = acc1[j];
+        }
+        ferrite_w81_lds_barrier();
+
+        #pragma unroll
+        for (uint32_t pass = 0u; pass < 2u; ++pass) {
+            const uint32_t idx = tid + pass * 128u;
+            const uint32_t ti = idx >> 4u;
+            const uint32_t ri = idx & 15u;
+            if (row_base + ri < out_dim) {
+                out_f32[static_cast<uint64_t>(ti) * out_dim + (row_base + ri)] =
+                    smem.s_part[0u][0u][ti][ri] + smem.s_part[0u][1u][ti][ri]
+                    + smem.s_part[0u][2u][ti][ri] + smem.s_part[0u][3u][ti][ri];
+                if (16u + ti < t_total) {
+                    out_f32[static_cast<uint64_t>(16u + ti) * out_dim + (row_base + ri)] =
+                        smem.s_part[1u][0u][ti][ri] + smem.s_part[1u][1u][ti][ri]
+                        + smem.s_part[1u][2u][ti][ri] + smem.s_part[1u][3u][ti][ri];
+                }
+            }
+        }
+        return;
+    }
 
     float acc[8];
     #pragma unroll
@@ -6936,13 +7385,12 @@ void ferrite_w91_shexp_fwht_down_f32_wmma_t16(
         const uint32_t g_base = k0 >> 7u;
         const uint32_t g = g_base + wave;
 
-        // Overlap coalesced w_i8 loads (16 rows x 512 B) with Step 1 FWHT-128.
         uint4 pw[4];
         #pragma unroll
         for (uint32_t p = 0u; p < 4u; ++p) {
             const uint32_t r_global = min(row_base + wave + p * 4u, out_dim - 1u);
             pw[p] = (k0 + lane * 16u < k_dim)
-                ? *reinterpret_cast<const uint4*>(
+                ? ferrite_dense_load_nt_u4(
                     w_i8 + static_cast<uint64_t>(r_global) * k_dim + k0 + lane * 16u)
                 : make_uint4(0u, 0u, 0u, 0u);
         }
@@ -6951,7 +7399,7 @@ void ferrite_w91_shexp_fwht_down_f32_wmma_t16(
             const uint32_t r = tid >> 2u;
             const uint32_t sg = tid & 3u;
             smem.st.s_ws[sg][r] = (g_base + sg < groups)
-                ? w_scales_bf16[static_cast<uint64_t>(min(row_base + r, out_dim - 1u)) * groups + (g_base + sg)]
+                ? ferrite_dense_load_nt_u16(w_scales_bf16 + static_cast<uint64_t>(min(row_base + r, out_dim - 1u)) * groups + (g_base + sg))
                 : 0u;
         }
 
@@ -7014,7 +7462,7 @@ void ferrite_w91_shexp_fwht_down_f32_wmma_t16(
 
     #pragma unroll
     for (uint32_t j = 0u; j < 8u; ++j) {
-        smem.s_part[wave][c][h * 8u + j] = acc[j];
+        smem.s_part[0u][wave][c][h * 8u + j] = acc[j];
     }
     ferrite_w81_lds_barrier();
 
@@ -7024,8 +7472,8 @@ void ferrite_w91_shexp_fwht_down_f32_wmma_t16(
         const uint32_t ti = idx >> 4u;
         const uint32_t ri = idx & 15u;
         if (ti < t_cnt && row_base + ri < out_dim) {
-            const float sum = smem.s_part[0][ti][ri] + smem.s_part[1][ti][ri]
-                            + smem.s_part[2][ti][ri] + smem.s_part[3][ti][ri];
+            const float sum = smem.s_part[0u][0u][ti][ri] + smem.s_part[0u][1u][ti][ri]
+                            + smem.s_part[0u][2u][ti][ri] + smem.s_part[0u][3u][ti][ri];
             out_f32[static_cast<uint64_t>(t0 + ti) * out_dim + (row_base + ri)] = sum;
         }
     }
@@ -7040,20 +7488,25 @@ void ferrite_w91_dense_bf16_proj_wmma_t16(
     uint32_t out_dim,
     uint32_t t_total
 ) {
-    constexpr uint32_t kPitch = 520u; // 512 + 8 uint16_t = 1040 B -> 16-B aligned, zero ds_read_b128 conflicts
+    constexpr uint32_t kPitch = 512u;   // 16 x 512 u16 = 16 KiB; 16-B XOR swizzle -> <= 32 KiB total LDS (4 CTAs/WGP)
+    constexpr uint32_t kPitch32 = 264u; // 256 + 8 u16 = 528 B -> 16-B aligned, single-weight-pass dual-M-tile (T=17..32)
 
     const uint32_t n0 = blockIdx.x * 16u;
-    const uint32_t t0 = ferrite_block_y() * 16u;
+    const bool dual_t32 = (gridDim.y == 1u) && (t_total > 16u) && (t_total <= 32u);
+    const uint32_t t0 = dual_t32 ? 0u : (ferrite_block_y() * 16u);
     if (n0 >= out_dim || t0 >= t_total || k_dim == 0u) return;
-
-    const uint32_t t_cnt = min(16u, t_total - t0);
 
     union W91Bf16Smem {
         struct {
-            __align__(16) uint16_t s_w[16u * kPitch];
-            __align__(16) uint16_t s_x[16u * kPitch];
-        } st;
+            __align__(16) uint16_t s_w[16u * kPitch]; // 16,384 B
+            __align__(16) uint16_t s_x[16u * kPitch]; // 16,384 B
+        } st; // 32,768 B EXACTLY
+        struct {
+            __align__(16) uint16_t s_w[16u * kPitch32]; // 8,448 B
+            __align__(16) uint16_t s_x[32u * kPitch32]; // 16,896 B
+        } st32; // 25,344 B
         float s_part[8u][16u][17u];
+        float s_part32[2u][4u][16u][17u];
     };
     __shared__ W91Bf16Smem smem;
 
@@ -7068,6 +7521,92 @@ void ferrite_w91_dense_bf16_proj_wmma_t16(
     const uint16_t* const w_ptr0 = w_bf16 + static_cast<uint64_t>(r0) * k_dim + lane * 8u;
     const uint16_t* const w_ptr1 = w_bf16 + static_cast<uint64_t>(r1) * k_dim + lane * 8u;
 
+    if (dual_t32) {
+        const uint32_t k_grp = wave & 3u;
+        const uint32_t m_half = wave >> 2u;
+        const bool x2_live = (16u + wave < t_total);
+        const bool x3_live = (24u + wave < t_total);
+        const uint16_t* const x_ptr0 = x_bf16 + static_cast<uint64_t>(wave) * k_dim + lane * 8u;
+        const uint16_t* const x_ptr1 = x_bf16 + static_cast<uint64_t>(8u + wave) * k_dim + lane * 8u;
+        const uint16_t* const x_ptr2 = x_bf16 + static_cast<uint64_t>(min(16u + wave, t_total - 1u)) * k_dim + lane * 8u;
+        const uint16_t* const x_ptr3 = x_bf16 + static_cast<uint64_t>(min(24u + wave, t_total - 1u)) * k_dim + lane * 8u;
+
+        uint4 pw0, pw1, px0, px1;
+        uint4 px2 = {0u, 0u, 0u, 0u}, px3 = {0u, 0u, 0u, 0u};
+
+        auto prefetch32 = [&](uint32_t k0) {
+            if (k0 + 256u <= k_dim) {
+                pw0 = ferrite_dense_load_nt_u4(w_ptr0 + k0);
+                pw1 = ferrite_dense_load_nt_u4(w_ptr1 + k0);
+                px0 = *reinterpret_cast<const uint4*>(x_ptr0 + k0);
+                px1 = *reinterpret_cast<const uint4*>(x_ptr1 + k0);
+                if (x2_live) px2 = *reinterpret_cast<const uint4*>(x_ptr2 + k0);
+                if (x3_live) px3 = *reinterpret_cast<const uint4*>(x_ptr3 + k0);
+            } else {
+                const uint32_t col = lane * 8u;
+                pw0 = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                pw1 = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                px0 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                px1 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                if (x2_live) px2 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr2 + k0) : make_uint4(0u, 0u, 0u, 0u);
+                if (x3_live) px3 = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr3 + k0) : make_uint4(0u, 0u, 0u, 0u);
+            }
+        };
+
+        ferrite_w38_f32v acc32 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        prefetch32(0u);
+
+        const uint32_t k_wave_off32 = k_grp * 64u;
+        const uint16_t* const sw_read32 = smem.st32.s_w + c * kPitch32 + k_wave_off32 + h * 8u;
+        const uint16_t* const sx_read32 = smem.st32.s_x + (m_half * 16u + c) * kPitch32 + k_wave_off32 + h * 8u;
+
+        #pragma unroll 1
+        for (uint32_t k0 = 0u; k0 < k_dim; k0 += 256u) {
+            *reinterpret_cast<uint4*>(smem.st32.s_w + wave * kPitch32 + lane * 8u) = pw0;
+            *reinterpret_cast<uint4*>(smem.st32.s_w + (8u + wave) * kPitch32 + lane * 8u) = pw1;
+            *reinterpret_cast<uint4*>(smem.st32.s_x + wave * kPitch32 + lane * 8u) = px0;
+            *reinterpret_cast<uint4*>(smem.st32.s_x + (8u + wave) * kPitch32 + lane * 8u) = px1;
+            if (x2_live) *reinterpret_cast<uint4*>(smem.st32.s_x + (16u + wave) * kPitch32 + lane * 8u) = px2;
+            if (x3_live) *reinterpret_cast<uint4*>(smem.st32.s_x + (24u + wave) * kPitch32 + lane * 8u) = px3;
+            ferrite_w81_lds_barrier();
+
+            if (k0 + 256u < k_dim) prefetch32(k0 + 256u);
+
+            if (k0 + k_wave_off32 < k_dim) {
+                #pragma unroll
+                for (uint32_t ks = 0u; ks < 4u; ++ks) {
+                    if (k0 + k_wave_off32 + ks * 16u < k_dim) {
+                        const ferrite_w83_bf16v af = *reinterpret_cast<const ferrite_w83_bf16v*>(sw_read32 + ks * 16u);
+                        const ferrite_w83_bf16v bf = *reinterpret_cast<const ferrite_w83_bf16v*>(sx_read32 + ks * 16u);
+                        acc32 = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, acc32);
+                    }
+                }
+            }
+            ferrite_w81_lds_barrier();
+        }
+
+        #pragma unroll
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            smem.s_part32[m_half][k_grp][c][h * 8u + j] = acc32[j];
+        }
+        ferrite_w81_lds_barrier();
+
+        const uint32_t ti = tid >> 4u;
+        const uint32_t ri = tid & 15u;
+        if (n0 + ri < out_dim) {
+            out_f32[static_cast<uint64_t>(ti) * out_dim + (n0 + ri)] =
+                smem.s_part32[0u][0u][ti][ri] + smem.s_part32[0u][1u][ti][ri]
+                + smem.s_part32[0u][2u][ti][ri] + smem.s_part32[0u][3u][ti][ri];
+            if (16u + ti < t_total) {
+                out_f32[static_cast<uint64_t>(16u + ti) * out_dim + (n0 + ri)] =
+                    smem.s_part32[1u][0u][ti][ri] + smem.s_part32[1u][1u][ti][ri]
+                    + smem.s_part32[1u][2u][ti][ri] + smem.s_part32[1u][3u][ti][ri];
+            }
+        }
+        return;
+    }
+
+    const uint32_t t_cnt = min(16u, t_total - t0);
     const bool x0_live = (wave < t_cnt);
     const bool x1_live = (8u + wave < t_cnt);
     const uint16_t* const x_ptr0 = x_bf16 + static_cast<uint64_t>(t0 + min(wave, t_cnt - 1u)) * k_dim + lane * 8u;
@@ -7079,10 +7618,10 @@ void ferrite_w91_dense_bf16_proj_wmma_t16(
 
     auto prefetch_chunk = [&](uint32_t k0) {
         if (k0 + 512u <= k_dim) {
-            pw0a = *reinterpret_cast<const uint4*>(w_ptr0 + k0);
-            pw0b = *reinterpret_cast<const uint4*>(w_ptr0 + k0 + 256u);
-            pw1a = *reinterpret_cast<const uint4*>(w_ptr1 + k0);
-            pw1b = *reinterpret_cast<const uint4*>(w_ptr1 + k0 + 256u);
+            pw0a = ferrite_dense_load_nt_u4(w_ptr0 + k0);
+            pw0b = ferrite_dense_load_nt_u4(w_ptr0 + k0 + 256u);
+            pw1a = ferrite_dense_load_nt_u4(w_ptr1 + k0);
+            pw1b = ferrite_dense_load_nt_u4(w_ptr1 + k0 + 256u);
             if (x0_live) {
                 px0a = *reinterpret_cast<const uint4*>(x_ptr0 + k0);
                 px0b = *reinterpret_cast<const uint4*>(x_ptr0 + k0 + 256u);
@@ -7093,10 +7632,10 @@ void ferrite_w91_dense_bf16_proj_wmma_t16(
             }
         } else {
             const uint32_t col = lane * 8u;
-            pw0a = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
-            pw0b = (k0 + 256u + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr0 + k0 + 256u) : make_uint4(0u, 0u, 0u, 0u);
-            pw1a = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
-            pw1b = (k0 + 256u + col < k_dim) ? *reinterpret_cast<const uint4*>(w_ptr1 + k0 + 256u) : make_uint4(0u, 0u, 0u, 0u);
+            pw0a = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+            pw0b = (k0 + 256u + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr0 + k0 + 256u) : make_uint4(0u, 0u, 0u, 0u);
+            pw1a = (k0 + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+            pw1b = (k0 + 256u + col < k_dim) ? ferrite_dense_load_nt_u4(w_ptr1 + k0 + 256u) : make_uint4(0u, 0u, 0u, 0u);
             if (x0_live) {
                 px0a = (k0 + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr0 + k0) : make_uint4(0u, 0u, 0u, 0u);
                 px0b = (k0 + 256u + col < k_dim) ? *reinterpret_cast<const uint4*>(x_ptr0 + k0 + 256u) : make_uint4(0u, 0u, 0u, 0u);
@@ -7112,22 +7651,26 @@ void ferrite_w91_dense_bf16_proj_wmma_t16(
     prefetch_chunk(0u);
 
     const uint32_t k_wave_off = wave * 64u;
-    const uint16_t* const sw_read = smem.st.s_w + c * kPitch + k_wave_off + h * 8u;
-    const uint16_t* const sx_read = smem.st.s_x + c * kPitch + k_wave_off + h * 8u;
+    const uint32_t swiz_w = wave << 3u;
+    const uint32_t wr_col_a = (lane * 8u) ^ swiz_w;
+    const uint32_t wr_col_b = (256u + lane * 8u) ^ swiz_w;
+    const uint16_t* const sw_read_base = smem.st.s_w + c * kPitch + k_wave_off;
+    const uint16_t* const sx_read_base = smem.st.s_x + c * kPitch + k_wave_off;
+    const uint32_t ch_swiz = ((c & 7u) ^ h) << 3u;
 
     #pragma unroll 1
     for (uint32_t k0 = 0u; k0 < k_dim; k0 += 512u) {
-        *reinterpret_cast<uint4*>(smem.st.s_w + wave * kPitch + lane * 8u) = pw0a;
-        *reinterpret_cast<uint4*>(smem.st.s_w + wave * kPitch + 256u + lane * 8u) = pw0b;
-        *reinterpret_cast<uint4*>(smem.st.s_w + (8u + wave) * kPitch + lane * 8u) = pw1a;
-        *reinterpret_cast<uint4*>(smem.st.s_w + (8u + wave) * kPitch + 256u + lane * 8u) = pw1b;
+        *reinterpret_cast<uint4*>(smem.st.s_w + wave * kPitch + wr_col_a) = pw0a;
+        *reinterpret_cast<uint4*>(smem.st.s_w + wave * kPitch + wr_col_b) = pw0b;
+        *reinterpret_cast<uint4*>(smem.st.s_w + (8u + wave) * kPitch + wr_col_a) = pw1a;
+        *reinterpret_cast<uint4*>(smem.st.s_w + (8u + wave) * kPitch + wr_col_b) = pw1b;
         if (x0_live) {
-            *reinterpret_cast<uint4*>(smem.st.s_x + wave * kPitch + lane * 8u) = px0a;
-            *reinterpret_cast<uint4*>(smem.st.s_x + wave * kPitch + 256u + lane * 8u) = px0b;
+            *reinterpret_cast<uint4*>(smem.st.s_x + wave * kPitch + wr_col_a) = px0a;
+            *reinterpret_cast<uint4*>(smem.st.s_x + wave * kPitch + wr_col_b) = px0b;
         }
         if (x1_live) {
-            *reinterpret_cast<uint4*>(smem.st.s_x + (8u + wave) * kPitch + lane * 8u) = px1a;
-            *reinterpret_cast<uint4*>(smem.st.s_x + (8u + wave) * kPitch + 256u + lane * 8u) = px1b;
+            *reinterpret_cast<uint4*>(smem.st.s_x + (8u + wave) * kPitch + wr_col_a) = px1a;
+            *reinterpret_cast<uint4*>(smem.st.s_x + (8u + wave) * kPitch + wr_col_b) = px1b;
         }
         ferrite_w81_lds_barrier();
 
@@ -7139,8 +7682,9 @@ void ferrite_w91_dense_bf16_proj_wmma_t16(
             #pragma unroll
             for (uint32_t ks = 0u; ks < 4u; ++ks) {
                 if (k0 + k_wave_off + ks * 16u < k_dim) {
-                    const ferrite_w83_bf16v af = *reinterpret_cast<const ferrite_w83_bf16v*>(sw_read + ks * 16u);
-                    const ferrite_w83_bf16v bf = *reinterpret_cast<const ferrite_w83_bf16v*>(sx_read + ks * 16u);
+                    const uint32_t off = (ks << 4u) ^ ch_swiz;
+                    const ferrite_w83_bf16v af = *reinterpret_cast<const ferrite_w83_bf16v*>(sw_read_base + off);
+                    const ferrite_w83_bf16v bf = *reinterpret_cast<const ferrite_w83_bf16v*>(sx_read_base + off);
                     acc = __builtin_amdgcn_wmma_f32_16x16x16_bf16_w32_gfx12(af, bf, acc);
                 }
             }
@@ -7165,5 +7709,3 @@ void ferrite_w91_dense_bf16_proj_wmma_t16(
         out_f32[static_cast<uint64_t>(t0 + ti) * out_dim + (n0 + ri)] = sum;
     }
 }
-
-

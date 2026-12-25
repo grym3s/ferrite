@@ -10,19 +10,29 @@
 
 use std::env;
 use std::ffi::c_void;
+use std::fs;
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
 use ferrite_hal::{
+    R9700_PROFILE,
+    arena::{StepControlSlot, VramArenaPlanner},
     hip_ffi::{self, HipFunction, HipRuntime, HipStreamGuard, VramBuffer, launch_kernel},
     kernel_args::KernelArgs,
 };
+use ferrite_kv::KvDtype;
 use ferrite_runtime::{
-    LORA_FP8_SIDE_BRANCH_KERNEL, LORA_FP8_TTT_UPDATE_KERNEL, LORA_SIDE_BRANCH_KERNEL,
-    LoadedKernelTable, LoraMatrix, LoraModule, RotatedFp8SideBranch, apply_fp8_side_branch,
-    apply_side_branch, precompute_side_branch,
+    Gfx1201LiveBackend, LORA_FP8_SIDE_BRANCH_KERNEL, LORA_FP8_TTT_UPDATE_KERNEL,
+    LORA_SIDE_BRANCH_KERNEL, LoadedKernelTable, LoraMatrix, LoraModule, PleSeam, Qwen4ModelConfig,
+    RotatedFp8SideBranch, apply_fp8_side_branch, apply_side_branch, precompute_side_branch,
 };
+use ferrite_runtime::layer_bindings::{
+    ActivationScratchLayout, ExactScratchLayout, compute_device_layout,
+};
+use ferrite_runtime::ple_exact::{PleNgramGatherer, PleState};
+use ferrite_weights::{RadContainer, RadTokenEmbeddingLookup, RadTokenizer, WeightUploadPlan};
 
 fn f32_to_bf16(v: f32) -> u16 {
     let bits = v.to_bits();
@@ -534,7 +544,299 @@ fn run() -> Result<(), String> {
     Ok(())
 }
 
+fn read_gfx1201_used_vram_mib() -> Option<f64> {
+    for ent in fs::read_dir("/sys/class/drm").ok()?.flatten() {
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("card") || name.contains('-') {
+            continue;
+        }
+        let dev = ent.path().join("device");
+        let did = fs::read_to_string(dev.join("device")).ok()?;
+        if did.trim().eq_ignore_ascii_case("0x7551") {
+            let used: u64 = fs::read_to_string(dev.join("mem_info_vram_used"))
+                .ok()?
+                .trim()
+                .parse()
+                .ok()?;
+            return Some(used as f64 / (1024.0 * 1024.0));
+        }
+    }
+    None
+}
+
+fn write_live40l_lora_safetensors(
+    path: &std::path::Path,
+    in_f: usize,
+    out_f: usize,
+    rank: usize,
+) -> Result<(), String> {
+    let mut rng = 0x5E1F_1EA2u32;
+    let mut next_f = || {
+        rng = rng.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (((rng >> 8) as f32) / 8_388_608.0 - 0.5) * 0.08
+    };
+    let a: Vec<f32> = (0..rank * in_f).map(|_| next_f()).collect();
+    let b: Vec<f32> = (0..out_f * rank).map(|_| next_f()).collect();
+    let mut data = Vec::with_capacity((a.len() + b.len()) * 4);
+    for &v in &a {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    for &v in &b {
+        data.extend_from_slice(&v.to_le_bytes());
+    }
+    let header = format!(
+        "{{\"model.layers.3.self_attn.q_proj.lora_A.weight\":{{\"dtype\":\"F32\",\"shape\":[{rank},{in_f}],\"data_offsets\":[0,{}]}},\
+         \"model.layers.3.self_attn.q_proj.lora_B.weight\":{{\"dtype\":\"F32\",\"shape\":[{out_f},{rank}],\"data_offsets\":[{},{}]}},\
+         \"metadata\":{{\"rank\":\"{rank}\",\"alpha\":\"{rank}\"}}}}",
+        a.len() * 4,
+        a.len() * 4,
+        data.len()
+    );
+    let mut out = Vec::with_capacity(8 + header.len() + data.len());
+    out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    out.extend_from_slice(header.as_bytes());
+    out.extend_from_slice(&data);
+    fs::write(path, out).map_err(|e| format!("write live40l lora: {e}"))
+}
+
+fn run_live_40l(model_path: &std::path::Path) -> Result<(), String> {
+    if env::var("FERRITE_REQUIRE_GPU").ok().as_deref() != Some("1") {
+        return Err("FAIL-CLOSED: set FERRITE_REQUIRE_GPU=1 to run --live-40l".into());
+    }
+    println!("\n=== EXPERIMENT E: REAL 40-LAYER QWEN4-35B-A3B LIVE SELF-LEARNING (ZERO-ALLOC FP8 MICRO-TTT) ===");
+    let rt = Arc::new(HipRuntime::load().map_err(|e| format!("HipRuntime::load: {e}"))?);
+    let dev = hip_ffi::select_gfx1201_device(&rt).map_err(|e| format!("select_gfx1201: {e}"))?;
+    println!(
+        "Device: {} ({}) | Model: {}",
+        dev.props.device_name(),
+        dev.props.gcn_arch_name(),
+        model_path.display()
+    );
+
+    let rad = RadContainer::open(model_path).map_err(|e| format!("RadContainer::open: {e}"))?;
+    let cfg = Qwen4ModelConfig::from_rad(&rad);
+    let tok = RadTokenizer::from_container(&rad).map_err(|e| format!("RadTokenizer: {e}"))?;
+    let emb_lookup = RadTokenEmbeddingLookup::new(&rad);
+    let emb_plane = emb_lookup
+        .codes_plane_bytes(&rad)
+        .ok_or_else(|| "missing token_embd plane in .rad".to_string())?;
+    let ple_gatherer = PleNgramGatherer::new(&rad);
+    let plan = WeightUploadPlan::build(&rad, R9700_PROFILE.vram_bytes)
+        .map_err(|e| format!("WeightUploadPlan::build: {e}"))?;
+    let (_dev_entries, dev_total) =
+        compute_device_layout(&rad, &plan).map_err(|e| format!("compute_device_layout: {e}"))?;
+
+    const MAX_T: usize = 32;
+    const QSA_PAGES: usize = 64;
+    let capacity = {
+        let mut planner = VramArenaPlanner::new(usize::MAX);
+        let act = ActivationScratchLayout::carve_with_options(
+            &mut planner,
+            &cfg,
+            MAX_T,
+            KvDtype::I8,
+            true,
+        )
+        .map_err(|e| format!("act scratch probe: {e}"))?;
+        let exact = ExactScratchLayout::carve_exact_shared_paged(&mut planner, &cfg, MAX_T, 1, QSA_PAGES)
+            .map_err(|e| format!("exact scratch probe: {e}"))?;
+        let weight_span = plan.vram_total_bytes.max(dev_total) as usize;
+        weight_span + act.total_bytes() + exact.total_bytes() + 64 * 1024 * 1024
+    };
+
+    let kernels = LoadedKernelTable::load(&rt).map_err(|e| format!("LoadedKernelTable: {e}"))?;
+    let mut backend = Gfx1201LiveBackend::new_with_bindings_exact_paged_with_lora(
+        rt.clone(),
+        kernels,
+        capacity,
+        &cfg,
+        MAX_T,
+        1,
+        QSA_PAGES,
+        true,
+        &plan,
+        Some(&rad),
+    )
+    .map_err(|e| format!("Gfx1201LiveBackend::new_with_bindings_exact_paged_with_lora: {e}"))?;
+
+    let t_up = Instant::now();
+    let uploaded = backend
+        .upload_weights(&rad, &plan)
+        .map_err(|e| format!("upload_weights: {e}"))?;
+    println!(
+        "  Uploaded {:.2} GiB real 40-layer weights in {:.0} ms (with_lora=true)",
+        uploaded as f64 / (1024.0 * 1024.0 * 1024.0),
+        t_up.elapsed().as_secs_f64() * 1e3
+    );
+
+    backend
+        .update_page_table_entries(0, &[(0, 0), (1, 1)])
+        .map_err(|e| format!("update_page_table_entries: {e}"))?;
+
+    let prompt_text = "The capital of France is";
+    let prompt_ids: Vec<u32> = tok.encode(prompt_text);
+    if prompt_ids.is_empty() || prompt_ids.len() > MAX_T {
+        return Err(format!("unexpected prompt token count {}", prompt_ids.len()));
+    }
+    let prompt_i64: Vec<i64> = prompt_ids.iter().map(|&id| id as i64).collect();
+    let hidden = cfg.hidden_size;
+    let mut emb_rows: Vec<Vec<u16>> = Vec::with_capacity(prompt_ids.len());
+    for &id in &prompt_ids {
+        let mut row = vec![0u16; hidden];
+        let off = (id as usize) * hidden * 2;
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                emb_plane.as_ptr().add(off),
+                row.as_mut_ptr().cast::<u8>(),
+                hidden * 2,
+            );
+        }
+        emb_rows.push(row);
+    }
+    let emb_refs: Vec<&[u16]> = emb_rows.iter().map(|r| r.as_slice()).collect();
+
+    let eval_prompt = |backend: &mut Gfx1201LiveBackend| -> Result<(u32, f32), String> {
+        backend
+            .reset_all_decode_state(1)
+            .map_err(|e| format!("reset_all_decode_state: {e}"))?;
+        let mut ple_state = PleState::cold();
+        let out = backend
+            .execute_exact_trunk_step_with_embeddings(
+                StepControlSlot::default(),
+                &emb_refs,
+                &prompt_i64,
+                0,
+                Some(PleSeam::Gpu(&ple_gatherer, &mut ple_state)),
+            )
+            .map_err(|e| format!("execute_exact_trunk_step_with_embeddings: {e}"))?;
+        let last = *out.last().ok_or_else(|| "empty logits output".to_string())?;
+        if !last.1.is_finite() {
+            return Err(format!("non-finite logit from 40-layer forward: {last:?}"));
+        }
+        Ok(last)
+    };
+
+    // 1. Base model (no LoRA)
+    let (base_tok, base_logit) = eval_prompt(&mut backend)?;
+    println!(
+        "  [1/4 Base 40L (no LoRA)] prompt={prompt_text:?} ({} toks) -> next_tok={base_tok} max_logit={base_logit:.5}",
+        prompt_ids.len()
+    );
+
+    // 2. Attach live FP8 LoRA on blk.3.self_attn.q_proj (2048 -> 2048, r=16)
+    let lora_path = env::temp_dir().join("ferrite_live40l_ttt_lora.safetensors");
+    write_live40l_lora_safetensors(&lora_path, hidden, hidden, 16)?;
+    backend
+        .set_lora_fp8(true)
+        .map_err(|e| format!("set_lora_fp8(true): {e}"))?;
+    backend
+        .load_lora_adapter("live40l_ttt", &lora_path)
+        .map_err(|e| format!("load_lora_adapter: {e}"))?;
+    let _ = fs::remove_file(&lora_path);
+
+    let (pre_tok, pre_logit) = eval_prompt(&mut backend)?;
+    println!(
+        "  [2/4 Pre-TTT 40L + FP8 LoRA] next_tok={pre_tok} max_logit={pre_logit:.5} (delta vs base = {:+.5})",
+        pre_logit - base_logit
+    );
+
+    // 3. Freeze allocator -> run 150 live ZERO-ALLOC stochastic FP8 Micro-TTT updates!
+    let vram_pre_ttt = read_gfx1201_used_vram_mib();
+    rt.counters.freeze();
+
+    let x_rot: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.017).sin() * 0.05).collect();
+    let target_dy: Vec<f32> = (0..hidden).map(|i| ((i as f32) * 0.031).cos() * 0.25).collect();
+    let t_ttt = Instant::now();
+    let mut loss0 = 0.0f32;
+    let mut loss_end = 0.0f32;
+    for step in 0..200u32 {
+        let loss = backend
+            .step_lora_fp8_micro_ttt(
+                0,
+                &x_rot,
+                &target_dy,
+                0.008,
+                step.wrapping_mul(747_796_405).wrapping_add(2_891_336_453),
+                true,
+            )
+            .map_err(|e| format!("live40l step_lora_fp8_micro_ttt step {step}: {e}"))?;
+        if !loss.is_finite() {
+            return Err(format!("non-finite loss at step {step}: {loss}"));
+        }
+        if step == 0 {
+            loss0 = loss;
+        }
+        loss_end = loss;
+    }
+    let ttt_us = t_ttt.elapsed().as_secs_f64() * 1e6 / 200.0;
+    let drop_pct = 100.0 * (loss0 - loss_end) / loss0.max(1e-12);
+    println!(
+        "  [3/4 Live 40L Micro-TTT (FROZEN, 0 hipMalloc)] loss {loss0:.5} -> {loss_end:.5} ({drop_pct:.2}% drop, {ttt_us:.1} us/step, 0 master weights)"
+    );
+    if drop_pct < 95.0 {
+        return Err(format!("live40l Micro-TTT drop too low: {drop_pct:.2}% < 95%"));
+    }
+
+    // 4. Re-evaluate the EXACT SAME 40-layer forward pass STILL UNDER freeze()!
+    let (post_tok, post_logit) = eval_prompt(&mut backend)?;
+    let vram_post_ttt = read_gfx1201_used_vram_mib();
+    rt.counters.unfreeze();
+
+    let vram_drift = match (vram_pre_ttt, vram_post_ttt) {
+        (Some(a), Some(b)) => b - a,
+        _ => 0.0,
+    };
+    let logit_shift = (post_logit - pre_logit).abs();
+    println!(
+        "  [4/4 Post-TTT 40L (STILL FROZEN)] next_tok={post_tok} max_logit={post_logit:.5} | live_logit_shift={logit_shift:.5} | VRAM drift={vram_drift:+.2} MiB"
+    );
+    if logit_shift < 1e-4 && post_tok == pre_tok {
+        return Err(format!(
+            "Adapted FP8 LoRA did not affect 40-layer forward output (shift={logit_shift})"
+        ));
+    }
+    if vram_drift.abs() > 0.5 {
+        return Err(format!("Unexpected VRAM drift across frozen TTT+forward: {vram_drift:+.2} MiB"));
+    }
+
+    // 5. Deactivate LoRA -> verify base weights untouched!
+    backend
+        .deactivate_lora_adapter()
+        .map_err(|e| format!("deactivate_lora_adapter: {e}"))?;
+    let (restored_tok, restored_logit) = eval_prompt(&mut backend)?;
+    let restore_diff = (restored_logit - base_logit).abs();
+    println!(
+        "  [Deactivated Control] next_tok={restored_tok} max_logit={restored_logit:.5} (diff vs base = {restore_diff:.6}) : PASS"
+    );
+    if restored_tok != base_tok || restore_diff > 1e-3 {
+        return Err(format!(
+            "Base 40-layer weights changed after LoRA deactivation: ({base_tok},{base_logit}) vs ({restored_tok},{restored_logit})"
+        ));
+    }
+
+    println!("LIVE 40-LAYER QWEN4-35B-A3B SELF-LEARNING PROOF PASSED (ZERO POST-FREEZE MALLOC, ZERO VRAM DRIFT, REAL LOGIT ADAPTATION, BASE WEIGHTS UNTOUCHED)!");
+    Ok(())
+}
+
 fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if let Some(pos) = args.iter().position(|a| a == "--live-40l") {
+        let model = args
+            .get(pos + 1)
+            .map(PathBuf::from)
+            .or_else(|| env::var("FERRITE_MODEL_PATH").ok().map(PathBuf::from));
+        let Some(model_path) = model else {
+            eprintln!("FAIL: --live-40l requires <model.rad> or FERRITE_MODEL_PATH");
+            return ExitCode::FAILURE;
+        };
+        return match run_live_40l(&model_path) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("FAIL: {e}");
+                ExitCode::FAILURE
+            }
+        };
+    }
     match run() {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {

@@ -114,7 +114,7 @@ use crate::layer_bindings::{
     ActivationScratchLayout, ExactScratchLayout, EXACT_HC_LOW_RANK,
     EXACT_QSA_PAGE_SLOTS, EXACT_QSA_SELECTED_STRIDE, GDN_CONV_CHANNELS, GDN_CONV_MAX_SPEC,
     GDN_STATE_MIN_HEADS, LORA_A_BYTES, LORA_B_BYTES, LORA_DESC_BYTES, LORA_DESC_SLOT_BYTES,
-    LORA_MAX_IN, ModelWeightBindings, QSA_NORM_KV_HEADS, QSA_NORM_Q_HEADS, QSA_NORM_TASKS,
+    LORA_MAX_IN, LORA_MAX_OUT, ModelWeightBindings, QSA_NORM_KV_HEADS, QSA_NORM_Q_HEADS, QSA_NORM_TASKS,
     QSA_ROPE_ROWS, compute_device_layout, lora_enabled_from_env, qsa_fill_selected_pages,
     qsa_page_mapping, qsa_pages_from_env, rope_cos_at, rope_sin_at,
 };
@@ -134,7 +134,7 @@ use crate::hybrid_moe_zen5::{
 };
 use crate::novel_silicon_state::{
     GpuAutonomousAqlDeviceState, HybridMoeZen5DeviceState, RtQsaBvh8DeviceLayer,
-    Swmmac24DeviceLayer, Swmmac24ProjKind, Xdna2HippocampusDeviceState, alloc_vram_guarded,
+    Swmmac24DeviceLayer, Swmmac24ProjKind, Xdna2HippocampusDeviceState,
 };
 use crate::rt_qsa_bvh8::{
     RT_QSA_BVH8_SELECT_KERNEL, rt_qsa_bvh8_enabled_from_env, rt_qsa_bvh8_radius_from_env,
@@ -376,10 +376,39 @@ fn aql_concurrent_default() -> bool {
         .unwrap_or(true)
 }
 
+/// Opt-in chained HSA AQL launches with `HSA_FENCE_SCOPE_NONE` acquire on
+/// packets `1..N` (`FERRITE_AQL_CHAINED_NO_ACQ=1`, default `false` — gfx1201
+/// kernels rely on CP `acq=AGENT` GL0/GL1 invalidation between dispatches).
+fn aql_chained_no_acq_default() -> bool {
+    std::env::var("FERRITE_AQL_CHAINED_NO_ACQ")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// Opt-in elision of intermediate `HSA_FENCE_SCOPE_AGENT` release fences on
+/// packets `0..N-1` (`FERRITE_AQL_NO_REL=1`, keeping `acq=AGENT` on `1..N`
+/// and `rel=SYSTEM` on `N-1`).
+fn aql_no_intermediate_rel_default() -> bool {
+    std::env::var("FERRITE_AQL_NO_REL")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// Extend direct HSA AQL `OwnedAqlPassTape` dispatch (with async submit + wait)
+/// to wide prefill chunks (`T = 256..=2048`), replacing slow mid-prefill HIP
+/// graph captures (`FERRITE_AQL_PREFILL != "0"`, default `true` outside tests).
+fn aql_prefill_default() -> bool {
+    if let Ok(v) = std::env::var("FERRITE_AQL_PREFILL") {
+        return v != "0";
+    }
+    !cfg!(test) && std::env::var_os("FERRITE_NO_HIP_GRAPH").is_none()
+}
+
 /// Default LRU cap for compiled HSA AQL `OwnedAqlPassTape` entries
-/// (`FERRITE_MAX_AQL_TAPES` overrides). Each tape pins a device kernarg slab,
-/// so bounding the cache prevents unbounded VRAM/GTT growth.
-const DEFAULT_MAX_AQL_TAPES: usize = 160;
+/// (`FERRITE_MAX_AQL_TAPES` overrides). Sized at 256 so prewarmed greedy +
+/// sampling decode tapes (`C=1..=4, widths=4..=8, buckets=5`) coexist with
+/// prefill tapes with zero evictions.
+const DEFAULT_MAX_AQL_TAPES: usize = 256;
 
 /// Default LRU cap for exact-trunk HIP Graph executables
 /// (`FERRITE_MAX_EXACT_GRAPHS` overrides).
@@ -481,6 +510,11 @@ pub enum PleSeam<'a, 'b> {
     /// Wave 92: caller wrote BF16 PLE rows directly into [`Gfx1201LiveBackend::host_ple_e_mut_slice`];
     /// skip CPU staging copy and enqueue only `ple_e_bf16` async H2D.
     GpuHostPinned,
+    /// Pre-staged BF16 PLE rows already streamed into `prefill_ple_next_dev` on
+    /// `aux_stream` while the previous async prefill chunk executed on GPU;
+    /// orders via `prefill_ple_next_event` + `~0.04 ms` VRAM->VRAM D2D into
+    /// `exact.ple_e_bf16`.
+    GpuPreStagedDev(usize),
 }
 
 /// Pinned Qwen4-35B-A3B hidden size (2048). The w4nl WMMA down-projection
@@ -1162,7 +1196,8 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_router_topk8_fused_buildgrp"
         | "ferrite_w84_qsa_select_top512_1024"
         | "ferrite_w92_qsa_select_chunk_top512"
-        | "ferrite_w92_qsa_select_wide_sampled" => 1024,
+        | "ferrite_w92_qsa_select_wide_sampled"
+        | "ferrite_w99_moe_build_groups_m128_atomic" => 1024,
         "ferrite_dflash2_tap_gather"
         | "ferrite_qsa_usel_prefill_gqa8_i8"
         | "ferrite_qknorm_rope_kv_store_i8"
@@ -2072,7 +2107,8 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_router_topk8_fused_buildgrp"
         | "ferrite_w84_qsa_select_top512_1024"
         | "ferrite_w92_qsa_select_chunk_top512"
-        | "ferrite_w92_qsa_select_wide_sampled" => 1024,
+        | "ferrite_w92_qsa_select_wide_sampled"
+        | "ferrite_w99_moe_build_groups_m128_atomic" => 1024,
         // Wave 43A: the batched up-mix companion re-bodies as the
         // high-parallelism T_TILE = 4 / 256-thread form (8 waves; the
         // w43a_probe leg 2 A/B measured it 1.26x over the single at
@@ -2881,7 +2917,8 @@ pub(crate) fn exact_dispatch_geometry(
         }
         PlanPhase::ExactQsaKProj | PlanPhase::ExactQsaVProj => {
             if step.kernel == "ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16" {
-                [off.kv_out.div_ceil(16) as c_uint, 2, slots.div_ceil(16)]
+                let gz = if slots <= 32 { 1 } else { slots.div_ceil(16) };
+                [off.kv_out.div_ceil(16) as c_uint, 2, gz]
             } else {
                 let d = dense_proj_rows_per_block(step.kernel) as u64;
                 [((off.kv_out + d - 1) / d) as c_uint, slots, 1]
@@ -3156,8 +3193,15 @@ pub(crate) fn exact_dispatch_geometry(
             || step.kernel == "ferrite_w83_dense_bf16_proj_wmma_t32"
             || step.kernel == "ferrite_w85_hc_up_mix_pf4_quant_i8"
             || step.kernel == "ferrite_w87_hc_up_mix_pf4_quant_i8_nonorm"
+            || ((step.kernel == "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
+                || step.kernel == "ferrite_w90_hc_write_bf16_norm_read_fused_64cu"
+                || step.kernel == "ferrite_w90_hc_write_f32_norm_read_fused_64cu"
+                || step.kernel == "ferrite_w91_shexp_gate_up_silu_wmma_t16"
+                || step.kernel == "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
+                || step.kernel == "ferrite_w91_dense_bf16_proj_wmma_t16")
+                && grid[1] <= 32)
         {
-            // Wave 55A / 67A / 81 Phase 2: T_TILE = 32 dual-M-tile twins.
+            // Wave 55A / 67A / 81 Phase 2 / E11B / E13A: T_TILE = 32 dual-M-tile twins.
             32
         } else if step.kernel == "ferrite_hc_down_inj_fp8_wmma"
             || step.kernel == "ferrite_w81_hc_down_inj_fp8_wmma_lds"
@@ -4701,7 +4745,9 @@ pub(crate) fn pack_exact_args(
                 args.push(p(&scratch.grp_out_slots));
                 args.push(p(&scratch.grp_weights));
                 args.push(t as u32);
-                let mg = if step.kernel == "ferrite_w83_moe_build_groups_m128_fast" {
+                let mg = if step.kernel == "ferrite_w83_moe_build_groups_m128_fast"
+                    || step.kernel == "ferrite_w99_moe_build_groups_m128_atomic"
+                {
                     exact_moe_max_groups_m128(t as c_uint)
                 } else if step.kernel == "ferrite_w82_moe_build_groups_m64_fast" {
                     exact_moe_max_groups_m64(t as c_uint)
@@ -5668,11 +5714,18 @@ enum ExactEmitTarget<'a> {
     AqlRecord(&'a mut Vec<RecordedExactStep>),
 }
 
+/// Pre-compiled AQL PassTape plus optional mid-tape packet index where Layer-35
+/// DFlash2 tap gathering completes (`PlanPhase::DflashTapGather`, `layer == 36`).
+struct CompiledAqlTape {
+    tape: OwnedAqlPassTape,
+    tap_ready_pkt_idx: Option<usize>,
+}
+
 /// Wave 92: live direct-HSA AQL state for compiling and submitting whole-trunk
 /// [`OwnedAqlPassTape`]s without HIP graph overhead (`FERRITE_AQL_TAPE=1`).
 struct AqlTrunkState {
     // Field drop order is significant: tapes -> dispatcher -> executables -> rt.
-    tapes: HashMap<ExactGraphKey, OwnedAqlPassTape>,
+    tapes: HashMap<ExactGraphKey, CompiledAqlTape>,
     tape_lru: HashMap<ExactGraphKey, u64>,
     lru_tick: u64,
     max_tapes: usize,
@@ -5779,7 +5832,15 @@ impl AqlTrunkState {
         })
     }
 
-    fn compile_tape(&self, recorded: &mut [RecordedExactStep]) -> Result<OwnedAqlPassTape, RuntimeError> {
+    fn compile_tape(
+        &self,
+        recorded: &mut [RecordedExactStep],
+        chained_no_acq: bool,
+        no_intermediate_rel: bool,
+    ) -> Result<CompiledAqlTape, RuntimeError> {
+        let tap_ready_pkt_idx = recorded
+            .iter()
+            .position(|s| s.phase == PlanPhase::DflashTapGather && s.layer == Some(36));
         let mut compiled = Vec::with_capacity(recorded.len());
         for step in recorded.iter_mut() {
             let (desc, meta) = self.kernel_table.get(step.kernel).ok_or_else(|| {
@@ -5796,7 +5857,7 @@ impl AqlTrunkState {
                 barrier: step.barrier,
             });
         }
-        let tape = OwnedAqlPassTape::compile(
+        let tape = OwnedAqlPassTape::compile_with_fence_mode(
             self.rt.clone(),
             self.agent,
             self.kernarg_pool,
@@ -5804,8 +5865,13 @@ impl AqlTrunkState {
             self.hdp_flush,
             &compiled,
             self.faulted.clone(),
+            chained_no_acq,
+            no_intermediate_rel,
         )?;
-        Ok(tape)
+        Ok(CompiledAqlTape {
+            tape,
+            tap_ready_pkt_idx,
+        })
     }
 }
 
@@ -5961,6 +6027,22 @@ pub struct Gfx1201LiveBackend {
     /// [`save_recurrent_checkpoint`] so checkpoints avoid pageable OCuLink
     /// bounce buffers and pre-D2H zero-faulting.
     host_ckpt_staging: Option<PinnedHost>,
+    /// Lazy VRAM staging buffer (`~62 MiB`) for zero-stall mid-prefill
+    /// checkpoints: D2D copies into VRAM on `self.stream` (`~0.15 ms`), then
+    /// `aux_stream` streams PCIe D2H into `host_ckpt_staging` concurrently
+    /// while the next `~190 ms` prefill chunk runs on GPU.
+    ckpt_d2d_staging: Option<VramBuffer>,
+    /// Event ordering `aux_stream`'s checkpoint D2H after `self.stream`'s D2D.
+    ckpt_d2d_event: Option<HipEventGuard>,
+    /// True while `aux_stream` has an unsynchronized checkpoint D2H into
+    /// `host_ckpt_staging` in flight.
+    ckpt_d2h_inflight: bool,
+    /// Pre-allocated VRAM buffer (`max_batch * PLE_EMBED_DIM * 2`, ~20 MiB)
+    /// for overlapping the next prefill chunk's PLE H2D on `aux_stream` behind
+    /// the current async AQL prefill chunk.
+    prefill_ple_next_dev: Option<VramBuffer>,
+    /// Event ordering `self.stream`'s `0.04 ms` D2D after `aux_stream`'s H2D.
+    prefill_ple_next_event: Option<HipEventGuard>,
     /// Wave 18: pre-allocated zero buffer for the `moe_accum_f32` plane
     /// (`max_batch * 2048 * 4` bytes). `execute_step` H2D-copies the
     /// needed prefix before every `MoeDown` dispatch so the kernel's
@@ -6029,6 +6111,10 @@ pub struct Gfx1201LiveBackend {
     rt_qsa_bvh8_layers: Vec<Option<RtQsaBvh8DeviceLayer>>,
     /// Sequence slot that owns `rt_qsa_bvh8_layers` (`None` until built/synced).
     rt_qsa_bvh8_slot: Option<usize>,
+    /// Number of indexed pages in `rt_qsa_bvh8_layers` (enables warm-turn skip).
+    rt_qsa_bvh8_pages: usize,
+    /// `f32::to_bits()` radius used when building `rt_qsa_bvh8_layers`.
+    rt_qsa_bvh8_radius_bits: u32,
     /// Module #4A device-resident 2:4 sparse SWMMAC projection weights (empty = 0 B when off).
     swmmac_24_layers: HashMap<(usize, Swmmac24ProjKind), Swmmac24DeviceLayer>,
     /// Module #3 coherent R9700 <-> Zen 5 cold-MoE runtime (`None` = 0 B when off).
@@ -6150,6 +6236,10 @@ pub struct Gfx1201LiveBackend {
     aql_tape_enabled: bool,
     /// Wave 92: buffer-disjoint concurrent AQL packet scheduling toggle (`FERRITE_AQL_CONCURRENT != "0"`).
     aql_concurrent: bool,
+    /// Chained AQL launches with `acq = HSA_FENCE_SCOPE_NONE` on packets `1..N`.
+    aql_chained_no_acq: bool,
+    /// Extend direct HSA AQL `OwnedAqlPassTape` dispatch to wide prefill (`T = 256..=2048`).
+    aql_prefill: bool,
     /// Wave 92: prevents repeated lazy AQL init retries if HSA/AQL init fails.
     aql_init_failed: bool,
     /// Wave 92: lazy HSA AQL state (`OwnedAqlPassTape` cache + dispatcher).
@@ -6404,6 +6494,8 @@ impl Gfx1201LiveBackend {
             vpe61_vision: vpe61_vision_enabled_from_env(),
             rt_qsa_bvh8_layers: Vec::new(),
             rt_qsa_bvh8_slot: None,
+            rt_qsa_bvh8_pages: 0,
+            rt_qsa_bvh8_radius_bits: 0,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -6423,6 +6515,11 @@ impl Gfx1201LiveBackend {
             ],
             host_ple_e: host_bufs.ple_e,
             host_ckpt_staging: None,
+            ckpt_d2d_staging: None,
+            ckpt_d2d_event: None,
+            ckpt_d2h_inflight: false,
+            prefill_ple_next_dev: None,
+            prefill_ple_next_event: None,
             ple_prefaulted: false,
             bindings: None,
             tapes: HashMap::new(),
@@ -6452,6 +6549,8 @@ impl Gfx1201LiveBackend {
             prestaged_ctrl_snapshot: None,
             aql_tape_enabled: aql_tape_default(),
             aql_concurrent: aql_concurrent_default(),
+            aql_chained_no_acq: aql_chained_no_acq_default(),
+            aql_prefill: aql_prefill_default(),
             aql_init_failed: false,
             aql_state: None,
             exact_aql_tape_replays: 0,
@@ -6719,6 +6818,8 @@ impl Gfx1201LiveBackend {
             vpe61_vision: vpe61_vision_enabled_from_env(),
             rt_qsa_bvh8_layers: Vec::new(),
             rt_qsa_bvh8_slot: None,
+            rt_qsa_bvh8_pages: 0,
+            rt_qsa_bvh8_radius_bits: 0,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -6732,6 +6833,11 @@ impl Gfx1201LiveBackend {
             host_hc_out: vec![0.0f32; max_batch * cfg.hc_count * cfg.hidden_size],
             host_ple_e: host_bufs.ple_e,
             host_ckpt_staging: None,
+            ckpt_d2d_staging: None,
+            ckpt_d2d_event: None,
+            ckpt_d2h_inflight: false,
+            prefill_ple_next_dev: None,
+            prefill_ple_next_event: None,
             ple_prefaulted: false,
             bindings: Some(bindings),
             tapes: HashMap::new(),
@@ -6761,6 +6867,8 @@ impl Gfx1201LiveBackend {
             prestaged_ctrl_snapshot: None,
             aql_tape_enabled: aql_tape_default(),
             aql_concurrent: aql_concurrent_default(),
+            aql_chained_no_acq: aql_chained_no_acq_default(),
+            aql_prefill: aql_prefill_default(),
             aql_init_failed: false,
             aql_state: None,
             exact_aql_tape_replays: 0,
@@ -7076,9 +7184,44 @@ impl Gfx1201LiveBackend {
         self.restore_overlap
     }
 
+    /// Wait for any in-flight asynchronous HSA AQL pass tape submission.
+    fn wait_aql_inflight(&mut self) -> Result<(), RuntimeError> {
+        if let Some(aql) = self.aql_state.as_mut() {
+            if aql.dispatcher.has_inflight() {
+                if let Err(e) = aql.dispatcher.wait_inflight_tape(aql_submit_timeout_ns()) {
+                    aql.dispatcher.mark_faulted();
+                    aql.faulted.store(true, Ordering::Release);
+                    return Err(RuntimeError::Hal(e));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Evict ONLY cached graphs/tapes that can dispatch `ferrite_rt_qsa_bvh8_select_top512_v1`
+    /// (`qsa_score_bucket > 0 && batch_seqs == 1 && (T == 1 || T >= 32 || ALL_T=1)`),
+    /// preserving all prewarmed `C=1..=4, T=4..8` spec-verify AQL PassTapes intact.
+    fn invalidate_bvh8_caches(&mut self) {
+        let all_t = std::env::var("FERRITE_RT_QSA_BVH8_ALL_T").as_deref() == Ok("1");
+        let is_bvh8_affected = |k: &ExactGraphKey| -> bool {
+            k.5 > 0 && k.1 == 1 && (k.0 == 1 || k.0 >= 32 || all_t)
+        };
+        let _ = self.wait_aql_inflight();
+        self.exact_graphs.retain(|k, _| !is_bvh8_affected(k));
+        self.exact_graph_lru.retain(|k, _| !is_bvh8_affected(k));
+        self.exact_graph_seen.retain(|k, _| !is_bvh8_affected(k));
+        self.exact_split_graphs.retain(|k, _| !is_bvh8_affected(k));
+        self.exact_split_graph_lru.retain(|k, _| !is_bvh8_affected(k));
+        if let Some(aql) = self.aql_state.as_mut() {
+            aql.tapes.retain(|k, _| !is_bvh8_affected(k));
+            aql.tape_lru.retain(|k, _| !is_bvh8_affected(k));
+        }
+    }
+
     /// Wave 92: clear all cached exact-trunk HIP graphs, split graphs, seen
     /// counters, compiled HSA AQL tapes, and prestaged input cache.
     fn invalidate_exact_caches(&mut self) {
+        let _ = self.wait_aql_inflight();
         self.exact_graphs.clear();
         self.exact_graph_lru.clear();
         self.exact_graph_seen.clear();
@@ -7375,6 +7518,42 @@ impl Gfx1201LiveBackend {
         Ok(unsafe {
             std::slice::from_raw_parts_mut(self.host_ple_e.as_mut_ptr().cast::<u16>(), words)
         })
+    }
+
+    /// Copy a pre-gathered next-chunk PLE buffer into pinned `host_ple_e` and
+    /// stream it over PCIe into `prefill_ple_next_dev` on `aux_stream` while
+    /// the current async AQL prefill chunk executes on GPU. Returns `Ok(true)`
+    /// if pre-staged in device memory (caller should pass
+    /// `PleSeam::GpuPreStagedDev(rows.len())` for the next chunk), or
+    /// `Ok(false)` when device staging is unavailable.
+    pub fn prestage_next_prefill_ple_async(
+        &mut self,
+        rows: &[u16],
+    ) -> Result<bool, RuntimeError> {
+        let words = rows.len();
+        let bytes = words * std::mem::size_of::<u16>();
+        let (Some(dev_buf), Some(ev), Some(aux)) = (
+            self.prefill_ple_next_dev.as_ref().filter(|b| b.bytes() >= bytes),
+            self.prefill_ple_next_event.as_ref(),
+            self.aux_stream.as_ref(),
+        ) else {
+            return Ok(false);
+        };
+        if words == 0 || bytes > self.host_ple_e.bytes() {
+            return Ok(false);
+        }
+        let dst = unsafe {
+            std::slice::from_raw_parts_mut(self.host_ple_e.as_mut_ptr().cast::<u16>(), words)
+        };
+        dst.copy_from_slice(rows);
+        self.rt.memcpy_htod_async(
+            dev_buf.ptr(),
+            self.host_ple_e.as_ptr(),
+            bytes,
+            aux.handle(),
+        )?;
+        ev.record_raw(aux.handle())?;
+        Ok(true)
     }
 
     /// Wave 92: pre-stage QSA position/page planes and `StepControlSlot` H2D ahead of
@@ -9152,16 +9331,23 @@ impl Gfx1201LiveBackend {
         Ok(())
     }
 
-    /// Wave 97 / v0.2 — D2H-copy ONLY physical `slot`'s single-sequence slice
-    /// from `gdn_state_all`, `gdn_conv_state_all`, `ple_conv_hist_bf16`, and
-    /// `qsa_idx_tail_k_all` into a slot-independent single-seq
-    /// [`RecurrentCheckpoint`] (~61.6 MiB). Automatically calls
-    /// [`flush_gdn_snap_slot`](Self::flush_gdn_snap_slot) first so zero-copy
-    /// FP16 GDN snapshots are materialized before D2H.
-    pub fn save_recurrent_checkpoint_slot(
+    /// Metadata describing a recurrent checkpoint staged in `host_ckpt_staging`
+    /// by [`stage_recurrent_checkpoint_slot_to_pinned`](Self::stage_recurrent_checkpoint_slot_to_pinned).
+    /// Call [`materialize_staged_recurrent_checkpoint`](Self::materialize_staged_recurrent_checkpoint)
+    /// (which synchronizes any async `aux_stream` D2H and performs CPU-only
+    /// allocation + memcpy while the GPU executes the next async prefill chunk)
+    /// BEFORE invoking another checkpoint stage/save.
+    pub fn stage_recurrent_checkpoint_slot_to_pinned(
         &mut self,
         slot: usize,
-    ) -> Result<RecurrentCheckpoint, RuntimeError> {
+    ) -> Result<Option<(usize, usize, usize, usize)>, RuntimeError> {
+        if self.ckpt_d2h_inflight {
+            if let Some(aux) = self.aux_stream.as_ref() {
+                aux.synchronize()?;
+            }
+            self.ckpt_d2h_inflight = false;
+        }
+        self.wait_aql_inflight()?;
         self.flush_gdn_snap_slot(slot)?;
         let (carved_ns, p0, p1, p2, p3) = {
             let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
@@ -9207,66 +9393,234 @@ impl Gfx1201LiveBackend {
         {
             self.host_ckpt_staging = PinnedHost::alloc(&self.rt, total).ok();
         }
-        if let Some(pin) = self.host_ckpt_staging.as_mut() {
-            if pin.bytes() >= total {
-                let base_host = pin.as_mut_ptr().cast::<u8>();
-                let off0 = 0usize;
-                let off1 = b0;
-                let off2 = b0 + b1;
-                let off3 = b0 + b1 + b2;
-                for gi in 0..n_gdn {
-                    let s_dev = p0 + ((gi as u64) * carved_ns + slot_u64) * gdn_state_slot as u64;
-                    self.rt
-                        .memcpy_dtoh_async(
-                            unsafe { base_host.add(off0 + gi * gdn_state_slot) }
-                                as *mut std::os::raw::c_void,
-                            s_dev as *const std::os::raw::c_void,
-                            gdn_state_slot,
-                            sh,
-                        )
-                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
-                    let c_dev = p1 + ((gi as u64) * carved_ns + slot_u64) * gdn_conv_slot as u64;
-                    self.rt
-                        .memcpy_dtoh_async(
-                            unsafe { base_host.add(off1 + gi * gdn_conv_slot) }
-                                as *mut std::os::raw::c_void,
-                            c_dev as *const std::os::raw::c_void,
-                            gdn_conv_slot,
-                            sh,
-                        )
-                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
-                }
-                let ple_dev = p2 + slot_u64 * ple_hist_slot as u64;
-                self.rt
-                    .memcpy_dtoh_async(
-                        unsafe { base_host.add(off2) } as *mut std::os::raw::c_void,
-                        ple_dev as *const std::os::raw::c_void,
-                        ple_hist_slot,
-                        sh,
-                    )
-                    .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
-                for qi in 0..n_qsa {
-                    let t_dev = p3 + ((qi as u64) * carved_ns + slot_u64) * tail_k_slot as u64;
-                    self.rt
-                        .memcpy_dtoh_async(
-                            unsafe { base_host.add(off3 + qi * tail_k_slot) }
-                                as *mut std::os::raw::c_void,
-                            t_dev as *const std::os::raw::c_void,
-                            tail_k_slot,
-                            sh,
-                        )
-                        .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
-                }
-                self.rt.stream_synchronize(sh)?;
-                let slice = unsafe { std::slice::from_raw_parts(base_host, total) };
-                return Ok(RecurrentCheckpoint {
-                    gdn_state: slice[off0..off1].to_vec(),
-                    gdn_conv_state: slice[off1..off2].to_vec(),
-                    ple_conv_hist: slice[off2..off3].to_vec(),
-                    qsa_idx_tail_k: slice[off3..total].to_vec(),
-                });
+        let Some(pin_bytes) = self.host_ckpt_staging.as_ref().map(|p| p.bytes()) else {
+            return Ok(None);
+        };
+        if pin_bytes < total {
+            return Ok(None);
+        }
+
+        // Fast zero-stall path: pack the 71 slot slices via VRAM->VRAM D2D on
+        // `self.stream` (~0.15 ms at 640 GB/s), hand off via `ckpt_d2d_event`
+        // to `aux_stream`, and stream ONE contiguous PCIe D2H asynchronously
+        // while the GPU immediately launches the next ~190 ms prefill chunk.
+        if total > 0 && self.aux_stream.is_some() {
+            if self
+                .ckpt_d2d_staging
+                .as_ref()
+                .is_none_or(|b| b.bytes() < total)
+            {
+                self.ckpt_d2d_staging = VramBuffer::alloc(&self.rt, total).ok();
+            }
+            if self.ckpt_d2d_event.is_none() {
+                self.ckpt_d2d_event = HipEventGuard::create_disable_timing(&self.rt).ok();
             }
         }
+        if let (Some(d2d), Some(ev), Some(aux), Some(pin)) = (
+            self.ckpt_d2d_staging.as_ref().filter(|b| b.bytes() >= total),
+            self.ckpt_d2d_event.as_ref(),
+            self.aux_stream.as_ref(),
+            self.host_ckpt_staging.as_mut(),
+        ) {
+            let d2d_base = d2d.ptr() as u64;
+            let off0 = 0u64;
+            let off1 = b0 as u64;
+            let off2 = (b0 + b1) as u64;
+            let off3 = (b0 + b1 + b2) as u64;
+            for gi in 0..n_gdn {
+                let s_dev = p0 + ((gi as u64) * carved_ns + slot_u64) * gdn_state_slot as u64;
+                self.rt
+                    .memcpy_dtod_async(
+                        (d2d_base + off0 + (gi * gdn_state_slot) as u64) as *mut std::os::raw::c_void,
+                        s_dev as *const std::os::raw::c_void,
+                        gdn_state_slot,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2d: {e}")))?;
+                let c_dev = p1 + ((gi as u64) * carved_ns + slot_u64) * gdn_conv_slot as u64;
+                self.rt
+                    .memcpy_dtod_async(
+                        (d2d_base + off1 + (gi * gdn_conv_slot) as u64) as *mut std::os::raw::c_void,
+                        c_dev as *const std::os::raw::c_void,
+                        gdn_conv_slot,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2d: {e}")))?;
+            }
+            let ple_dev = p2 + slot_u64 * ple_hist_slot as u64;
+            self.rt
+                .memcpy_dtod_async(
+                    (d2d_base + off2) as *mut std::os::raw::c_void,
+                    ple_dev as *const std::os::raw::c_void,
+                    ple_hist_slot,
+                    sh,
+                )
+                .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2d: {e}")))?;
+            for qi in 0..n_qsa {
+                let t_dev = p3 + ((qi as u64) * carved_ns + slot_u64) * tail_k_slot as u64;
+                self.rt
+                    .memcpy_dtod_async(
+                        (d2d_base + off3 + (qi * tail_k_slot) as u64) as *mut std::os::raw::c_void,
+                        t_dev as *const std::os::raw::c_void,
+                        tail_k_slot,
+                        sh,
+                    )
+                    .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2d: {e}")))?;
+            }
+            ev.record_raw(sh)?;
+            self.rt
+                .stream_wait_event(aux.handle(), ev.handle(), 0)?;
+            self.rt
+                .memcpy_dtoh_async(
+                    pin.as_mut_ptr(),
+                    d2d.ptr() as *const std::os::raw::c_void,
+                    total,
+                    aux.handle(),
+                )
+                .map_err(|e| RuntimeError::Backend(format!("slot checkpoint async d2h: {e}")))?;
+            self.ckpt_d2h_inflight = true;
+            return Ok(Some((b0, b1, b2, b3)));
+        }
+
+        let pin = self.host_ckpt_staging.as_mut().unwrap();
+        let base_host = pin.as_mut_ptr().cast::<u8>();
+        let off0 = 0usize;
+        let off1 = b0;
+        let off2 = b0 + b1;
+        let off3 = b0 + b1 + b2;
+        for gi in 0..n_gdn {
+            let s_dev = p0 + ((gi as u64) * carved_ns + slot_u64) * gdn_state_slot as u64;
+            self.rt
+                .memcpy_dtoh_async(
+                    unsafe { base_host.add(off0 + gi * gdn_state_slot) }
+                        as *mut std::os::raw::c_void,
+                    s_dev as *const std::os::raw::c_void,
+                    gdn_state_slot,
+                    sh,
+                )
+                .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+            let c_dev = p1 + ((gi as u64) * carved_ns + slot_u64) * gdn_conv_slot as u64;
+            self.rt
+                .memcpy_dtoh_async(
+                    unsafe { base_host.add(off1 + gi * gdn_conv_slot) }
+                        as *mut std::os::raw::c_void,
+                    c_dev as *const std::os::raw::c_void,
+                    gdn_conv_slot,
+                    sh,
+                )
+                .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+        }
+        let ple_dev = p2 + slot_u64 * ple_hist_slot as u64;
+        self.rt
+            .memcpy_dtoh_async(
+                unsafe { base_host.add(off2) } as *mut std::os::raw::c_void,
+                ple_dev as *const std::os::raw::c_void,
+                ple_hist_slot,
+                sh,
+            )
+            .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+        for qi in 0..n_qsa {
+            let t_dev = p3 + ((qi as u64) * carved_ns + slot_u64) * tail_k_slot as u64;
+            self.rt
+                .memcpy_dtoh_async(
+                    unsafe { base_host.add(off3 + qi * tail_k_slot) }
+                        as *mut std::os::raw::c_void,
+                    t_dev as *const std::os::raw::c_void,
+                    tail_k_slot,
+                    sh,
+                )
+                .map_err(|e| RuntimeError::Backend(format!("slot checkpoint d2h: {e}")))?;
+        }
+        self.rt.stream_synchronize(sh)?;
+        Ok(Some((b0, b1, b2, b3)))
+    }
+
+    /// Wait for any in-flight `aux_stream` checkpoint D2H and copy the staged
+    /// checkpoint out of `host_ckpt_staging` on CPU (safe to run concurrently
+    /// while an async GPU prefill chunk executes on-device).
+    pub fn materialize_staged_recurrent_checkpoint(
+        &mut self,
+        sizes: (usize, usize, usize, usize),
+    ) -> Result<RecurrentCheckpoint, RuntimeError> {
+        if self.ckpt_d2h_inflight {
+            if let Some(aux) = self.aux_stream.as_ref() {
+                aux.synchronize()?;
+            }
+            self.ckpt_d2h_inflight = false;
+        }
+        let (b0, b1, b2, b3) = sizes;
+        let total = b0 + b1 + b2 + b3;
+        let pin = self
+            .host_ckpt_staging
+            .as_ref()
+            .ok_or_else(|| RuntimeError::Backend("missing host_ckpt_staging".into()))?;
+        if pin.bytes() < total {
+            return Err(RuntimeError::Backend(format!(
+                "host_ckpt_staging too small: {} < {total}",
+                pin.bytes()
+            )));
+        }
+        let base_host = pin.as_ptr().cast::<u8>();
+        let off0 = 0usize;
+        let off1 = b0;
+        let off2 = b0 + b1;
+        let off3 = b0 + b1 + b2;
+        let slice = unsafe { std::slice::from_raw_parts(base_host, total) };
+        Ok(RecurrentCheckpoint {
+            gdn_state: slice[off0..off1].to_vec(),
+            gdn_conv_state: slice[off1..off2].to_vec(),
+            ple_conv_hist: slice[off2..off3].to_vec(),
+            qsa_idx_tail_k: slice[off3..total].to_vec(),
+        })
+    }
+
+    /// Wave 97 / v0.2 — D2H-copy ONLY physical `slot`'s single-sequence slice
+    /// from `gdn_state_all`, `gdn_conv_state_all`, `ple_conv_hist_bf16`, and
+    /// `qsa_idx_tail_k_all` into a slot-independent single-seq
+    /// [`RecurrentCheckpoint`] (~61.6 MiB). Automatically calls
+    /// [`flush_gdn_snap_slot`](Self::flush_gdn_snap_slot) first so zero-copy
+    /// FP16 GDN snapshots are materialized before D2H.
+    pub fn save_recurrent_checkpoint_slot(
+        &mut self,
+        slot: usize,
+    ) -> Result<RecurrentCheckpoint, RuntimeError> {
+        if let Some(sizes) = self.stage_recurrent_checkpoint_slot_to_pinned(slot)? {
+            return self.materialize_staged_recurrent_checkpoint(sizes);
+        }
+        let (carved_ns, p0, p1, p2, p3) = {
+            let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+            let carved = exact.n_seqs.max(1);
+            if slot >= carved {
+                return Err(RuntimeError::Backend(format!(
+                    "save_recurrent_checkpoint_slot: slot {slot} outside 0..{}",
+                    carved - 1
+                )));
+            }
+            (
+                carved as u64,
+                self.arena.slice_device_ptr(&exact.gdn_state_all),
+                self.arena.slice_device_ptr(&exact.gdn_conv_state_all),
+                self.arena.slice_device_ptr(&exact.ple_conv_hist_bf16),
+                self.arena.slice_device_ptr(&exact.qsa_idx_tail_k_all),
+            )
+        };
+        let off = exact_offsets(&self.cfg_snapshot, self.gdn_n_v_heads);
+        let n_gdn = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 != 3)
+            .count();
+        let n_qsa = (0..self.cfg_snapshot.n_layers)
+            .filter(|l| l % 4 == 3)
+            .count();
+        let gdn_state_slot = (self.gdn_n_v_heads as usize) * 128 * 128 * 4;
+        let gdn_conv_slot = 3 * (off.conv_ch as usize) * 2;
+        let ple_hist_slot = ple_exact::PLE_HIST * PLE_HN * 2;
+        let tail_k_slot = 16 * 128 * 2;
+        let b0 = n_gdn * gdn_state_slot;
+        let b1 = n_gdn * gdn_conv_slot;
+        let b2 = ple_hist_slot;
+        let b3 = n_qsa * tail_k_slot;
+        let slot_u64 = slot as u64;
+        let sh = self.stream.handle();
         let mut ckpt = RecurrentCheckpoint {
             gdn_state: vec![0u8; b0],
             gdn_conv_state: vec![0u8; b1],
@@ -11145,6 +11499,30 @@ impl Gfx1201LiveBackend {
             None => ModelWeightBindings::from_upload_plan(plan, arena.base_ptr(), cfg.n_layers),
         }
         .map_err(|e| EngineError::Backend(e.to_string()))?;
+        // Pre-allocate zero-stall mid-prefill checkpoint D2D staging (~61.6 MiB)
+        // and next-chunk PLE async H2D staging (~20 MiB) BEFORE `rt.counters.freeze()`
+        // on live model loads (`rad.is_some()`), so steady-state prefill never
+        // triggers post-freeze `hipMalloc` or synchronous PCIe stalls.
+        let (ckpt_d2d_staging, ckpt_d2d_event, prefill_ple_next_dev, prefill_ple_next_event) =
+            if aux_stream.is_some() && rad.is_some() {
+                let gdn_v = cfg.n_v_heads.max(GDN_STATE_MIN_HEADS) as u32;
+                let off_ck = exact_offsets(cfg, gdn_v);
+                let n_gdn_ck = (0..cfg.n_layers).filter(|l| l % 4 != 3).count();
+                let n_qsa_ck = (0..cfg.n_layers).filter(|l| l % 4 == 3).count();
+                let ckpt_bytes = n_gdn_ck * ((gdn_v as usize) * 128 * 128 * 4)
+                    + n_gdn_ck * (3 * (off_ck.conv_ch as usize) * 2)
+                    + (ple_exact::PLE_HIST * PLE_HN * 2)
+                    + n_qsa_ck * (16 * 128 * 2);
+                let ple_bytes = max_batch * ple_exact::PLE_EMBED_DIM * std::mem::size_of::<u16>();
+                (
+                    VramBuffer::alloc(&rt, ckpt_bytes).ok(),
+                    HipEventGuard::create_disable_timing(&rt).ok(),
+                    VramBuffer::alloc(&rt, ple_bytes).ok(),
+                    HipEventGuard::create_disable_timing(&rt).ok(),
+                )
+            } else {
+                (None, None, None, None)
+            };
         arena.freeze();
         rt.counters.freeze();
 
@@ -11287,6 +11665,8 @@ impl Gfx1201LiveBackend {
             vpe61_vision: vpe61_vision_enabled_from_env(),
             rt_qsa_bvh8_layers: Vec::new(),
             rt_qsa_bvh8_slot: None,
+            rt_qsa_bvh8_pages: 0,
+            rt_qsa_bvh8_radius_bits: 0,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -11300,6 +11680,11 @@ impl Gfx1201LiveBackend {
             host_hc_out: vec![0.0f32; max_batch * cfg.hc_count * cfg.hidden_size],
             host_ple_e: host_bufs.ple_e,
             host_ckpt_staging: None,
+            ckpt_d2d_staging,
+            ckpt_d2d_event,
+            ckpt_d2h_inflight: false,
+            prefill_ple_next_dev,
+            prefill_ple_next_event,
             ple_prefaulted: false,
             bindings: Some(bindings),
             tapes: HashMap::new(),
@@ -11329,6 +11714,8 @@ impl Gfx1201LiveBackend {
             prestaged_ctrl_snapshot: None,
             aql_tape_enabled: aql_tape_default(),
             aql_concurrent: aql_concurrent_default(),
+            aql_chained_no_acq: aql_chained_no_acq_default(),
+            aql_prefill: aql_prefill_default(),
             aql_init_failed: false,
             aql_state: None,
             exact_aql_tape_replays: 0,
@@ -13106,9 +13493,13 @@ impl Gfx1201LiveBackend {
         }
         let mut recorded =
             self.record_exact_steps_for_aql(batch_tokens, in_graph_bcast, include_tail, kv_only_last)?;
+        let chained_no_acq = self.aql_chained_no_acq;
+        let no_intermediate_rel = aql_no_intermediate_rel_default();
         let aql = self.aql_state.as_mut().unwrap();
-        let tape = aql.compile_tape(&mut recorded)?;
+        let tape = aql.compile_tape(&mut recorded, chained_no_acq, no_intermediate_rel)?;
         let stream = &self.stream;
+        let disp = &mut aql.dispatcher;
+        let faulted = &aql.faulted;
         insert_lru_cached(
             &mut aql.tapes,
             &mut aql.tape_lru,
@@ -13117,8 +13508,13 @@ impl Gfx1201LiveBackend {
             key,
             tape,
             || {
-                // `OwnedAqlTapeDispatcher::submit_pass_tape` waits on `done_signal`,
-                // and syncing `stream` ensures no evicted kernarg slab is in flight.
+                if disp.has_inflight() {
+                    if let Err(e) = disp.wait_inflight_tape(aql_submit_timeout_ns()) {
+                        disp.mark_faulted();
+                        faulted.store(true, Ordering::Release);
+                        return Err(RuntimeError::Hal(e));
+                    }
+                }
                 stream.synchronize()?;
                 Ok(())
             },
@@ -13622,6 +14018,7 @@ impl Gfx1201LiveBackend {
     /// Wave 82 — wait for an in-flight [`execute_exact_trunk_prefill_chunk_no_tail_async`]
     /// chunk to finish on GPU and clear the restore inflight flag.
     pub fn finish_async_prefill_chunk(&mut self) -> Result<(), RuntimeError> {
+        self.wait_aql_inflight()?;
         self.stream.synchronize()?;
         if let Some(sr) = self.spec_restore.as_mut() {
             sr.inflight = false;
@@ -13668,6 +14065,7 @@ impl Gfx1201LiveBackend {
         );
         self.host_positions_scratch = positions;
         let _ = res?;
+        self.wait_aql_inflight()?;
         // Now run the 4 single-token (T=1) tail launches on row `last = batch_tokens - 1`,
         // writing row 0 of `hc_norm_bf16` -> `hc_z_f32` -> `norm_i8` -> `lm_head_{logits,ids}`.
         let last = (batch_tokens - 1) as u64;
@@ -14413,6 +14811,7 @@ impl Gfx1201LiveBackend {
         if batch_tokens == 0 || batch_tokens > self.max_batch {
             return Err(RuntimeError::BatchTooLarge { batch: batch_tokens, max_batch: self.max_batch });
         }
+        self.wait_aql_inflight()?;
         // Device pointers first (u64 copies): the &mut self legs below
         // (inject / dispatch / sync) must not conflict with a layout
         // borrow.
@@ -14454,7 +14853,8 @@ impl Gfx1201LiveBackend {
                     }
                     PleSeam::Cpu(..)
                     | PleSeam::GpuPreGathered(..)
-                    | PleSeam::GpuHostPinned => {}
+                    | PleSeam::GpuHostPinned
+                    | PleSeam::GpuPreStagedDev(..) => {}
                 }
             }
         }
@@ -14554,11 +14954,12 @@ impl Gfx1201LiveBackend {
                 .hybrid_moe_runtime
                 .as_ref()
                 .is_some_and(|hm| hm.cold_route_expert.is_some());
+        let max_aql_t = if self.aql_prefill { 2048 } else { 128 };
         let use_aql = self.aql_tape_enabled
             && !self.aql_init_failed
             && !cpu_seam
             && cacheable_width
-            && (1..=128).contains(&batch_tokens)
+            && (1..=max_aql_t).contains(&batch_tokens)
             && !self.lora_active()
             && !dynamic_hybrid_route;
         let hip_graph_eligible = self.exact_hip_graph
@@ -14569,24 +14970,79 @@ impl Gfx1201LiveBackend {
             && !dynamic_hybrid_route;
 
         // 1-lookup steady-state fast paths (bypass exact_graph_seen lookup/update).
+        let aql_mid_overlap = self.spec_ingest_overlap
+            && sync_after
+            && on_taps_ready.is_some()
+            && self.aux_stream.is_some();
+        let aux_h_opt = self.aux_stream.as_ref().map(|s| s.handle());
         let mut dispatched = false;
         if use_aql {
-            if let Some(aql) = self.aql_state.as_mut() {
-                if aql.tapes.contains_key(&key) {
+            let has_tape = self
+                .aql_state
+                .as_ref()
+                .is_some_and(|aql| aql.tapes.contains_key(&key));
+            if has_tape {
+                self.stream.synchronize()?;
+                if let Some(sr) = self.spec_restore.as_mut() {
+                    sr.inflight = false;
+                }
+                let timeout = aql_submit_timeout_ns();
+                let mid_fired = {
+                    let aql = self.aql_state.as_mut().unwrap();
                     touch_lru_map(&mut aql.tape_lru, &mut aql.lru_tick, &key);
-                    let tape = aql.tapes.get(&key).unwrap();
-                    self.stream.synchronize()?;
-                    if let Some(sr) = self.spec_restore.as_mut() {
-                        sr.inflight = false;
+                    let compiled = aql.tapes.get(&key).unwrap();
+                    let mid_idx = if aql_mid_overlap {
+                        compiled.tap_ready_pkt_idx
+                    } else {
+                        None
+                    };
+                    if let Some(mid) = mid_idx {
+                        if let Err(e) = aql
+                            .dispatcher
+                            .submit_pass_tape_async_with_mid(&compiled.tape, Some(mid), timeout)
+                            .and_then(|()| aql.dispatcher.wait_mid_signal(timeout))
+                        {
+                            aql.dispatcher.mark_faulted();
+                            aql.faulted.store(true, Ordering::Release);
+                            return Err(RuntimeError::Hal(e));
+                        }
+                        true
+                    } else {
+                        let submit_res = if sync_after {
+                            aql.dispatcher.submit_pass_tape(&compiled.tape, timeout)
+                        } else {
+                            aql.dispatcher.submit_pass_tape_async(&compiled.tape, timeout)
+                        };
+                        if let Err(e) = submit_res {
+                            aql.dispatcher.mark_faulted();
+                            aql.faulted.store(true, Ordering::Release);
+                            return Err(RuntimeError::Hal(e));
+                        }
+                        false
                     }
-                    if let Err(e) = aql.dispatcher.submit_pass_tape(tape, aql_submit_timeout_ns()) {
+                };
+                if mid_fired {
+                    // Layer-35 taps are coherent in VRAM (SYSTEM release fence);
+                    // fire async DFlash2 ingest on `aux_stream` while Layers 36..39
+                    // + `lm_head` finish uninterrupted on the AQL queue.
+                    let hook_res = if let (Some(hook), Some(aux_h)) =
+                        (on_taps_ready.take(), aux_h_opt)
+                    {
+                        hook(aux_h, std::ptr::null_mut())
+                    } else {
+                        Ok(())
+                    };
+                    let aql = self.aql_state.as_mut().unwrap();
+                    let wait_res = aql.dispatcher.wait_inflight_tape(timeout);
+                    if let Err(e) = wait_res {
                         aql.dispatcher.mark_faulted();
                         aql.faulted.store(true, Ordering::Release);
                         return Err(RuntimeError::Hal(e));
                     }
-                    self.exact_aql_tape_replays += 1;
-                    dispatched = true;
+                    hook_res?;
                 }
+                self.exact_aql_tape_replays += 1;
+                dispatched = true;
             }
         } else if use_split_ingest && hip_graph_eligible {
             if self.exact_split_graphs.contains_key(&key) {
@@ -14624,7 +15080,8 @@ impl Gfx1201LiveBackend {
                 0
             };
             let mut handled = false;
-            if use_aql && seen >= 2
+            let aql_compile_threshold = if batch_tokens >= 256 { 1 } else { 2 };
+            if use_aql && seen >= aql_compile_threshold
                 && self.ensure_aql_tape_compiled(
                     key,
                     batch_tokens,
@@ -14637,12 +15094,56 @@ impl Gfx1201LiveBackend {
                 if let Some(sr) = self.spec_restore.as_mut() {
                     sr.inflight = false;
                 }
-                let aql = self.aql_state.as_mut().unwrap();
-                let tape = aql.tapes.get(&key).unwrap();
-                if let Err(e) = aql.dispatcher.submit_pass_tape(tape, aql_submit_timeout_ns()) {
-                    aql.dispatcher.mark_faulted();
-                    aql.faulted.store(true, Ordering::Release);
-                    return Err(RuntimeError::Hal(e));
+                let timeout = aql_submit_timeout_ns();
+                let mid_fired = {
+                    let aql = self.aql_state.as_mut().unwrap();
+                    let compiled = aql.tapes.get(&key).unwrap();
+                    let mid_idx = if aql_mid_overlap {
+                        compiled.tap_ready_pkt_idx
+                    } else {
+                        None
+                    };
+                    if let Some(mid) = mid_idx {
+                        if let Err(e) = aql
+                            .dispatcher
+                            .submit_pass_tape_async_with_mid(&compiled.tape, Some(mid), timeout)
+                            .and_then(|()| aql.dispatcher.wait_mid_signal(timeout))
+                        {
+                            aql.dispatcher.mark_faulted();
+                            aql.faulted.store(true, Ordering::Release);
+                            return Err(RuntimeError::Hal(e));
+                        }
+                        true
+                    } else {
+                        let submit_res = if sync_after {
+                            aql.dispatcher.submit_pass_tape(&compiled.tape, timeout)
+                        } else {
+                            aql.dispatcher.submit_pass_tape_async(&compiled.tape, timeout)
+                        };
+                        if let Err(e) = submit_res {
+                            aql.dispatcher.mark_faulted();
+                            aql.faulted.store(true, Ordering::Release);
+                            return Err(RuntimeError::Hal(e));
+                        }
+                        false
+                    }
+                };
+                if mid_fired {
+                    let hook_res = if let (Some(hook), Some(aux_h)) =
+                        (on_taps_ready.take(), aux_h_opt)
+                    {
+                        hook(aux_h, std::ptr::null_mut())
+                    } else {
+                        Ok(())
+                    };
+                    let aql = self.aql_state.as_mut().unwrap();
+                    let wait_res = aql.dispatcher.wait_inflight_tape(timeout);
+                    if let Err(e) = wait_res {
+                        aql.dispatcher.mark_faulted();
+                        aql.faulted.store(true, Ordering::Release);
+                        return Err(RuntimeError::Hal(e));
+                    }
+                    hook_res?;
                 }
                 self.exact_aql_tape_replays += 1;
                 handled = true;
@@ -15200,6 +15701,41 @@ impl Gfx1201LiveBackend {
                     self.stream.handle(),
                 )?;
             }
+            Some(PleSeam::GpuPreStagedDev(words)) => {
+                if batch_tokens > self.max_batch {
+                    return Err(RuntimeError::BatchTooLarge {
+                        batch: batch_tokens,
+                        max_batch: self.max_batch,
+                    });
+                }
+                let expected = batch_tokens * ple_exact::PLE_EMBED_DIM;
+                if words != expected {
+                    return Err(RuntimeError::Backend(format!(
+                        "pre-staged dev PLE seam: {words} words vs expected {expected}"
+                    )));
+                }
+                let bytes = words * 2;
+                let (Some(dev_buf), Some(ev)) = (
+                    self.prefill_ple_next_dev.as_ref().filter(|b| b.bytes() >= bytes),
+                    self.prefill_ple_next_event.as_ref(),
+                ) else {
+                    return Err(RuntimeError::Backend(
+                        "GpuPreStagedDev requested without prefill_ple_next_dev".into(),
+                    ));
+                };
+                let ple_e_dev = {
+                    let exact = self.exact_scratch.as_ref().ok_or(RuntimeError::NoScratch)?;
+                    self.arena.slice_device_ptr(&exact.ple_e_bf16)
+                };
+                self.rt
+                    .stream_wait_event(self.stream.handle(), ev.handle(), 0)?;
+                self.rt.memcpy_dtod_async(
+                    ple_e_dev as *mut std::ffi::c_void,
+                    dev_buf.ptr() as *const std::ffi::c_void,
+                    bytes,
+                    self.stream.handle(),
+                )?;
+            }
             Some(PleSeam::Cpu(ple_engine, ple_state)) => {
                 if batch_tokens > ple_exact::PLE_HIST + 1 {
                     return Err(RuntimeError::BatchTooLarge {
@@ -15476,6 +16012,32 @@ impl Gfx1201LiveBackend {
             )));
         }
 
+        if in_f > LORA_MAX_IN || out_f > LORA_MAX_OUT {
+            return Err(EngineError::Backend(format!(
+                "step_lora_fp8_micro_ttt exceeds scratch bounds: in_f={in_f} (max {LORA_MAX_IN}), out_f={out_f} (max {LORA_MAX_OUT})"
+            )));
+        }
+        const LORA_LOSS_TAIL_BYTES: usize = 256;
+        let side_len = scratch.lora_side_branch.byte_len;
+        let d_loss_off = side_len.checked_sub(LORA_LOSS_TAIL_BYTES).ok_or_else(|| {
+            EngineError::Backend(format!(
+                "step_lora_fp8_micro_ttt lora_side_branch too small ({side_len} B)"
+            ))
+        })?;
+        let d_target_off = d_loss_off.checked_sub(LORA_MAX_OUT * 4).ok_or_else(|| {
+            EngineError::Backend(format!(
+                "step_lora_fp8_micro_ttt lora_side_branch missing target region ({side_len} B)"
+            ))
+        })?;
+        if d_target_off < LORA_X_REGION_OFF + in_f * 4 {
+            return Err(EngineError::Backend(format!(
+                "step_lora_fp8_micro_ttt scratch overlap: x_end={} > target_off={d_target_off}",
+                LORA_X_REGION_OFF + in_f * 4
+            )));
+        }
+        let d_target_dev = side_base + d_target_off as u64;
+        let d_loss_dev = side_base + d_loss_off as u64;
+
         let (a_len, b_len) = match &self.lora_cache[slot].weights {
             LoraWeightsPayload::Fp8 { a_rot, b_rot, .. } => {
                 self.rt.memcpy_htod_async(
@@ -15504,11 +16066,8 @@ impl Gfx1201LiveBackend {
             in_f * 4,
             self.stream.handle(),
         )?;
-
-        let d_target = alloc_vram_guarded(&self.rt, out_f * 4)?;
-        let d_loss = alloc_vram_guarded(&self.rt, 4)?;
         self.rt.memcpy_htod_async(
-            d_target.ptr(),
+            d_target_dev as *mut std::ffi::c_void,
             target_delta_rot_f32.as_ptr().cast(),
             out_f * 4,
             self.stream.handle(),
@@ -15521,8 +16080,8 @@ impl Gfx1201LiveBackend {
         let mut args = KernelArgs::new();
         args.push(side_base + (slot * LORA_DESC_SLOT_BYTES) as u64);
         args.push(side_base);
-        args.push(d_target.ptr() as u64);
-        args.push(d_loss.ptr() as u64);
+        args.push(d_target_dev);
+        args.push(d_loss_dev);
         args.push(lr);
         args.push(step_seed);
         args.push(u32::from(use_sr));
@@ -15531,7 +16090,7 @@ impl Gfx1201LiveBackend {
         let mut loss = 0.0f32;
         self.rt.memcpy_dtoh_async(
             std::ptr::addr_of_mut!(loss).cast(),
-            d_loss.ptr(),
+            d_loss_dev as *const std::ffi::c_void,
             4,
             self.stream.handle(),
         )?;
@@ -15595,22 +16154,27 @@ impl Gfx1201LiveBackend {
             self.rt_qsa_bvh8_layers.resize_with(qsa_layer_idx + 1, || None);
         }
         self.rt_qsa_bvh8_layers[qsa_layer_idx] = Some(layer);
-        self.invalidate_exact_caches();
+        self.invalidate_bvh8_caches();
         Ok(())
     }
 
-    /// Module #2: clear built device BVH8 layers (e.g. when resetting a sequence slot).
+    /// Module #2: clear built device BVH8 layers (e.g. when resetting a sequence slot),
+    /// evicting ONLY BVH8-dependent tapes while keeping prewarmed spec-verify tapes hot.
     pub fn clear_rt_qsa_bvh8(&mut self) {
         if !self.rt_qsa_bvh8_layers.is_empty() || self.rt_qsa_bvh8_slot.is_some() {
             self.rt_qsa_bvh8_layers.clear();
             self.rt_qsa_bvh8_slot = None;
-            self.invalidate_exact_caches();
+            self.rt_qsa_bvh8_pages = 0;
+            self.rt_qsa_bvh8_radius_bits = 0;
+            self.invalidate_bvh8_caches();
         }
     }
 
     /// Module #2: download live device block keys from `exact_scratch.qsa_idx_blk_k_all`
     /// for all QSA layers of `seq_slot` (translating logical->physical pages via
-    /// `host_page_tables[seq_slot]` in paged mode) and rebuild hardware BVH8 trees on-device.
+    /// `host_page_tables[seq_slot]` in paged mode) and rebuild hardware BVH8 trees
+    /// in parallel across CPU cores, skipping rebuild on warm turns within the
+    /// 64-page local sliding window.
     pub fn sync_rt_qsa_bvh8_from_device(
         &mut self,
         seq_slot: usize,
@@ -15620,16 +16184,32 @@ impl Gfx1201LiveBackend {
         if !self.rt_qsa_bvh8 || n_pages == 0 {
             return Ok(0);
         }
-        let exact = self
-            .exact_scratch
-            .as_ref()
-            .ok_or_else(|| EngineError::Backend("sync_rt_qsa_bvh8_from_device needs exact scratch".into()))?;
         let n_qsa_layers = self.cfg_snapshot.n_layers / 4;
-        let carved_ns = exact.n_seqs.max(1) as u64;
-        let max_pages = exact.qsa_pages.max(1);
+        let (carved_ns, max_pages, base_all) = {
+            let exact = self.exact_scratch.as_ref().ok_or_else(|| {
+                EngineError::Backend("sync_rt_qsa_bvh8_from_device needs exact scratch".into())
+            })?;
+            (
+                exact.n_seqs.max(1) as u64,
+                exact.qsa_pages.max(1),
+                self.arena.slice_device_ptr(&exact.qsa_idx_blk_k_all),
+            )
+        };
         let copy_pages = n_pages.min(max_pages);
-        let base_all = self.arena.slice_device_ptr(&exact.qsa_idx_blk_k_all);
-        let mut host_k = vec![0u16; copy_pages * 128];
+        let radius_bits = box_radius.to_bits();
+        // Warm-turn fast path: if this slot already owns valid BVH8 trees at the
+        // same radius and <= 512 new pages were appended (scored directly via the
+        // unindexed tail retention loop inside `ferrite_rt_qsa_bvh8_select_top512_v1`),
+        // skip rebuild completely (`0.0 ms`).
+        if self.rt_qsa_bvh8_slot == Some(seq_slot)
+            && self.rt_qsa_bvh8_radius_bits == radius_bits
+            && copy_pages >= self.rt_qsa_bvh8_pages
+            && copy_pages - self.rt_qsa_bvh8_pages <= 512
+            && self.rt_qsa_bvh8_layers.len() == n_qsa_layers
+            && self.rt_qsa_bvh8_layers.iter().all(|l| l.is_some())
+        {
+            return Ok(0);
+        }
 
         // In paged QSA mode, resolve logical->physical page mapping via `host_page_tables[seq_slot]`.
         let paged_pt: Option<Vec<usize>> = if self.paged_qsa_mode {
@@ -15653,15 +16233,14 @@ impl Gfx1201LiveBackend {
             .and_then(|m| m.iter().copied().max().map(|p| p + 1))
             .unwrap_or(copy_pages)
             .min(max_pages);
-        let mut raw_pool = if paged_pt.is_some() {
-            vec![0u16; max_phys_span * 128]
-        } else {
-            Vec::new()
-        };
 
-        let mut rebuilt = 0usize;
-        for qsa_idx in 0..n_qsa_layers {
-            if let Some(ref pt_map) = paged_pt {
+        // 1. Batched async D2H of all QSA layers + ONE stream sync.
+        let mut layer_keys: Vec<Vec<u16>> = Vec::with_capacity(n_qsa_layers);
+        if let Some(ref pt_map) = paged_pt {
+            let mut raw_layers: Vec<Vec<u16>> = (0..n_qsa_layers)
+                .map(|_| vec![0u16; max_phys_span * 128])
+                .collect();
+            for (qsa_idx, raw_pool) in raw_layers.iter_mut().enumerate() {
                 let src = base_all + (qsa_idx as u64) * (max_pages as u64) * (128 * 2);
                 self.rt.memcpy_dtoh_async(
                     raw_pool.as_mut_ptr().cast(),
@@ -15669,12 +16248,20 @@ impl Gfx1201LiveBackend {
                     max_phys_span * 128 * 2,
                     self.stream.handle(),
                 )?;
-                self.stream.synchronize().map_err(EngineError::Hal)?;
+            }
+            self.stream.synchronize().map_err(EngineError::Hal)?;
+            // Parallel gather + BVH8 build across all 10 QSA layers on Zen 5 cores.
+            for raw_pool in raw_layers {
+                let mut host_k = vec![0u16; copy_pages * 128];
                 for (lp, &phys) in pt_map.iter().enumerate() {
                     host_k[lp * 128..(lp + 1) * 128]
                         .copy_from_slice(&raw_pool[phys * 128..(phys + 1) * 128]);
                 }
-            } else {
+                layer_keys.push(host_k);
+            }
+        } else {
+            for qsa_idx in 0..n_qsa_layers {
+                let mut host_k = vec![0u16; copy_pages * 128];
                 let slot_idx = (qsa_idx as u64) * carved_ns + (seq_slot as u64);
                 let src = base_all + slot_idx * (max_pages as u64) * (128 * 2);
                 self.rt.memcpy_dtoh_async(
@@ -15683,24 +16270,64 @@ impl Gfx1201LiveBackend {
                     copy_pages * 128 * 2,
                     self.stream.handle(),
                 )?;
-                self.stream.synchronize().map_err(EngineError::Hal)?;
+                layer_keys.push(host_k);
             }
-            let layer = RtQsaBvh8DeviceLayer::build_and_upload(
+            self.stream.synchronize().map_err(EngineError::Hal)?;
+        }
+
+        // 2. Build all QSA layers' 3-D / 6-D BVH8 trees in parallel on host CPU cores.
+        let use_6d = crate::rt_qsa_bvh8::rt_qsa_bvh8_6d_enabled_from_env();
+        let built: Vec<Result<(crate::rt_qsa_bvh8::RtQsaBvh8Index, Option<crate::rt_qsa_bvh8::RtQsaBvh8Index>), EngineError>> =
+            std::thread::scope(|s| {
+                let handles: Vec<_> = layer_keys
+                    .iter()
+                    .map(|hk| {
+                        s.spawn(move || {
+                            RtQsaBvh8DeviceLayer::build_host_indices(
+                                hk,
+                                copy_pages,
+                                box_radius,
+                                use_6d,
+                            )
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| {
+                        h.join().unwrap_or_else(|_| {
+                            Err(EngineError::Backend("BVH8 worker thread panicked".into()))
+                        })
+                    })
+                    .collect()
+            });
+
+        // 3. Batched async H2D upload of all 10 layers + ONE stream sync.
+        let mut uploaded_indices = Vec::with_capacity(n_qsa_layers);
+        for res in built {
+            uploaded_indices.push(res?);
+        }
+        if self.rt_qsa_bvh8_layers.len() < n_qsa_layers {
+            self.rt_qsa_bvh8_layers.resize_with(n_qsa_layers, || None);
+        }
+        for (qsa_idx, (idx_a, idx_b)) in uploaded_indices.iter().enumerate() {
+            let layer = RtQsaBvh8DeviceLayer::upload_prebuilt_async(
                 &self.rt,
                 &self.stream,
-                &host_k,
-                copy_pages,
+                idx_a,
+                idx_b.as_ref(),
                 box_radius,
             )?;
-            if self.rt_qsa_bvh8_layers.len() <= qsa_idx {
-                self.rt_qsa_bvh8_layers.resize_with(qsa_idx + 1, || None);
-            }
             self.rt_qsa_bvh8_layers[qsa_idx] = Some(layer);
-            rebuilt += 1;
         }
+        self.stream.synchronize().map_err(EngineError::Hal)?;
+        drop(uploaded_indices);
+
         self.rt_qsa_bvh8_slot = Some(seq_slot);
-        self.invalidate_exact_caches();
-        Ok(rebuilt)
+        self.rt_qsa_bvh8_pages = copy_pages;
+        self.rt_qsa_bvh8_radius_bits = radius_bits;
+        self.invalidate_bvh8_caches();
+        Ok(n_qsa_layers)
     }
 
     /// Module #2: configured box radius from `FERRITE_RT_QSA_BVH8_RADIUS` (default `0.20`).
@@ -17171,8 +17798,9 @@ long fake_get(const char* name) {{
         // + Module #3 Hybrid MoE Bridge (+4: ship_act, wait_fold, lut4_gate_up, lut4_down)
         // + Module #4B Autonomous GPU AQL (+5: moe_expert_worker, moe_router_cpu,
         //   moe_router_autonomous, moe_mega_worker, moe_router_mega).
-        // -> 299 entry points.
-        assert_eq!(names.len(), 299, "the manifest carries 299 entry points");
+        // + Wave 99 E17B (+1: ferrite_w99_moe_build_groups_m128_atomic).
+        // -> 300 entry points.
+        assert_eq!(names.len(), 300, "the manifest carries 300 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -17181,7 +17809,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 299);
+        assert_eq!(table.len(), 300);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -19699,6 +20327,13 @@ long fake_get(const char* name) {{
                         || kernel == "ferrite_w83_dense_bf16_proj_wmma_t32"
                         || kernel == "ferrite_w85_hc_up_mix_pf4_quant_i8"
                         || kernel == "ferrite_w87_hc_up_mix_pf4_quant_i8_nonorm"
+                        || ((kernel == "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
+                            || kernel == "ferrite_w90_hc_write_bf16_norm_read_fused_64cu"
+                            || kernel == "ferrite_w90_hc_write_f32_norm_read_fused_64cu"
+                            || kernel == "ferrite_w91_shexp_gate_up_silu_wmma_t16"
+                            || kernel == "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
+                            || kernel == "ferrite_w91_dense_bf16_proj_wmma_t16")
+                            && t <= 32)
                     {
                         32
                     } else if kernel == "ferrite_hc_down_inj_fp8_wmma"

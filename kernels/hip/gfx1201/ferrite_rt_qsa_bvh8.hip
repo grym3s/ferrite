@@ -474,7 +474,9 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         __syncthreads();
     }
 
-    // Always retain attention sinks (0..16) and local sliding window (64 pages).
+    // Always retain attention sinks (0..16), local sliding window (64 pages),
+    // and any newly appended unindexed tail pages `[n_indexed_pages .. n_complete)`
+    // so multi-turn follow-ups stay exact without rebuilding the BVH8 every turn.
     if (tid < kRtQsaSinkPages && tid < n_complete) {
         atomicOr(&s_seen[tid >> 5], 1u << (tid & 31u));
     }
@@ -482,6 +484,11 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         const uint32_t loc_base = (n_complete > kRtQsaLocalWindow) ? (n_complete - kRtQsaLocalWindow) : 0u;
         const uint32_t p = loc_base + tid;
         if (p < n_complete) {
+            atomicOr(&s_seen[p >> 5], 1u << (p & 31u));
+        }
+    }
+    if (n_indexed_pages > 0u && n_complete > n_indexed_pages) {
+        for (uint32_t p = n_indexed_pages + tid; p < n_complete; p += 256u) {
             atomicOr(&s_seen[p >> 5], 1u << (p & 31u));
         }
     }
