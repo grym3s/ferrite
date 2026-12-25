@@ -1,6 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
-const KERNELS: [(&str, &str); 25] = [
+const KERNELS: [(&str, &str); 26] = [
     (
         "../../kernels/hip/gfx1201/ferrite_step_advance.hip",
         "ferrite_step_advance.hsaco|FERRITE_STEP_ADVANCE_HSACO",
@@ -104,6 +104,11 @@ const KERNELS: [(&str, &str); 25] = [
     (
         "../../kernels/hip/gfx1201/ferrite_swmmac_24_sparse.hip",
         "ferrite_swmmac_24_sparse.hsaco|FERRITE_SWMMAC_24_SPARSE_HSACO",
+    ),
+    // Module #3: Zero-PCIe-wall activation-shipped hybrid R9700 <-> Zen 5 MoE bridge.
+    (
+        "../../kernels/hip/gfx1201/ferrite_hybrid_moe_bridge.hip",
+        "ferrite_hybrid_moe_bridge.hsaco|FERRITE_HYBRID_MOE_BRIDGE_HSACO",
     ),
 ];
 

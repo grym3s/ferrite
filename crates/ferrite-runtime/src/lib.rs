@@ -217,3 +217,13 @@ pub use swmmac_24::{
     pack_dense_i4_activations, prune_and_pack_24_fp8, prune_and_pack_24_iu4,
     reference_gemm_fp8_128k, reference_gemm_iu4_128k, swmmac_24_mode_from_env,
 };
+
+// Module #3: Zero-PCIe-wall activation-shipped hybrid R9700 <-> Zen 5 MoE.
+pub mod hybrid_moe_zen5;
+pub use hybrid_moe_zen5::{
+    HYBRID_EXPERT_BYTES, HYBRID_LUT4, HYBRID_MOE_H, HYBRID_MOE_I, HYBRID_MOE_LUT4_DOWN_KERNEL,
+    HYBRID_MOE_LUT4_GATE_UP_KERNEL, HYBRID_MOE_SHIP_ACT_KERNEL, HYBRID_MOE_WAIT_FOLD_KERNEL,
+    HYBRID_W_DOWN_BYTES, HYBRID_W_GATE_BYTES, HYBRID_W_UP_BYTES, HybridMailbox,
+    Zen5HybridMoeServer, eval_cold_expert_single, hybrid_moe_zen5_enabled_from_env, lut4_dot_fast,
+    lut4_dot_scalar, movdir64b_copy,
+};

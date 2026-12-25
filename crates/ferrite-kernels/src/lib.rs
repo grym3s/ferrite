@@ -664,4 +664,17 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_swmmac_24_iu4_gemm_64cu",
         ],
     },
+    // Module #3: Zero-PCIe-wall activation-shipped hybrid R9700 <-> Zen 5 MoE bridge
+    // (`ferrite_hybrid_moe_bridge.hip`): 4 KiB activation ship, bounded wall-clock
+    // wait+fold, and bit-exact 4-bit LUT SwiGLU GPU kernels.
+    KernelBundleSpec {
+        bundle_name: "ferrite_hybrid_moe_bridge",
+        hsaco_path: option_env!("FERRITE_HYBRID_MOE_BRIDGE_HSACO"),
+        expected_kernels: &[
+            "ferrite_hybrid_moe_ship_act_v1",
+            "ferrite_hybrid_moe_wait_fold_v1",
+            "ferrite_hybrid_moe_lut4_gate_up_v1",
+            "ferrite_hybrid_moe_lut4_down_v1",
+        ],
+    },
 ];

@@ -302,6 +302,7 @@ pub struct HipRuntime {
     // without them; libamdhip64 always exports both). `host_alloc` errors
     // with a named message when unresolved.
     f_host_alloc: Option<FnHostAlloc>,
+    f_host_malloc: Option<FnHostAlloc>,
     f_host_free: Option<FnFree>,
     f_host_register: Option<FnHostRegister>,
     f_host_unregister: Option<FnHostUnregister>,
@@ -374,6 +375,7 @@ impl HipRuntime {
         let f_free = s!(FnFree, "hipFree");
         // Wave 47B: soft resolution (see the struct fields).
         let f_host_alloc = resolve::<FnHostAlloc>(&library, "hipHostAlloc").ok();
+        let f_host_malloc = resolve::<FnHostAlloc>(&library, "hipHostMalloc").ok();
         let f_host_free = resolve::<FnFree>(&library, "hipHostFree").ok();
         let f_host_register = resolve::<FnHostRegister>(&library, "hipHostRegister").ok();
         let f_host_unregister = resolve::<FnHostUnregister>(&library, "hipHostUnregister").ok();
@@ -410,6 +412,7 @@ impl HipRuntime {
             f_malloc,
             f_free,
             f_host_alloc,
+            f_host_malloc,
             f_host_free,
             f_host_register,
             f_host_unregister,
@@ -485,19 +488,31 @@ impl HipRuntime {
         self.hip("hipFree", code).map(|_| ())
     }
 
+    /// `hipHostMalloc` (or `hipHostAlloc` fallback in test shims) with explicit
+    /// HIP flags (`HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_COHERENT`, etc.).
+    pub fn host_alloc_flags(&self, bytes: usize, flags: c_uint) -> Result<*mut c_void, HalError> {
+        let (f, name) = if let Some(fm) = self.f_host_malloc {
+            (fm, "hipHostMalloc")
+        } else if let Some(fa) = self.f_host_alloc {
+            (fa, "hipHostAlloc")
+        } else {
+            return Err(HalError::LibraryLoad {
+                lib: self.lib_name,
+                msg: "hipHostMalloc/hipHostAlloc: symbol not resolved".to_string(),
+            });
+        };
+        let mut ptr: *mut c_void = std::ptr::null_mut();
+        let code = unsafe { f(&mut ptr, bytes, flags) };
+        self.hip(name, code)?;
+        Ok(ptr)
+    }
+
     /// `hipHostAlloc` (page-locked host memory, default flags). Returns the
     /// raw pointer; wrap it in [`PinnedHost`] for RAII teardown. Errors with
     /// a named message when the loaded library does not export the symbol
     /// (test shims only — libamdhip64 always exports it).
     pub fn host_alloc(&self, bytes: usize) -> Result<*mut c_void, HalError> {
-        let f = self.f_host_alloc.ok_or_else(|| HalError::LibraryLoad {
-            lib: self.lib_name,
-            msg: "hipHostAlloc: symbol not resolved".to_string(),
-        })?;
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        let code = unsafe { f(&mut ptr, bytes, 0) };
-        self.hip("hipHostAlloc", code)?;
-        Ok(ptr)
+        self.host_alloc_flags(bytes, 0)
     }
 
     /// `hipHostFree` for a [`PinnedHost`] / `host_alloc` pointer.
@@ -910,10 +925,21 @@ pub struct PinnedHost {
     faulted: bool,
 }
 
+/// HIP host-mapped coherent allocation flags (`hip_runtime_api.h`).
+pub const HIP_HOST_MALLOC_MAPPED: c_uint = 0x0000_0002;
+pub const HIP_HOST_MALLOC_COHERENT: c_uint = 0x4000_0000;
+
 impl PinnedHost {
     /// `hipHostAlloc` `bytes` with default flags.
     pub fn alloc(rt: &Arc<HipRuntime>, bytes: usize) -> Result<Self, HalError> {
         let ptr = rt.host_alloc(bytes)?;
+        Ok(Self { rt: rt.clone(), ptr, bytes, faulted: false })
+    }
+
+    /// `hipHostAlloc` with `hipHostMallocMapped | hipHostMallocCoherent` for
+    /// zero-syscall GPU <-> CPU coherent mailboxes (Module #3).
+    pub fn alloc_coherent(rt: &Arc<HipRuntime>, bytes: usize) -> Result<Self, HalError> {
+        let ptr = rt.host_alloc_flags(bytes, HIP_HOST_MALLOC_MAPPED | HIP_HOST_MALLOC_COHERENT)?;
         Ok(Self { rt: rt.clone(), ptr, bytes, faulted: false })
     }
 
