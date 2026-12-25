@@ -123,6 +123,7 @@ use crate::lora_fp8_ttt::{
     lora_ttt_headroom_from_env,
 };
 use crate::lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
+use crate::gpu_autonomous_aql::gpu_aql_self_enqueue_enabled_from_env;
 use crate::hybrid_moe_zen5::hybrid_moe_zen5_enabled_from_env;
 use crate::rt_qsa_bvh8::rt_qsa_bvh8_enabled_from_env;
 use crate::swmmac_24::{Swmmac24Mode, swmmac_24_mode_from_env};
@@ -1286,7 +1287,8 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w97_attn_qsa_splitkv4_i8_paged"
         | "ferrite_w97_attn_qsa_pair_splitkv_i8_paged"
         | "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged" => 128,
-        "ferrite_w83_attn_qsa_pair_splitkv_combine" => 64,
+        "ferrite_w83_attn_qsa_pair_splitkv_combine"
+        | "ferrite_aql_moe_expert_worker_v1" => 64,
         "ferrite_w86_hc_enter_broadcast_bf16"
         | "ferrite_w97_attn_qsa_exact_i8_paged"
         | "ferrite_w97_attn_qsa_pair_i8_lds_paged"
@@ -2306,7 +2308,8 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         "ferrite_qknorm_rope_kv_store_exact_i8_multiseq"
         | "ferrite_qknorm_rope_kv_store_exact_i4r_multiseq"
         | "ferrite_ple_conv_inject_bf16_multiseq" => 256,
-        "ferrite_w83_attn_qsa_pair_splitkv_combine" => 64,
+        "ferrite_w83_attn_qsa_pair_splitkv_combine"
+        | "ferrite_aql_moe_expert_worker_v1" => 64,
         "ferrite_w86_hc_enter_broadcast_bf16"
         | "ferrite_w97_attn_qsa_exact_i8_paged"
         | "ferrite_w97_attn_qsa_pair_i8_lds_paged"
@@ -5983,6 +5986,9 @@ pub struct Gfx1201LiveBackend {
     /// Module #3 opt-in flag (`FERRITE_HYBRID_MOE_ZEN5=1`): enables zero-PCIe-wall
     /// activation-shipped Zen 5 cold MoE execution.
     hybrid_moe_zen5: bool,
+    /// Module #4B opt-in flag (`FERRITE_GPU_AQL_SELF_ENQUEUE=1`): enables CU-side
+    /// AQL packet emission and hardware CP doorbell self-enqueue.
+    gpu_aql_self_enqueue: bool,
     /// Wave 32A: the speculative rollback snapshot planes (`Some` after
     /// [`enable_dflash2_spec`](Self::enable_dflash2_spec): the exact trunk
     /// then runs the tap-gather + state-snapshot spec tape). `spec_buf`
@@ -6343,6 +6349,7 @@ impl Gfx1201LiveBackend {
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
             swmmac_24_mode: swmmac_24_mode_from_env(),
             hybrid_moe_zen5: hybrid_moe_zen5_enabled_from_env(),
+            gpu_aql_self_enqueue: gpu_aql_self_enqueue_enabled_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -6648,6 +6655,7 @@ impl Gfx1201LiveBackend {
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
             swmmac_24_mode: swmmac_24_mode_from_env(),
             hybrid_moe_zen5: hybrid_moe_zen5_enabled_from_env(),
+            gpu_aql_self_enqueue: gpu_aql_self_enqueue_enabled_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -11206,6 +11214,7 @@ impl Gfx1201LiveBackend {
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
             swmmac_24_mode: swmmac_24_mode_from_env(),
             hybrid_moe_zen5: hybrid_moe_zen5_enabled_from_env(),
+            gpu_aql_self_enqueue: gpu_aql_self_enqueue_enabled_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -15138,6 +15147,12 @@ impl Gfx1201LiveBackend {
         self.hybrid_moe_zen5
     }
 
+    /// True when Module #4B autonomous GPU hardware-doorbell AQL self-enqueue
+    /// is opted in (`FERRITE_GPU_AQL_SELF_ENQUEUE=1`).
+    pub fn gpu_aql_self_enqueue_enabled(&self) -> bool {
+        self.gpu_aql_self_enqueue
+    }
+
     /// Override FP8 side-branch mode explicitly (re-uploads if an adapter is active).
     pub fn set_lora_fp8(&mut self, enabled: bool) -> Result<(), EngineError> {
         if self.lora_fp8 == enabled {
@@ -16370,9 +16385,11 @@ long fake_get(const char* name) {{
         // + Module #2 RT-QSA BVH8 (+1: ferrite_rt_qsa_bvh8_select_top512_v1)
         // + Module #4A 2:4 Sparse SWMMAC (+2: ferrite_swmmac_24_fp8_gemm_64cu,
         //   ferrite_swmmac_24_iu4_gemm_64cu)
-        // + Module #3 Hybrid MoE Bridge (+4: ship_act, wait_fold, lut4_gate_up, lut4_down).
-        // -> 292 entry points.
-        assert_eq!(names.len(), 292, "the manifest carries 292 entry points");
+        // + Module #3 Hybrid MoE Bridge (+4: ship_act, wait_fold, lut4_gate_up, lut4_down)
+        // + Module #4B Autonomous GPU AQL (+3: moe_expert_worker, moe_router_cpu,
+        //   moe_router_autonomous).
+        // -> 295 entry points.
+        assert_eq!(names.len(), 295, "the manifest carries 295 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -16381,7 +16398,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 292);
+        assert_eq!(table.len(), 295);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));

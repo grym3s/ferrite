@@ -227,3 +227,11 @@ pub use hybrid_moe_zen5::{
     Zen5HybridMoeServer, eval_cold_expert_single, hybrid_moe_zen5_enabled_from_env, lut4_dot_fast,
     lut4_dot_scalar, movdir64b_copy,
 };
+
+// Module #4B: Autonomous GPU hardware-doorbell self-enqueuing HSA AQL graph.
+pub mod gpu_autonomous_aql;
+pub use gpu_autonomous_aql::{
+    AQL_MOE_EXPERT_WORKER_KERNEL, AQL_MOE_ROUTER_AUTONOMOUS_KERNEL, AQL_MOE_ROUTER_CPU_KERNEL,
+    AqlExpertPlan, AqlExpertWorkerArgs, AqlMoeRouterAutoArgs, AqlMoeRouterCpuArgs,
+    gpu_aql_self_enqueue_enabled_from_env,
+};

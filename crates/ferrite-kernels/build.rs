@@ -1,6 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
-const KERNELS: [(&str, &str); 26] = [
+const KERNELS: [(&str, &str); 27] = [
     (
         "../../kernels/hip/gfx1201/ferrite_step_advance.hip",
         "ferrite_step_advance.hsaco|FERRITE_STEP_ADVANCE_HSACO",
@@ -109,6 +109,11 @@ const KERNELS: [(&str, &str); 26] = [
     (
         "../../kernels/hip/gfx1201/ferrite_hybrid_moe_bridge.hip",
         "ferrite_hybrid_moe_bridge.hsaco|FERRITE_HYBRID_MOE_BRIDGE_HSACO",
+    ),
+    // Module #4B: Autonomous GPU hardware-doorbell self-enqueuing HSA AQL graph.
+    (
+        "../../kernels/hip/gfx1201/ferrite_gpu_autonomous_aql.hip",
+        "ferrite_gpu_autonomous_aql.hsaco|FERRITE_GPU_AUTONOMOUS_AQL_HSACO",
     ),
 ];
 

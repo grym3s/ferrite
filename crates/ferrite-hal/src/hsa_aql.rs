@@ -35,6 +35,9 @@ use crate::HalError;
 
 /// `hsa_status_t::HSA_STATUS_SUCCESS`.
 pub const HSA_STATUS_SUCCESS: u32 = 0;
+/// `hsa_queue_type_t::HSA_QUEUE_TYPE_MULTI` (multi-producer queue, required
+/// when both host and GPU CUs advance `write_dispatch_id` and ring doorbell).
+pub const HSA_QUEUE_TYPE_MULTI: u32 = 0;
 /// `hsa_queue_type_t::HSA_QUEUE_TYPE_SINGLE` (single-producer queue).
 pub const HSA_QUEUE_TYPE_SINGLE: u32 = 1;
 /// `hsa_agent_info_t::HSA_AGENT_INFO_NAME` (hsa.h: `char[64]`, NUL-terminated).
@@ -151,6 +154,41 @@ const _: () = {
     assert!(offset_of!(HsaQueue, reserved1) == 28);
     assert!(offset_of!(HsaQueue, id) == 32);
     assert!(size_of::<HsaSignal>() == 8);
+};
+
+/// Prefix of ROCm 10.1 `amd_queue_v2_t` (`amd_hsa_queue.h`) up through
+/// `write_dispatch_id` (offset `0x38` = 56 bytes).
+#[repr(C, align(64))]
+pub struct AmdQueueV2Prefix {
+    pub hsa_queue: HsaQueue,
+    pub caps: u32,
+    pub reserved1: [u32; 3],
+    pub write_dispatch_id: u64,
+}
+
+/// Prefix of ROCm 10.1 `amd_signal_t` (`amd_hsa_signal.h`) exposing the
+/// hardware Command Processor doorbell MMIO pointer (offset `0x08` = 8 bytes).
+#[repr(C, align(64))]
+pub struct AmdSignalPrefix {
+    pub kind: i64,
+    pub hardware_doorbell_ptr: *mut u64,
+}
+
+/// GPU-side hardware doorbell endpoints for Module #4B CU self-enqueue.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct HsaGpuDoorbellEndpoints {
+    pub ring_base_addr: u64,
+    pub ring_mask: u32,
+    pub write_dispatch_id_ptr: u64,
+    pub hardware_doorbell_ptr: u64,
+    pub doorbell_kind: i64,
+}
+
+const _: () = {
+    use std::mem::offset_of;
+    assert!(offset_of!(AmdQueueV2Prefix, write_dispatch_id) == 56);
+    assert!(offset_of!(AmdSignalPrefix, kind) == 0);
+    assert!(offset_of!(AmdSignalPrefix, hardware_doorbell_ptr) == 8);
 };
 
 /// Opaque `hsa_code_object_reader_t` handle.
@@ -851,12 +889,31 @@ impl HsaRuntime {
     /// `hsa_queue_create` a single-producer queue of `size` packets. The
     /// queue error callback is always registered (see [`queue_error_cb`]).
     pub fn queue_create(&self, agent: HsaAgent, size: u32) -> Result<HsaQueueHandle<'_>, HalError> {
+        self.queue_create_typed(agent, size, HSA_QUEUE_TYPE_SINGLE)
+    }
+
+    /// `hsa_queue_create` a multi-producer queue (`HSA_QUEUE_TYPE_MULTI`) for
+    /// Module #4B autonomous GPU hardware-doorbell self-enqueue.
+    pub fn queue_create_multi(
+        &self,
+        agent: HsaAgent,
+        size: u32,
+    ) -> Result<HsaQueueHandle<'_>, HalError> {
+        self.queue_create_typed(agent, size, HSA_QUEUE_TYPE_MULTI)
+    }
+
+    fn queue_create_typed(
+        &self,
+        agent: HsaAgent,
+        size: u32,
+        queue_type: u32,
+    ) -> Result<HsaQueueHandle<'_>, HalError> {
         let mut queue: *mut HsaQueue = std::ptr::null_mut();
         let code = unsafe {
             (self.f_queue_create)(
                 agent,
                 size,
-                HSA_QUEUE_TYPE_SINGLE,
+                queue_type,
                 Some(queue_error_cb),
                 std::ptr::null_mut(),
                 0,
@@ -918,6 +975,31 @@ impl<'a> HsaQueueHandle<'a> {
     /// Ring capacity in packets (`hsa_queue_t.size`, power of two).
     pub fn capacity(&self) -> u32 {
         unsafe { (*self.queue).size }
+    }
+
+    /// Doorbell signal handle of this queue (`hsa_queue_t.doorbell_signal`).
+    pub fn doorbell_signal(&self) -> HsaSignal {
+        unsafe { (*self.queue).doorbell_signal }
+    }
+
+    /// Extract ROCm 10.1 `amd_queue_v2_t` / `amd_signal_t` GPU-accessible ring,
+    /// `write_dispatch_id`, and hardware Command Processor doorbell MMIO endpoints
+    /// for Module #4B autonomous GPU self-enqueue.
+    ///
+    /// # Safety
+    /// Valid only on real ROCr queues whose `doorbell_signal.handle` points to a
+    /// live `amd_signal_t` (i.e. not synthetic fake-library unit test queues).
+    pub unsafe fn gpu_doorbell_endpoints(&self) -> HsaGpuDoorbellEndpoints {
+        let amd_q = self.queue.cast::<AmdQueueV2Prefix>();
+        let sig_handle = unsafe { (*self.queue).doorbell_signal.handle };
+        let amd_sig = sig_handle as *const AmdSignalPrefix;
+        HsaGpuDoorbellEndpoints {
+            ring_base_addr: unsafe { (*self.queue).base_address as u64 },
+            ring_mask: self.capacity().saturating_sub(1),
+            write_dispatch_id_ptr: unsafe { std::ptr::addr_of!((*amd_q).write_dispatch_id) as u64 },
+            hardware_doorbell_ptr: unsafe { (*amd_sig).hardware_doorbell_ptr as u64 },
+            doorbell_kind: unsafe { (*amd_sig).kind },
+        }
     }
 
     /// Pointer to the AQL packet ring (`hsa_queue_t.base_address`).

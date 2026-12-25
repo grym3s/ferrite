@@ -677,4 +677,16 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_hybrid_moe_lut4_down_v1",
         ],
     },
+    // Module #4B: Autonomous GPU hardware-doorbell self-enqueuing HSA AQL graph
+    // (`ferrite_gpu_autonomous_aql.hip`): 32-lane Wave32 parallel AQL packet emitter
+    // + direct CU hardware CP doorbell ring + autonomous early exit.
+    KernelBundleSpec {
+        bundle_name: "ferrite_gpu_autonomous_aql",
+        hsaco_path: option_env!("FERRITE_GPU_AUTONOMOUS_AQL_HSACO"),
+        expected_kernels: &[
+            "ferrite_aql_moe_expert_worker_v1",
+            "ferrite_aql_moe_router_cpu_v1",
+            "ferrite_aql_moe_router_autonomous_v1",
+        ],
+    },
 ];
