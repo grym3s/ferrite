@@ -3834,12 +3834,22 @@ fn step_prefill_chunk(
                 msg: format!("kv_pool set_committed_len final: {e}"),
             })?;
         // Module #2 (`FERRITE_RT_QSA_BVH8=1`): rebuild device hardware BVH8 trees
-        // automatically after long prefills (>= 8192 tokens = >= 2048 KV pages).
-        if st.backend.rt_qsa_bvh8_enabled() && hi >= 8192 {
-            let n_pages = hi / 4;
-            let radius = st.backend.rt_qsa_bvh8_radius();
-            if let Err(e) = st.backend.sync_rt_qsa_bvh8_from_device(slot, n_pages, radius) {
-                eprintln!("ferrited serve: RT-QSA BVH8 sync skipped (non-fatal): {e}");
+        // automatically after long prefills (>= 8192 tokens = >= 2048 KV pages),
+        // or clear stale trees on shorter prompts so decode never uses a previous slot's BVH8.
+        if st.backend.rt_qsa_bvh8_enabled() {
+            if hi >= 8192 {
+                let n_pages = hi / 4;
+                let radius = st.backend.rt_qsa_bvh8_radius();
+                let t_bvh = std::time::Instant::now();
+                match st.backend.sync_rt_qsa_bvh8_from_device(slot, n_pages, radius) {
+                    Ok(n) => eprintln!(
+                        "ferrited serve: RT-QSA BVH8 synced {n}/10 layers for slot={slot} ({n_pages} pages, R={radius:.2}) in {:.1} ms",
+                        t_bvh.elapsed().as_secs_f64() * 1e3
+                    ),
+                    Err(e) => eprintln!("ferrited serve: RT-QSA BVH8 sync skipped (non-fatal): {e}"),
+                }
+            } else {
+                st.backend.clear_rt_qsa_bvh8();
             }
         }
         let df_window_start = prompt_len.saturating_sub(DF_WINDOW);

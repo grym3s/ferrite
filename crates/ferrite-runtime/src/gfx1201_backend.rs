@@ -6015,6 +6015,8 @@ pub struct Gfx1201LiveBackend {
     vpe61_vision: bool,
     /// Module #2 device-resident hardware BVH8 layers (empty = 0 B when off).
     rt_qsa_bvh8_layers: Vec<Option<RtQsaBvh8DeviceLayer>>,
+    /// Sequence slot that owns `rt_qsa_bvh8_layers` (`None` until built/synced).
+    rt_qsa_bvh8_slot: Option<usize>,
     /// Module #4A device-resident 2:4 sparse SWMMAC projection weights (empty = 0 B when off).
     swmmac_24_layers: HashMap<(usize, Swmmac24ProjKind), Swmmac24DeviceLayer>,
     /// Module #3 coherent R9700 <-> Zen 5 cold-MoE runtime (`None` = 0 B when off).
@@ -6389,6 +6391,7 @@ impl Gfx1201LiveBackend {
             xdna2_hippocampus: xdna2_hippocampus_enabled_from_env(),
             vpe61_vision: vpe61_vision_enabled_from_env(),
             rt_qsa_bvh8_layers: Vec::new(),
+            rt_qsa_bvh8_slot: None,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -6703,6 +6706,7 @@ impl Gfx1201LiveBackend {
             xdna2_hippocampus: xdna2_hippocampus_enabled_from_env(),
             vpe61_vision: vpe61_vision_enabled_from_env(),
             rt_qsa_bvh8_layers: Vec::new(),
+            rt_qsa_bvh8_slot: None,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -11270,6 +11274,7 @@ impl Gfx1201LiveBackend {
             xdna2_hippocampus: xdna2_hippocampus_enabled_from_env(),
             vpe61_vision: vpe61_vision_enabled_from_env(),
             rt_qsa_bvh8_layers: Vec::new(),
+            rt_qsa_bvh8_slot: None,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -12232,8 +12237,14 @@ impl Gfx1201LiveBackend {
                             Ok(())
                         };
 
+                        let active_slot = if self.paged_qsa_mode {
+                            self.active_slots[0] as usize
+                        } else {
+                            self.seq_slot as usize
+                        };
                         let bvh8_layer = if self.rt_qsa_bvh8
                             && c == 1
+                            && self.rt_qsa_bvh8_slot.is_none_or(|s| s == active_slot)
                             && (t_tokens == 1
                                 || t_tokens >= 32
                                 || std::env::var("FERRITE_RT_QSA_BVH8_ALL_T").as_deref() == Ok("1"))
@@ -15552,8 +15563,18 @@ impl Gfx1201LiveBackend {
         Ok(())
     }
 
+    /// Module #2: clear built device BVH8 layers (e.g. when resetting a sequence slot).
+    pub fn clear_rt_qsa_bvh8(&mut self) {
+        if !self.rt_qsa_bvh8_layers.is_empty() || self.rt_qsa_bvh8_slot.is_some() {
+            self.rt_qsa_bvh8_layers.clear();
+            self.rt_qsa_bvh8_slot = None;
+            self.invalidate_exact_caches();
+        }
+    }
+
     /// Module #2: download live device block keys from `exact_scratch.qsa_idx_blk_k_all`
-    /// for all QSA layers of `seq_slot` and rebuild hardware BVH8 trees on-device.
+    /// for all QSA layers of `seq_slot` (translating logical->physical pages via
+    /// `host_page_tables[seq_slot]` in paged mode) and rebuild hardware BVH8 trees on-device.
     pub fn sync_rt_qsa_bvh8_from_device(
         &mut self,
         seq_slot: usize,
@@ -15573,22 +15594,61 @@ impl Gfx1201LiveBackend {
         let copy_pages = n_pages.min(max_pages);
         let base_all = self.arena.slice_device_ptr(&exact.qsa_idx_blk_k_all);
         let mut host_k = vec![0u16; copy_pages * 128];
-        let mut rebuilt = 0usize;
 
+        // In paged QSA mode, resolve logical->physical page mapping via `host_page_tables[seq_slot]`.
+        let paged_pt: Option<Vec<usize>> = if self.paged_qsa_mode {
+            self.host_page_tables.get(seq_slot).map(|pt| {
+                let mut map = Vec::with_capacity(copy_pages);
+                for lp in 0..copy_pages {
+                    let phys = pt.get(lp).copied().unwrap_or(u32::MAX);
+                    if phys != u32::MAX && (phys as usize) < max_pages {
+                        map.push(phys as usize);
+                    } else {
+                        map.push(lp);
+                    }
+                }
+                map
+            })
+        } else {
+            None
+        };
+        let max_phys_span = paged_pt
+            .as_ref()
+            .and_then(|m| m.iter().copied().max().map(|p| p + 1))
+            .unwrap_or(copy_pages)
+            .min(max_pages);
+        let mut raw_pool = if paged_pt.is_some() {
+            vec![0u16; max_phys_span * 128]
+        } else {
+            Vec::new()
+        };
+
+        let mut rebuilt = 0usize;
         for qsa_idx in 0..n_qsa_layers {
-            let src = if self.paged_qsa_mode {
-                base_all + (qsa_idx as u64) * (max_pages as u64) * (128 * 2)
+            if let Some(ref pt_map) = paged_pt {
+                let src = base_all + (qsa_idx as u64) * (max_pages as u64) * (128 * 2);
+                self.rt.memcpy_dtoh_async(
+                    raw_pool.as_mut_ptr().cast(),
+                    src as *const std::ffi::c_void,
+                    max_phys_span * 128 * 2,
+                    self.stream.handle(),
+                )?;
+                self.stream.synchronize().map_err(EngineError::Hal)?;
+                for (lp, &phys) in pt_map.iter().enumerate() {
+                    host_k[lp * 128..(lp + 1) * 128]
+                        .copy_from_slice(&raw_pool[phys * 128..(phys + 1) * 128]);
+                }
             } else {
                 let slot_idx = (qsa_idx as u64) * carved_ns + (seq_slot as u64);
-                base_all + slot_idx * (max_pages as u64) * (128 * 2)
-            };
-            self.rt.memcpy_dtoh_async(
-                host_k.as_mut_ptr().cast(),
-                src as *const std::ffi::c_void,
-                copy_pages * 128 * 2,
-                self.stream.handle(),
-            )?;
-            self.stream.synchronize().map_err(EngineError::Hal)?;
+                let src = base_all + slot_idx * (max_pages as u64) * (128 * 2);
+                self.rt.memcpy_dtoh_async(
+                    host_k.as_mut_ptr().cast(),
+                    src as *const std::ffi::c_void,
+                    copy_pages * 128 * 2,
+                    self.stream.handle(),
+                )?;
+                self.stream.synchronize().map_err(EngineError::Hal)?;
+            }
             let layer = RtQsaBvh8DeviceLayer::build_and_upload(
                 &self.rt,
                 &self.stream,
@@ -15602,6 +15662,7 @@ impl Gfx1201LiveBackend {
             self.rt_qsa_bvh8_layers[qsa_idx] = Some(layer);
             rebuilt += 1;
         }
+        self.rt_qsa_bvh8_slot = Some(seq_slot);
         self.invalidate_exact_caches();
         Ok(rebuilt)
     }
