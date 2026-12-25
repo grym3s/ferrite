@@ -396,6 +396,21 @@ fn run() -> Result<(), String> {
         if max_diff > 1e-6 {
             return Err(format!("Module #3 parity failed: max_abs_diff={max_diff}"));
         }
+        // Also verify dim=2048 bounded dispatch does not clobber tail canary floats.
+        const TAIL_CANARY: f32 = 9876.25;
+        let sentinel = vec![TAIL_CANARY; HYBRID_MOE_H];
+        rt.memcpy_htod_async(d_hm_y.ptr(), sentinel.as_ptr().cast(), HYBRID_MOE_H * 4, helper_stream.handle())
+            .map_err(|e| format!("htod canary: {e}"))?;
+        helper_stream.synchronize().map_err(|e| format!("sync: {e}"))?;
+        backend
+            .dispatch_hybrid_moe_cold_expert_dim(d_hm_x.ptr() as u64, d_hm_y.ptr() as u64, 1, false, 2048)
+            .map_err(|e| format!("dispatch_hybrid_moe_cold_expert_dim(2048): {e}"))?;
+        rt.memcpy_dtoh_async(got_y.as_mut_ptr().cast(), d_hm_y.ptr(), HYBRID_MOE_H * 4, helper_stream.handle())
+            .map_err(|e| format!("dtoh canary: {e}"))?;
+        helper_stream.synchronize().map_err(|e| format!("sync: {e}"))?;
+        if got_y[2048..].iter().any(|&v| v.to_bits() != TAIL_CANARY.to_bits()) {
+            return Err("Module #3 dim=2048 dispatch corrupted tail canary beyond hidden_size!".into());
+        }
 
         // -------------------------------------------------------------------------
         // [5A/5] Module #4B: Autonomous GPU Hardware-Doorbell AQL Execution
@@ -412,8 +427,11 @@ fn run() -> Result<(), String> {
         let out_16 = backend
             .execute_gpu_aql_autonomous_moe(0xCAFE_1234_5678_9ABC + wave as u64, 16)
             .map_err(|e| format!("execute_gpu_aql_autonomous_moe 16L: {e}"))?;
-        if out_40_a != out_40_b || out_40_a.iter().all(|&v| v == 0) {
-            return Err("Module #4B 40L determinism/non-zero check failed!".into());
+        let out_64_clamped = backend
+            .execute_gpu_aql_autonomous_moe(0xCAFE_1234_5678_9ABC + wave as u64, 64)
+            .map_err(|e| format!("execute_gpu_aql_autonomous_moe 64L clamp: {e}"))?;
+        if out_40_a != out_40_b || out_40_a != out_64_clamped || out_40_a.iter().all(|&v| v == 0) {
+            return Err("Module #4B 40L determinism/clamp/non-zero check failed!".into());
         }
         if out_16[..16 * 32] != out_40_a[..16 * 32] || out_16[16 * 32..].iter().any(|&v| v != 0) {
             return Err("Module #4B 16L early-exit prefix/zero-tail contract failed!".into());

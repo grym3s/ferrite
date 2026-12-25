@@ -77,7 +77,7 @@ void ferrite_swmmac_24_fp8_gemm_64cu(
     const uint32_t ft0 = (blockIdx.x * 4u + wave) * 2u;
     const uint32_t ft1 = ft0 + 1u;
     const uint32_t tt  = blockIdx.y;
-    if (n_tokens == 0u || ft0 >= n_tiles || tt >= t_tiles) return;
+    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u || ft0 >= n_tiles || tt >= t_tiles) return;
 
     const bool has_ft1 = (ft1 < n_tiles);
     const uint32_t tok = min(tt * 16u + r, n_tokens - 1u);
@@ -196,7 +196,7 @@ void ferrite_swmmac_24_iu4_gemm_64cu(
     const uint32_t ft0 = (blockIdx.x * 4u + wave) * 2u;
     const uint32_t ft1 = ft0 + 1u;
     const uint32_t tt  = blockIdx.y;
-    if (n_tokens == 0u || ft0 >= n_tiles || tt >= t_tiles) return;
+    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u || ft0 >= n_tiles || tt >= t_tiles) return;
 
     const bool has_ft1 = (ft1 < n_tiles);
     const uint32_t tok = min(tt * 16u + r, n_tokens - 1u);
@@ -289,6 +289,16 @@ __device__ __forceinline__ uint4 pack_f8v_to_bf16x8(ferrite_sw_f8v v) {
     return p;
 }
 
+__device__ __forceinline__ int ferrite_pack_i8x4_to_e4m3x4(uint32_t w) {
+    const float v0 = static_cast<float>(static_cast<int8_t>(w & 0xFFu));
+    const float v1 = static_cast<float>(static_cast<int8_t>((w >> 8) & 0xFFu));
+    const float v2 = static_cast<float>(static_cast<int8_t>((w >> 16) & 0xFFu));
+    const float v3 = static_cast<float>(static_cast<int8_t>((w >> 24) & 0xFFu));
+    const uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(v0, v1, 0u, false) & 0xFFFFu;
+    const uint32_t hi = __builtin_amdgcn_cvt_pk_fp8_f32(v2, v3, 0u, false) & 0xFFFFu;
+    return static_cast<int>(lo | (hi << 16));
+}
+
 // ---- 3. Row-Major BF16 `[T, n_dim]` Drop-In Exact-Trunk 2:4 Sparse FP8 SWMMAC -------------
 // Writes directly into `exact.qkv_bf16` (`[T, n_dim]` BF16, 1 coalesced 16-B store per tile)
 // with strict `out_col < n_tokens` guard for `ExactGdnInProj` (`ssm_inz`) & `ExactQsaQgProj` (`attn_qg`).
@@ -296,7 +306,7 @@ extern "C" __global__ __launch_bounds__(128)
 void ferrite_swmmac_24_fp8_gemm_bf16_64cu(
     const uint8_t*  __restrict__ w_comp,
     const uint16_t* __restrict__ w_idx,
-    const uint8_t*  __restrict__ x_fp8,
+    const int8_t*   __restrict__ x_i8,
     const float*    __restrict__ x_scales,
     const float*    __restrict__ w_scales,
     uint16_t*       __restrict__ out_bf16,
@@ -317,7 +327,7 @@ void ferrite_swmmac_24_fp8_gemm_bf16_64cu(
     const uint32_t ft0 = (blockIdx.x * 4u + wave) * 2u;
     const uint32_t ft1 = ft0 + 1u;
     const uint32_t tt  = blockIdx.y;
-    if (n_tokens == 0u || ft0 >= n_tiles || tt >= t_tiles) return;
+    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u || ft0 >= n_tiles || tt >= t_tiles) return;
 
     const bool has_ft1 = (ft1 < n_tiles);
     const uint32_t out_col = tt * 16u + r;
@@ -335,7 +345,7 @@ void ferrite_swmmac_24_fp8_gemm_bf16_64cu(
         ? (w_idx + static_cast<uint64_t>(ft1) * k_steps_32 * 32u + lane)
         : ip0;
 
-    const uint8_t* xp = x_fp8 + static_cast<uint64_t>(tok) * k_dim + half * 16u;
+    const int8_t* xp = x_i8 + static_cast<uint64_t>(tok) * k_dim + half * 16u;
     const float* xsp  = x_scales + static_cast<uint64_t>(tok) * k_groups;
 
     ferrite_sw_f8v out0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -351,10 +361,10 @@ void ferrite_swmmac_24_fp8_gemm_bf16_64cu(
             const uint32_t ks = ks_base + s;
             const uint4 xv = *reinterpret_cast<const uint4*>(xp + (static_cast<uint64_t>(ks) << 5));
             ferrite_sw_b4v bf;
-            bf[0] = static_cast<int>(xv.x);
-            bf[1] = static_cast<int>(xv.y);
-            bf[2] = static_cast<int>(xv.z);
-            bf[3] = static_cast<int>(xv.w);
+            bf[0] = ferrite_pack_i8x4_to_e4m3x4(xv.x);
+            bf[1] = ferrite_pack_i8x4_to_e4m3x4(xv.y);
+            bf[2] = ferrite_pack_i8x4_to_e4m3x4(xv.z);
+            bf[3] = ferrite_pack_i8x4_to_e4m3x4(xv.w);
 
             const uint2 wv0 = *reinterpret_cast<const uint2*>(wp0 + static_cast<uint64_t>(ks) * 256u);
             ferrite_sw_a2v af0;
@@ -394,11 +404,29 @@ void ferrite_swmmac_24_fp8_gemm_bf16_64cu(
 }
 
 // ---- 4. Row-Major BF16 `[T, n_dim]` Drop-In Exact-Trunk 2:4 Sparse INT4 SWMMAC ------------
+__device__ __forceinline__ uint32_t ferrite_quant_i8_to_i4_nibble(int8_t v) {
+    const float scaled = static_cast<float>(v) * (7.0f / 127.0f);
+    const int q = max(-7, min(7, static_cast<int>(rintf(scaled))));
+    return static_cast<uint32_t>(q) & 0xFu;
+}
+
+__device__ __forceinline__ int ferrite_pack_i8x8_to_i4x8(uint32_t w0, uint32_t w1) {
+    uint32_t p = ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>(w0 & 0xFFu));
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w0 >> 8) & 0xFFu)) << 4;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w0 >> 16) & 0xFFu)) << 8;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w0 >> 24) & 0xFFu)) << 12;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>(w1 & 0xFFu)) << 16;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w1 >> 8) & 0xFFu)) << 20;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w1 >> 16) & 0xFFu)) << 24;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w1 >> 24) & 0xFFu)) << 28;
+    return static_cast<int>(p);
+}
+
 extern "C" __global__ __launch_bounds__(128)
 void ferrite_swmmac_24_iu4_gemm_bf16_64cu(
     const uint8_t*  __restrict__ w_comp,
     const uint32_t* __restrict__ w_idx,
-    const uint8_t*  __restrict__ x_i4,
+    const int8_t*   __restrict__ x_i8,
     const float*    __restrict__ x_scales,
     const float*    __restrict__ w_scales,
     uint16_t*       __restrict__ out_bf16,
@@ -414,13 +442,12 @@ void ferrite_swmmac_24_iu4_gemm_bf16_64cu(
     const uint32_t n_tiles    = n_dim >> 4;
     const uint32_t k_steps_64 = k_dim >> 6;
     const uint32_t k_groups   = k_dim >> 7;
-    const uint32_t x_stride   = k_dim >> 1;
     const uint32_t t_tiles    = (n_tokens + 15u) >> 4;
 
     const uint32_t ft0 = (blockIdx.x * 4u + wave) * 2u;
     const uint32_t ft1 = ft0 + 1u;
     const uint32_t tt  = blockIdx.y;
-    if (n_tokens == 0u || ft0 >= n_tiles || tt >= t_tiles) return;
+    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u || ft0 >= n_tiles || tt >= t_tiles) return;
 
     const bool has_ft1 = (ft1 < n_tiles);
     const uint32_t out_col = tt * 16u + r;
@@ -438,7 +465,7 @@ void ferrite_swmmac_24_iu4_gemm_bf16_64cu(
         ? (w_idx + static_cast<uint64_t>(ft1) * k_steps_64 * 32u + lane)
         : ip0;
 
-    const uint8_t* xp = x_i4 + static_cast<uint64_t>(tok) * x_stride + half * 16u;
+    const int8_t* xp = x_i8 + static_cast<uint64_t>(tok) * k_dim + half * 32u;
     const float* xsp  = x_scales + static_cast<uint64_t>(tok) * k_groups;
 
     ferrite_sw_f8v out0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -452,12 +479,14 @@ void ferrite_swmmac_24_iu4_gemm_bf16_64cu(
         #pragma unroll
         for (uint32_t s = 0; s < 2u; ++s) {
             const uint32_t ks = ks_base + s;
-            const uint4 xv = *reinterpret_cast<const uint4*>(xp + (static_cast<uint64_t>(ks) << 5));
+            const int8_t* xk = xp + (static_cast<uint64_t>(ks) << 6);
+            const uint4 xv0 = *reinterpret_cast<const uint4*>(xk);
+            const uint4 xv1 = *reinterpret_cast<const uint4*>(xk + 16u);
             ferrite_sw_b4v bf;
-            bf[0] = static_cast<int>(xv.x);
-            bf[1] = static_cast<int>(xv.y);
-            bf[2] = static_cast<int>(xv.z);
-            bf[3] = static_cast<int>(xv.w);
+            bf[0] = ferrite_pack_i8x8_to_i4x8(xv0.x, xv0.y);
+            bf[1] = ferrite_pack_i8x8_to_i4x8(xv0.z, xv0.w);
+            bf[2] = ferrite_pack_i8x8_to_i4x8(xv1.x, xv1.y);
+            bf[3] = ferrite_pack_i8x8_to_i4x8(xv1.z, xv1.w);
 
             const uint2 wv0 = *reinterpret_cast<const uint2*>(wp0 + static_cast<uint64_t>(ks) * 256u);
             ferrite_sw_a2v af0;
@@ -475,7 +504,7 @@ void ferrite_swmmac_24_iu4_gemm_bf16_64cu(
             raw1 = __builtin_amdgcn_swmmac_i32_16x16x64_iu4_w32(true, af1, true, bf, raw1, m1, false);
         }
 
-        const float xsc = xsp[kg];
+        const float xsc = xsp[kg] * (127.0f / 7.0f);
         const float s0  = ws0 * xsc;
         const float s1  = ws1 * xsc;
         #pragma unroll

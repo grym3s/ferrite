@@ -215,8 +215,8 @@ pub use swmmac_24::{
     PackedSwmmac24Fp8Weights, PackedSwmmac24Iu4Weights, SWMMAC_24_FP8_GEMM_BF16_KERNEL,
     SWMMAC_24_FP8_GEMM_KERNEL, SWMMAC_24_IU4_GEMM_BF16_KERNEL, SWMMAC_24_IU4_GEMM_KERNEL,
     Swmmac24Mode, pack_dense_fp8_frag_order, pack_dense_i4_activations, prune_and_pack_24_fp8,
-    prune_and_pack_24_iu4, reference_gemm_fp8_128k, reference_gemm_iu4_128k,
-    swmmac_24_mode_from_env,
+    prune_and_pack_24_iu4, reference_gemm_fp8_128k, reference_gemm_fp8_i8act_bf16_128k,
+    reference_gemm_iu4_128k, reference_gemm_iu4_i8act_bf16_128k, swmmac_24_mode_from_env,
 };
 
 // Module #3: Zero-PCIe-wall activation-shipped hybrid R9700 <-> Zen 5 MoE.

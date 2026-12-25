@@ -21,7 +21,7 @@ pub fn rt_qsa_bvh8_enabled_from_env() -> bool {
 }
 
 /// Resolve the unit-sphere box radius from `FERRITE_RT_QSA_BVH8_RADIUS`
-/// (clamped to `[0.05, 1.0]`, defaulting to `0.24`).
+/// (clamped to `[0.05, 1.0]`, defaulting to `DEFAULT_RT_QSA_BOX_RADIUS` = `0.20`).
 pub fn rt_qsa_bvh8_radius_from_env() -> f32 {
     std::env::var("FERRITE_RT_QSA_BVH8_RADIUS")
         .ok()
@@ -335,27 +335,36 @@ impl RtQsaBvh8Index {
             };
 
             let mut bounds = [0usize; 9];
+            let n_parts = if cnt <= 64 { cnt.div_ceil(8) } else { 8 };
             bounds[0] = l;
-            bounds[8] = r;
-            bounds[4] = (l + r) / 2;
-            split_r(l, r, bounds[4]);
-            bounds[2] = (l + bounds[4]) / 2;
-            split_r(l, bounds[4], bounds[2]);
-            bounds[6] = (bounds[4] + r) / 2;
-            split_r(bounds[4], r, bounds[6]);
-            bounds[1] = (l + bounds[2]) / 2;
-            split_r(l, bounds[2], bounds[1]);
-            bounds[3] = (bounds[2] + bounds[4]) / 2;
-            split_r(bounds[2], bounds[4], bounds[3]);
-            bounds[5] = (bounds[4] + bounds[6]) / 2;
-            split_r(bounds[4], bounds[6], bounds[5]);
-            bounds[7] = (bounds[6] + r) / 2;
-            split_r(bounds[6], r, bounds[7]);
+            bounds[n_parts] = r;
+            if n_parts == 8 {
+                bounds[4] = (l + r) / 2;
+                split_r(l, r, bounds[4]);
+                bounds[2] = (l + bounds[4]) / 2;
+                split_r(l, bounds[4], bounds[2]);
+                bounds[6] = (bounds[4] + r) / 2;
+                split_r(bounds[4], r, bounds[6]);
+                bounds[1] = (l + bounds[2]) / 2;
+                split_r(l, bounds[2], bounds[1]);
+                bounds[3] = (bounds[2] + bounds[4]) / 2;
+                split_r(bounds[2], bounds[4], bounds[3]);
+                bounds[5] = (bounds[4] + bounds[6]) / 2;
+                split_r(bounds[4], bounds[6], bounds[5]);
+                bounds[7] = (bounds[6] + r) / 2;
+                split_r(bounds[6], r, bounds[7]);
+            } else {
+                // Pack tightly into `ceil(cnt / 8)` full 8-leaf boxes instead of 8 tiny 2-leaf boxes.
+                for p in 1..n_parts {
+                    bounds[p] = l + (cnt * p) / n_parts;
+                    split_r(bounds[p - 1], r, bounds[p]);
+                }
+            }
 
             let first_child = q.len();
             let mut nc = 0usize;
             let mut child_bbs = [Aabb::EMPTY; 8];
-            for c in 0..8 {
+            for c in 0..n_parts {
                 if bounds[c] >= bounds[c + 1] {
                     continue;
                 }
@@ -484,5 +493,39 @@ mod tests {
         // 160,000 pages (640K tokens) -> 8-ary tree has <= 45K nodes <= 5.5 MiB.
         let max_nodes_160k = 160_000usize / 4; // conservative upper bound for 8-ary BFS
         assert!(max_nodes_160k * std::mem::size_of::<Gfx12BoxNode>() <= 6 * 1024 * 1024);
+    }
+
+    #[test]
+    fn bvh8_handles_zero_one_and_over_4096_pages_without_duplicates() {
+        let proj0 = RtQsaBvh8Index::fit_proj3_from_bf16(&[], 0);
+        let idx0 = RtQsaBvh8Index::build_from_bf16_keys(&[], 0, proj0, 0.20);
+        assert_eq!(idx0.n_pages, 0);
+        assert!(idx0.nodes.is_empty());
+        assert!(idx0.leaf_to_page.is_empty());
+
+        let blk1 = vec![f32_to_bf16(0.5); 128];
+        let proj1 = RtQsaBvh8Index::fit_proj3_from_bf16(&blk1, 1);
+        let idx1 = RtQsaBvh8Index::build_from_bf16_keys(&blk1, 1, proj1, 0.20);
+        assert_eq!(idx1.n_pages, 1);
+        assert_eq!(idx1.leaf_to_page, vec![0]);
+
+        let n_big = 8192usize;
+        let mut blk_big = vec![0u16; n_big * 128];
+        for p in 0..n_big {
+            let a = (p as f32) * 0.07;
+            blk_big[p * 128] = f32_to_bf16(a.cos());
+            blk_big[p * 128 + 1] = f32_to_bf16(a.sin());
+            blk_big[p * 128 + 2] = f32_to_bf16(((p % 23) as f32 - 11.0) * 0.08);
+        }
+        let proj_big = RtQsaBvh8Index::fit_proj3_from_bf16(&blk_big, n_big);
+        let idx_big = RtQsaBvh8Index::build_from_bf16_keys(&blk_big, n_big, proj_big, 1.0);
+        assert_eq!(idx_big.n_pages, n_big);
+        assert_eq!(idx_big.leaf_to_page.len(), n_big);
+        let mut seen = vec![false; n_big];
+        for &pid in &idx_big.leaf_to_page {
+            assert!(!seen[pid as usize], "duplicate leaf page {pid}");
+            seen[pid as usize] = true;
+        }
+        assert!(seen.into_iter().all(|s| s));
     }
 }

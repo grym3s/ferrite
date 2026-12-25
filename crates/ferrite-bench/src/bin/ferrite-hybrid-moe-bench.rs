@@ -27,6 +27,7 @@ use ferrite_runtime::{
     HYBRID_EXPERT_BYTES, HYBRID_MOE_H, HYBRID_MOE_I, HYBRID_MOE_LUT4_DOWN_KERNEL,
     HYBRID_MOE_LUT4_GATE_UP_KERNEL, HYBRID_MOE_SHIP_ACT_KERNEL, HYBRID_MOE_WAIT_FOLD_KERNEL,
     HYBRID_W_GATE_BYTES, HYBRID_W_UP_BYTES, HybridMailbox, LoadedKernelTable, Zen5HybridMoeServer,
+    eval_cold_expert_single,
 };
 
 const N_COLD_EXPERTS: usize = 24; // 24 x 12 MiB = 288 MiB >> 64 MiB Zen 5 L3!
@@ -103,6 +104,27 @@ fn launch_gpu_expert(
     Ok(())
 }
 
+fn launch_ship_dim(
+    stream: &HipStreamGuard,
+    k_ship: &HipFunction,
+    d_x_i8: u64,
+    mb_addr: u64,
+    seq: u32,
+    expert_idx: u32,
+    mode: u32,
+    dim: u32,
+) -> Result<(), String> {
+    let mut args = KernelArgs::new();
+    args.push(d_x_i8);
+    args.push(mb_addr);
+    args.push(seq);
+    args.push(expert_idx);
+    args.push(mode);
+    args.push(dim);
+    launch_kernel(k_ship, [1, 1, 1], [256, 1, 1], 0, stream.handle(), &mut args)
+        .map_err(|e| format!("launch ship_act: {e}"))
+}
+
 fn launch_ship(
     stream: &HipStreamGuard,
     k_ship: &HipFunction,
@@ -112,14 +134,28 @@ fn launch_ship(
     expert_idx: u32,
     mode: u32,
 ) -> Result<(), String> {
+    launch_ship_dim(stream, k_ship, d_x_i8, mb_addr, seq, expert_idx, mode, HYBRID_MOE_H as u32)
+}
+
+fn launch_wait_fold_dim(
+    stream: &HipStreamGuard,
+    k_wait: &HipFunction,
+    mb_addr: u64,
+    d_y: u64,
+    seq: u32,
+    accumulate: u32,
+    d_timeout: u64,
+    dim: u32,
+) -> Result<(), String> {
     let mut args = KernelArgs::new();
-    args.push(d_x_i8);
     args.push(mb_addr);
+    args.push(d_y);
     args.push(seq);
-    args.push(expert_idx);
-    args.push(mode);
-    launch_kernel(k_ship, [1, 1, 1], [256, 1, 1], 0, stream.handle(), &mut args)
-        .map_err(|e| format!("launch ship_act: {e}"))
+    args.push(accumulate);
+    args.push(d_timeout);
+    args.push(dim);
+    launch_kernel(k_wait, [1, 1, 1], [256, 1, 1], 0, stream.handle(), &mut args)
+        .map_err(|e| format!("launch wait_fold: {e}"))
 }
 
 fn launch_wait_fold(
@@ -131,14 +167,16 @@ fn launch_wait_fold(
     accumulate: u32,
     d_timeout: u64,
 ) -> Result<(), String> {
-    let mut args = KernelArgs::new();
-    args.push(mb_addr);
-    args.push(d_y);
-    args.push(seq);
-    args.push(accumulate);
-    args.push(d_timeout);
-    launch_kernel(k_wait, [1, 1, 1], [256, 1, 1], 0, stream.handle(), &mut args)
-        .map_err(|e| format!("launch wait_fold: {e}"))
+    launch_wait_fold_dim(
+        stream,
+        k_wait,
+        mb_addr,
+        d_y,
+        seq,
+        accumulate,
+        d_timeout,
+        HYBRID_MOE_H as u32,
+    )
 }
 
 fn run() -> Result<(), String> {
@@ -289,6 +327,44 @@ fn run() -> Result<(), String> {
     );
     if max_diff > 1e-6 {
         return Err(format!("Parity failed: max_diff={max_diff}"));
+    }
+
+    // -------------------------------------------------------------------------
+    // 2B. dim=2048 Zero-OOB Canary Regression Gate (Qwen4 hidden_size = 2048)
+    // -------------------------------------------------------------------------
+    {
+        const CANARY: f32 = 12345.5;
+        let sentinel_y = vec![CANARY; HYBRID_MOE_H];
+        rt.memcpy_htod_async(d_y_zen5.ptr(), sentinel_y.as_ptr().cast(), HYBRID_MOE_H * 4, stream.handle())
+            .map_err(|e| format!("{e}"))?;
+        let mut x_padded = [0i8; HYBRID_MOE_H];
+        x_padded[..2048].copy_from_slice(&h_x[..2048]);
+        let ref_2048 = eval_cold_expert_single(&cold_pool[..HYBRID_EXPERT_BYTES], &x_padded);
+
+        seq += 1;
+        launch_ship_dim(&stream, k_ship, d_x_i8.ptr() as u64, mb_addr, seq, 0, 1, 2048)?;
+        launch_wait_fold_dim(&stream, k_wait, mb_addr, d_y_zen5.ptr() as u64, seq, 0, d_timeout.ptr() as u64, 2048)?;
+
+        let mut got_2048 = vec![0.0f32; HYBRID_MOE_H];
+        rt.memcpy_dtoh_async(got_2048.as_mut_ptr().cast(), d_y_zen5.ptr(), HYBRID_MOE_H * 4, stream.handle())
+            .map_err(|e| format!("{e}"))?;
+        stream.synchronize().map_err(|e| format!("{e}"))?;
+
+        let max_err_2048 = got_2048[..2048]
+            .iter()
+            .zip(&ref_2048[..2048])
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let canary_intact = got_2048[2048..].iter().all(|&v| v.to_bits() == CANARY.to_bits());
+        println!(
+            "  dim=2048 Zero-OOB Canary Gate                  : max_err={max_err_2048:.6} | tail_canary_intact={canary_intact} ({})",
+            if max_err_2048 <= 1e-5 && canary_intact { "PASS" } else { "FAIL" }
+        );
+        if max_err_2048 > 1e-5 || !canary_intact {
+            return Err(format!(
+                "dim=2048 canary gate failed: max_err={max_err_2048}, canary_intact={canary_intact}"
+            ));
+        }
     }
 
     // -------------------------------------------------------------------------

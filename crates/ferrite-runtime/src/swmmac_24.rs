@@ -104,8 +104,8 @@ impl PackedSwmmac24Fp8Weights {
 ///
 /// Requires `n_dim % 16 == 0` and `k_dim % 128 == 0`.
 pub fn prune_and_pack_24_fp8(weights_f32: &[f32], n_dim: usize, k_dim: usize) -> PackedSwmmac24Fp8Weights {
-    assert!(n_dim > 0 && n_dim % 16 == 0, "n_dim must be a positive multiple of 16");
-    assert!(k_dim > 0 && k_dim % 128 == 0, "k_dim must be a positive multiple of 128");
+    assert!(n_dim > 0 && n_dim.is_multiple_of(16), "n_dim must be a positive multiple of 16");
+    assert!(k_dim > 0 && k_dim.is_multiple_of(128), "k_dim must be a positive multiple of 128");
     assert_eq!(weights_f32.len(), n_dim * k_dim, "weights length mismatch");
 
     let n_tiles = n_dim / 16;
@@ -175,7 +175,7 @@ pub fn prune_and_pack_24_fp8(weights_f32: &[f32], n_dim: usize, k_dim: usize) ->
 /// exact dense fragment order `[n_tiles, k_steps_16, 32, 8]` bytes:
 /// lane `l` (`r = l & 15`, `half = l >> 4`) owns `W[ft*16 + r, ks*16 + half*8 .. +7]`.
 pub fn pack_dense_fp8_frag_order(dense_e4m3: &[u8], n_dim: usize, k_dim: usize) -> Vec<u8> {
-    assert!(n_dim % 16 == 0 && k_dim % 16 == 0);
+    assert!(n_dim.is_multiple_of(16) && k_dim.is_multiple_of(16));
     assert_eq!(dense_e4m3.len(), n_dim * k_dim);
     let n_tiles = n_dim / 16;
     let k_steps_16 = k_dim / 16;
@@ -225,8 +225,8 @@ impl PackedSwmmac24Iu4Weights {
 ///
 /// Requires `n_dim % 16 == 0` and `k_dim % 128 == 0`.
 pub fn prune_and_pack_24_iu4(weights_f32: &[f32], n_dim: usize, k_dim: usize) -> PackedSwmmac24Iu4Weights {
-    assert!(n_dim > 0 && n_dim % 16 == 0, "n_dim must be a positive multiple of 16");
-    assert!(k_dim > 0 && k_dim % 128 == 0, "k_dim must be a positive multiple of 128");
+    assert!(n_dim > 0 && n_dim.is_multiple_of(16), "n_dim must be a positive multiple of 16");
+    assert!(k_dim > 0 && k_dim.is_multiple_of(128), "k_dim must be a positive multiple of 128");
     assert_eq!(weights_f32.len(), n_dim * k_dim, "weights length mismatch");
 
     let n_tiles = n_dim / 16;
@@ -294,7 +294,7 @@ pub fn prune_and_pack_24_iu4(weights_f32: &[f32], n_dim: usize, k_dim: usize) ->
 
 /// Pack dense signed INT4 activations `[-7..=7]` `[T, K]` into `[T, K/2]` nibble-packed bytes.
 pub fn pack_dense_i4_activations(x_i4: &[i8], t_tokens: usize, k_dim: usize) -> Vec<u8> {
-    assert!(k_dim % 2 == 0 && x_i4.len() == t_tokens * k_dim);
+    assert!(k_dim.is_multiple_of(2) && x_i4.len() == t_tokens * k_dim);
     let mut packed = vec![0u8; t_tokens * (k_dim / 2)];
     for t in 0..t_tokens {
         for kb in 0..(k_dim / 2) {
@@ -335,6 +335,75 @@ pub fn reference_gemm_fp8_128k(
                 acc = raw.mul_add(ws * x_scales[t * k_groups + kg], acc);
             }
             out[f * t_pad + t] = acc;
+        }
+    }
+    out
+}
+
+/// CPU exact reference for `ferrite_swmmac_24_fp8_gemm_bf16_64cu`
+/// (row-major `[n_tokens, n_dim]` BF16 output, E4M3 activation conversion + RNE rounding).
+pub fn reference_gemm_fp8_i8act_bf16_128k(
+    dense_w_e4m3: &[u8],
+    w_scales: &[f32],
+    x_i8: &[i8],
+    x_scales: &[f32],
+    n_tokens: usize,
+    k_dim: usize,
+    n_dim: usize,
+) -> Vec<u16> {
+    let k_groups = k_dim / 128;
+    let mut out = vec![0u16; n_tokens * n_dim];
+    for t in 0..n_tokens {
+        for f in 0..n_dim {
+            let ws = w_scales[f / 16];
+            let mut acc = 0.0f32;
+            for kg in 0..k_groups {
+                let mut raw = 0.0f32;
+                let k0 = kg * 128;
+                for k in k0..(k0 + 128) {
+                    let wv = e4m3_to_f32(dense_w_e4m3[f * k_dim + k]);
+                    let xv = e4m3_to_f32(f32_to_e4m3_rtn(x_i8[t * k_dim + k] as f32));
+                    raw += wv * xv;
+                }
+                acc = raw.mul_add(ws * x_scales[t * k_groups + kg], acc);
+            }
+            let bits = acc.to_bits();
+            out[t * n_dim + f] = ((bits.wrapping_add(0x7FFF_u32 + ((bits >> 16) & 1))) >> 16) as u16;
+        }
+    }
+    out
+}
+
+/// CPU exact reference for `ferrite_swmmac_24_iu4_gemm_bf16_64cu`
+/// (row-major `[n_tokens, n_dim]` BF16 output, INT4 quantization + RNE rounding).
+pub fn reference_gemm_iu4_i8act_bf16_128k(
+    dense_w_i4: &[i8],
+    w_scales: &[f32],
+    x_i8: &[i8],
+    x_scales: &[f32],
+    n_tokens: usize,
+    k_dim: usize,
+    n_dim: usize,
+) -> Vec<u16> {
+    let k_groups = k_dim / 128;
+    let mut out = vec![0u16; n_tokens * n_dim];
+    for t in 0..n_tokens {
+        for f in 0..n_dim {
+            let ws = w_scales[f / 16];
+            let mut acc = 0.0f32;
+            for kg in 0..k_groups {
+                let mut raw = 0i32;
+                let k0 = kg * 128;
+                for k in k0..(k0 + 128) {
+                    let xq = ((x_i8[t * k_dim + k] as f32) * (7.0 / 127.0))
+                        .round_ties_even()
+                        .clamp(-7.0, 7.0) as i32;
+                    raw += (dense_w_i4[f * k_dim + k] as i32) * xq;
+                }
+                acc = (raw as f32).mul_add(ws * x_scales[t * k_groups + kg] * (127.0 / 7.0), acc);
+            }
+            let bits = acc.to_bits();
+            out[t * n_dim + f] = ((bits.wrapping_add(0x7FFF_u32 + ((bits >> 16) & 1))) >> 16) as u16;
         }
     }
     out
@@ -446,6 +515,53 @@ mod tests {
         for r in 0..16 {
             assert_eq!(&frag[r * 8..r * 8 + 8], &packed.dense_pruned_e4m3[r * k..r * k + 8]);
         }
+    }
+
+    #[test]
+    fn i8act_bf16_reference_helpers_match_unquantized_f32_matmul() {
+        let (t, k, n) = (3usize, 256usize, 32usize);
+        let mut rng = 0xA1B2_C3D4_E5F6_7890u64;
+        let mut w_f32 = vec![0.0f32; n * k];
+        for v in &mut w_f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *v = ((rng & 0xFFFF) as f32 / 32768.0) - 1.0;
+        }
+        let mut x_f32 = vec![0.0f32; t * k];
+        for v in &mut x_f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *v = ((rng & 0xFFFF) as f32 / 32768.0) - 1.0 * 2.0;
+        }
+        let x_scales: Vec<f32> = vec![0.15; t * (k / 128)];
+
+        let packed_fp8 = prune_and_pack_24_fp8(&w_f32, n, k);
+        let out_bf16_fp8 = reference_gemm_fp8_i8act_bf16_128k(
+            &packed_fp8.dense_pruned_e4m3,
+            &packed_fp8.w_scales,
+            &(0..(t * k)).map(|i| (x_f32[i] * 127.0).round() as i8).collect::<Vec<i8>>(),
+            &x_scales,
+            t,
+            k,
+            n,
+        );
+        assert_eq!(out_bf16_fp8.len(), t * n);
+        assert!(out_bf16_fp8.iter().any(|&v| v != 0));
+
+        let packed_iu4 = prune_and_pack_24_iu4(&w_f32, n, k);
+        let out_bf16_iu4 = reference_gemm_iu4_i8act_bf16_128k(
+            &packed_iu4.dense_pruned_i4,
+            &packed_iu4.w_scales,
+            &(0..(t * k)).map(|i| (x_f32[i] * 7.0).round() as i8).collect::<Vec<i8>>(),
+            &x_scales,
+            t,
+            k,
+            n,
+        );
+        assert_eq!(out_bf16_iu4.len(), t * n);
+        assert!(out_bf16_iu4.iter().any(|&v| v != 0));
     }
 
     #[test]

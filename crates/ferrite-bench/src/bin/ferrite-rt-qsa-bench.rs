@@ -621,7 +621,88 @@ fn run() -> Result<(), String> {
         }
     }
 
-    println!("\nALL MODULE #2 GATES PASSED (ZERO-SPILL HSACO + STRICT ASCENDING CONTRACT + LIVE R9700 BEFORE/AFTER).");
+    // Streaming >4096-candidate regression check (R=1.00, 8192 pages = 32,768 tokens):
+    // proves zero candidate truncation past the old 4096 LDS cap and exact needle recovery.
+    {
+        let n_pages = 8192usize;
+        let mut blk_k = vec![0u16; n_pages * HEAD_DIM];
+        let mut q = vec![0u16; QSA_HEADS * HEAD_DIM];
+        for h in 0..QSA_HEADS {
+            for d in 0..HEAD_DIM {
+                q[h * HEAD_DIM + d] = f32_to_bf16(if d < 16 { 1.0 } else { 0.0 });
+            }
+        }
+        for p in 0..n_pages {
+            let base = if p == 6500 || p == 8100 {
+                4.0f32
+            } else {
+                0.05 + 0.001 * ((p % 13) as f32)
+            };
+            for d in 0..16 {
+                blk_k[p * HEAD_DIM + d] = f32_to_bf16(base);
+            }
+        }
+        let proj3 = RtQsaBvh8Index::fit_proj3_from_bf16(&blk_k, n_pages);
+        let bvh = RtQsaBvh8Index::build_from_bf16_keys(&blk_k, n_pages, proj3, 1.0);
+        let pos_vec = [((n_pages * 4) - 1) as u32];
+        let pt_vec: Vec<u32> = (0..n_pages as u32).collect();
+        let ctrl_zero = [0u32; 8];
+
+        let d_bvh = VramBuffer::alloc(&rt, bvh.bvh_bytes()).map_err(|e| format!("{e}"))?;
+        let d_l2p = VramBuffer::alloc(&rt, bvh.leaf_to_page.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_proj3 = VramBuffer::alloc(&rt, bvh.proj3_f32.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_q = VramBuffer::alloc(&rt, q.len() * 2).map_err(|e| format!("{e}"))?;
+        let d_k = VramBuffer::alloc(&rt, blk_k.len() * 2).map_err(|e| format!("{e}"))?;
+        let d_pos = VramBuffer::alloc(&rt, 4).map_err(|e| format!("{e}"))?;
+        let d_pt = VramBuffer::alloc(&rt, pt_vec.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_ctrl = VramBuffer::alloc(&rt, ctrl_zero.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_sel = VramBuffer::alloc(&rt, QSA_BUDGET * 4).map_err(|e| format!("{e}"))?;
+        let d_nsel = VramBuffer::alloc(&rt, 4).map_err(|e| format!("{e}"))?;
+        let d_dbg = VramBuffer::alloc(&rt, 4).map_err(|e| format!("{e}"))?;
+
+        upload_slice(&rt, &stream, d_bvh.ptr(), &bvh.nodes)?;
+        upload_slice(&rt, &stream, d_l2p.ptr(), &bvh.leaf_to_page)?;
+        upload_slice(&rt, &stream, d_proj3.ptr(), &bvh.proj3_f32)?;
+        upload_slice(&rt, &stream, d_q.ptr(), &q)?;
+        upload_slice(&rt, &stream, d_k.ptr(), &blk_k)?;
+        upload_slice(&rt, &stream, d_pos.ptr(), &pos_vec)?;
+        upload_slice(&rt, &stream, d_pt.ptr(), &pt_vec)?;
+        upload_slice(&rt, &stream, d_ctrl.ptr(), &ctrl_zero)?;
+
+        launch_after_bvh8(
+            &stream, k_after_rt, d_bvh.ptr(), d_l2p.ptr(), d_proj3.ptr(),
+            d_q.ptr(), d_k.ptr(), d_pos.ptr(), d_pt.ptr(), d_ctrl.ptr(),
+            d_sel.ptr(), d_nsel.ptr(), d_dbg.ptr(), n_pages as u32, 1,
+        )?;
+        let mut sel = vec![0i32; QSA_BUDGET];
+        let mut nsel = [0u32; 1];
+        let mut dbg = [0u32; 1];
+        download_slice(&rt, &stream, d_sel.ptr(), &mut sel)?;
+        download_slice(&rt, &stream, d_nsel.ptr(), &mut nsel)?;
+        download_slice(&rt, &stream, d_dbg.ptr(), &mut dbg)?;
+
+        if dbg[0] != n_pages as u32 || nsel[0] != QSA_BUDGET as u32 {
+            return Err(format!(
+                "Streaming >4096 gate failed: cands={} (expected {n_pages}), nsel={} (expected {QSA_BUDGET})",
+                dbg[0], nsel[0]
+            ));
+        }
+        for i in 1..QSA_BUDGET {
+            if sel[i] <= sel[i - 1] {
+                return Err(format!("Streaming >4096 output not strictly ascending at i={i}: {} <= {}", sel[i], sel[i - 1]));
+            }
+        }
+        let sel_set: HashSet<i32> = sel.iter().copied().collect();
+        if !sel_set.contains(&6500) || !sel_set.contains(&8100) {
+            return Err("Streaming >4096 gate missed planted distant needles (6500 and/or 8100)!".into());
+        }
+        println!(
+            "  [Streaming >4096 Regression N=8192 R=1.00] cands={} | nsel={} | planted pages 6500 & 8100 RECOVERED + strictly ascending : PASS",
+            dbg[0], nsel[0]
+        );
+    }
+
+    println!("\nALL MODULE #2 GATES PASSED (ZERO-SPILL HSACO + STRICT ASCENDING CONTRACT + ZERO-TRUNCATION STREAMING + LIVE R9700 BEFORE/AFTER).");
     Ok(())
 }
 

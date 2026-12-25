@@ -2359,6 +2359,32 @@ impl Drop for OwnedHsaPoolSlab {
     }
 }
 
+/// Pure ring flow-control budget check for autonomous AQL submission.
+///
+/// Returns `Ok(true)` when `reserved_packets` AQL slots (the seed packet plus
+/// every GPU-self-enqueued packet it chains) fit in the ring right now,
+/// `Ok(false)` when the caller must wait for the CP `read_idx` to advance.
+/// Fails closed with [`HalError::ArenaOom`] when `reserved_packets` is zero or
+/// exceeds the whole ring capacity (a reservation that can never be satisfied).
+///
+/// `inflight = write_idx.wrapping_sub(read_idx)` stays correct across the
+/// `u64` index wrap because HSA queue indices are monotonic modulo `2^64`.
+pub fn validate_autonomous_ring_budget(
+    capacity: u32,
+    write_idx: u64,
+    read_idx: u64,
+    reserved_packets: u64,
+) -> Result<bool, HalError> {
+    if reserved_packets == 0 || reserved_packets > capacity as u64 {
+        return Err(HalError::ArenaOom {
+            requested: reserved_packets as usize,
+            remaining: capacity as usize,
+        });
+    }
+    let inflight = write_idx.wrapping_sub(read_idx);
+    Ok(inflight.saturating_add(reserved_packets) <= capacity as u64)
+}
+
 /// Owned multi-producer (`HSA_QUEUE_TYPE_MULTI`) HSA queue for Module #4B
 /// autonomous GPU hardware-doorbell self-enqueue (`FERRITE_GPU_AQL_SELF_ENQUEUE=1`).
 pub struct OwnedGpuAutonomousQueue {
@@ -2450,6 +2476,11 @@ impl OwnedGpuAutonomousQueue {
         unsafe { (self.rt.f_queue_load_read_index_scacquire)(self.queue) }
     }
 
+    /// Total packet slots in the ring (`ring_mask + 1`).
+    pub fn capacity(&self) -> u32 {
+        self.endpoints.ring_mask + 1
+    }
+
     /// Submit one 1D seed kernel packet (e.g. Layer-0 autonomous router) and wait
     /// up to `timeout_ms` for the GPU-emitted final `BARRIER_AND(done_signal)` to complete.
     pub fn submit_seed_and_wait(
@@ -2460,11 +2491,46 @@ impl OwnedGpuAutonomousQueue {
         kernarg_address: u64,
         timeout_ms: u64,
     ) -> Result<(), HalError> {
+        self.submit_seed_and_wait_checked(wg_x, grid_x, kernel_object, kernarg_address, 1, timeout_ms)
+    }
+
+    /// Flow-controlled variant of [`Self::submit_seed_and_wait`]: before writing the
+    /// seed packet, reserve `reserved_packets` ring slots (seed + every packet the
+    /// GPU self-enqueues from it) and wait up to `timeout_ms` for the CP `read_idx`
+    /// to advance far enough. After the completion signal fires, also wait for the
+    /// CP `read_idx` to pass the seed packet so the ring is verifiably drained.
+    pub fn submit_seed_and_wait_checked(
+        &mut self,
+        wg_x: u16,
+        grid_x: u32,
+        kernel_object: u64,
+        kernarg_address: u64,
+        reserved_packets: u64,
+        timeout_ms: u64,
+    ) -> Result<(), HalError> {
         if self.faulted.load(Ordering::Acquire) {
             return Err(HalError::Hip {
                 op: "OwnedGpuAutonomousQueue::submit_seed_and_wait (faulted)",
                 code: -1,
             });
+        }
+        let t0 = std::time::Instant::now();
+        let limit = std::time::Duration::from_millis(timeout_ms);
+        // Ring flow control: block until `reserved_packets` slots are free.
+        loop {
+            let write_idx = self.load_write_index();
+            let read_idx = self.load_read_index();
+            if validate_autonomous_ring_budget(self.capacity(), write_idx, read_idx, reserved_packets)? {
+                break;
+            }
+            if t0.elapsed() > limit {
+                let inflight = write_idx.wrapping_sub(read_idx);
+                return Err(HalError::ArenaOom {
+                    requested: reserved_packets as usize,
+                    remaining: (self.capacity() as u64 - inflight) as usize,
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
         }
         unsafe { (self.rt.f_signal_store_screlease)(self.done_signal, 0) };
         let idx = unsafe { (self.rt.f_queue_add_write_index_relaxed)(self.queue, 1) };
@@ -2503,12 +2569,10 @@ impl OwnedGpuAutonomousQueue {
         let doorbell = unsafe { (*self.queue).doorbell_signal };
         self.rt.signal_store_relaxed(doorbell, idx as i64);
 
-        let t0 = std::time::Instant::now();
-        let limit = std::time::Duration::from_millis(timeout_ms);
         loop {
             let obs = self.rt.signal_wait_ne(self.done_signal, 0, 2_000_000);
             if obs != 0 {
-                return Ok(());
+                break;
             }
             if t0.elapsed() > limit {
                 self.faulted.store(true, Ordering::Release);
@@ -2518,6 +2582,20 @@ impl OwnedGpuAutonomousQueue {
                 });
             }
         }
+        // Drain verification: wait up to the remaining timeout for the CP read
+        // pointer to catch up past the seed packet before returning.
+        let drain_target = idx.wrapping_add(1);
+        while self.load_read_index().wrapping_sub(drain_target) >= (1u64 << 63) {
+            if t0.elapsed() > limit {
+                self.faulted.store(true, Ordering::Release);
+                return Err(HalError::Hip {
+                    op: "OwnedGpuAutonomousQueue::submit_seed_and_wait (drain timeout)",
+                    code: -1,
+                });
+            }
+            std::thread::sleep(std::time::Duration::from_micros(50));
+        }
+        Ok(())
     }
 }
 
@@ -3586,5 +3664,50 @@ long fake_get(const char* name) {
         let mut bad_mask = valid;
         bad_mask.ring_mask = 100; // 101 is not power of two
         assert!(bad_mask.validate_for_gpu_self_enqueue().is_err());
+    }
+
+    #[test]
+    fn ring_budget_rejects_impossible_reservations() {
+        // A zero reservation is a caller bug; a reservation larger than the
+        // whole ring can never drain.
+        let err = validate_autonomous_ring_budget(1024, 0, 0, 0).unwrap_err();
+        assert!(matches!(err, HalError::ArenaOom { requested: 0, remaining: 1024 }));
+        let err = validate_autonomous_ring_budget(1024, 0, 0, 1025).unwrap_err();
+        assert!(matches!(
+            err,
+            HalError::ArenaOom { requested: 1025, remaining: 1024 }
+        ));
+        // Reserving the entire ring is legal when nothing is inflight.
+        assert!(validate_autonomous_ring_budget(1024, 0, 0, 1024).unwrap());
+    }
+
+    #[test]
+    fn ring_budget_reports_free_vs_full() {
+        // Empty ring: 33 packets fit in a 1024-slot ring.
+        assert!(validate_autonomous_ring_budget(1024, 500, 500, 33).unwrap());
+        // 100 packets inflight: 924 free, so 924 fits exactly.
+        assert!(validate_autonomous_ring_budget(1024, 600, 500, 924).unwrap());
+        // One packet more than free: caller must wait for read_idx.
+        assert!(!validate_autonomous_ring_budget(1024, 600, 500, 925).unwrap());
+        // Fully inflight ring with a 1-packet reservation.
+        assert!(!validate_autonomous_ring_budget(1024, 1024, 0, 1).unwrap());
+    }
+
+    #[test]
+    fn ring_budget_handles_write_index_wrap() {
+        // write_idx wrapped past u64::MAX: 1000 packets still inflight.
+        let read = 9000u64;
+        let write = 9000u64.wrapping_add(1000);
+        assert!(validate_autonomous_ring_budget(1024, write, read, 24).unwrap());
+        assert!(!validate_autonomous_ring_budget(1024, write, read, 25).unwrap());
+        // write_idx numerically below read_idx after the counter wraps:
+        // read = u64::MAX - 2, write = 2 means exactly 5 packets inflight.
+        let read = u64::MAX.wrapping_sub(2);
+        let write = 2u64;
+        assert!(validate_autonomous_ring_budget(1024, write, read, 1019).unwrap());
+        assert!(!validate_autonomous_ring_budget(1024, write, read, 1020).unwrap());
+        // read_idx itself sits in the wrapped region.
+        let read = 5u64.wrapping_sub(1000);
+        assert!(!validate_autonomous_ring_budget(1024, 5, read, 25).unwrap());
     }
 }

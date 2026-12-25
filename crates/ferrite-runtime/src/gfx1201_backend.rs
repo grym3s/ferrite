@@ -12849,6 +12849,7 @@ impl Gfx1201LiveBackend {
                 && let Some(hm) = self.hybrid_moe_runtime.as_ref()
                 && let Some(cold_exp) = hm.cold_route_expert
             {
+                let dim = (self.cfg_snapshot.hidden_size as u32).min(4096u32);
                 let seq = hm.next_seq();
                 let mut a_ship = KernelArgs::new();
                 a_ship.push(ctx.arena_base + exact.norm_i8.byte_offset as u64);
@@ -12856,6 +12857,7 @@ impl Gfx1201LiveBackend {
                 a_ship.push(seq);
                 a_ship.push(cold_exp);
                 a_ship.push(1u32);
+                a_ship.push(dim);
                 emit_one(
                     target,
                     launch_stream,
@@ -12875,6 +12877,7 @@ impl Gfx1201LiveBackend {
                 a_fold.push(seq);
                 a_fold.push(1u32);
                 a_fold.push(hm.timed_out_dev_ptr());
+                a_fold.push(dim);
                 emit_one(
                     target,
                     launch_stream,
@@ -15430,8 +15433,26 @@ impl Gfx1201LiveBackend {
             )));
         }
         let desc_off = slot * (LORA_DESC_SLOT_BYTES / 4);
+        let rank = self.lora_desc_region[desc_off + 7];
         let in_f = self.lora_desc_region[desc_off + 8] as usize;
         let out_f = self.lora_desc_region[desc_off + 9] as usize;
+        let a_scale = f32::from_bits(self.lora_desc_region[desc_off + 12]);
+        let b_scale = f32::from_bits(self.lora_desc_region[desc_off + 13]);
+        if rank == 0 || rank > 64 || in_f == 0 || out_f == 0 {
+            return Err(EngineError::Backend(format!(
+                "step_lora_fp8_micro_ttt invalid descriptor geometry slot={slot} rank={rank} in_f={in_f} out_f={out_f}"
+            )));
+        }
+        if !a_scale.is_finite() || a_scale <= 0.0 || !b_scale.is_finite() || b_scale <= 0.0 {
+            return Err(EngineError::Backend(format!(
+                "step_lora_fp8_micro_ttt invalid FP8 scales a_scale={a_scale} b_scale={b_scale}"
+            )));
+        }
+        if !lr.is_finite() || lr < 0.0 {
+            return Err(EngineError::Backend(format!(
+                "step_lora_fp8_micro_ttt invalid learning rate lr={lr}"
+            )));
+        }
         if x_rot_f32.len() < in_f || target_delta_rot_f32.len() < out_f {
             return Err(EngineError::Backend(format!(
                 "step_lora_fp8_micro_ttt shape mismatch: x={} (need {in_f}), target={} (need {out_f})",
@@ -15733,9 +15754,10 @@ impl Gfx1201LiveBackend {
     }
 
     /// Module #3: arm or disarm a cold LPDDR5X expert route inside `ExactMoeDown`.
+    /// Silently ignores out-of-range indices (clamping to `None` fail-closed).
     pub fn set_hybrid_moe_cold_route(&mut self, expert_idx: Option<u32>) {
         if let Some(hm) = self.hybrid_moe_runtime.as_mut() {
-            hm.cold_route_expert = expert_idx;
+            hm.cold_route_expert = expert_idx.filter(|&e| (e as usize) < hm.n_experts);
             self.invalidate_exact_caches();
         }
     }
@@ -15753,9 +15775,39 @@ impl Gfx1201LiveBackend {
         expert_idx: u32,
         accumulate: bool,
     ) -> Result<(), EngineError> {
+        self.dispatch_hybrid_moe_cold_expert_dim(
+            x_i8_dev,
+            out_f32_dev,
+            expert_idx,
+            accumulate,
+            4096,
+        )
+    }
+
+    /// Module #3: dimension-bounded cold MoE dispatch (`1..=4096`, zero-padding `dim..4096`
+    /// on send and folding only `0..dim` on return so `hidden_size = 2048` never overflows VRAM).
+    pub fn dispatch_hybrid_moe_cold_expert_dim(
+        &mut self,
+        x_i8_dev: u64,
+        out_f32_dev: u64,
+        expert_idx: u32,
+        accumulate: bool,
+        dim: u32,
+    ) -> Result<(), EngineError> {
+        if dim == 0 || dim > 4096 {
+            return Err(EngineError::Backend(format!(
+                "dispatch_hybrid_moe_cold_expert_dim invalid dim={dim} (must be 1..=4096)"
+            )));
+        }
         let hm = self.hybrid_moe_runtime.as_mut().ok_or_else(|| {
             EngineError::Backend("hybrid_moe_runtime not started; call enable_hybrid_moe_zen5".into())
         })?;
+        if (expert_idx as usize) >= hm.n_experts {
+            return Err(EngineError::Backend(format!(
+                "dispatch_hybrid_moe_cold_expert_dim expert_idx={expert_idx} >= n_experts={}",
+                hm.n_experts
+            )));
+        }
         let seq = hm.next_seq();
         let mb_ptr = hm.mailbox_dev_ptr();
         let to_ptr = hm.timed_out_dev_ptr();
@@ -15775,6 +15827,7 @@ impl Gfx1201LiveBackend {
         a_ship.push(seq);
         a_ship.push(expert_idx);
         a_ship.push(1u32); // mode 1 = full 12 MiB SwiGLU
+        a_ship.push(dim);
         launch_kernel(k_ship, [1, 1, 1], [256, 1, 1], 0, self.stream.handle(), &mut a_ship)?;
 
         let mut a_wait = KernelArgs::new();
@@ -15783,6 +15836,7 @@ impl Gfx1201LiveBackend {
         a_wait.push(seq);
         a_wait.push(u32::from(accumulate));
         a_wait.push(to_ptr);
+        a_wait.push(dim);
         launch_kernel(k_wait, [1, 1, 1], [256, 1, 1], 0, self.stream.handle(), &mut a_wait)?;
 
         let mut timed_out = 0u32;

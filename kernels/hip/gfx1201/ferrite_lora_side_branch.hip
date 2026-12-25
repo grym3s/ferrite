@@ -115,24 +115,26 @@ void ferrite_lora_fp8_side_branch_v1(
     char* __restrict__ side_base,
     uint32_t n_tokens)
 {
-    (void)n_tokens;
+    if (desc == nullptr || side_base == nullptr || n_tokens == 0u || blockIdx.x >= n_tokens) {
+        return;
+    }
     const uint32_t rank = desc[7];
-    if (rank == 0u) {
+    const uint32_t in_f = desc[8];
+    const uint32_t out_f = desc[9];
+    char* __restrict__ fold_base =
+        (char*)(((uint64_t)desc[10] << 32) | (uint64_t)desc[3]);
+    if (rank == 0u || in_f == 0u || out_f == 0u || fold_base == nullptr) {
         return;
     }
     const float scaling = __uint_as_float(desc[6]);
     const float a_scale = __uint_as_float(desc[12]);
     const float b_scale = __uint_as_float(desc[13]);
-    const uint32_t in_f = desc[8];
-    const uint32_t out_f = desc[9];
     const uint8_t* __restrict__ a_rot = (const uint8_t*)(side_base + desc[0]);
     const uint8_t* __restrict__ b_rot = (const uint8_t*)(side_base + desc[1]);
     const float* __restrict__ x_rot = (const float*)(side_base + desc[2]);
     const uint32_t fold_pitch = desc[4];
     const uint32_t fold_f32 = desc[5];
     const uint32_t col_off = desc[11];
-    char* __restrict__ fold_base =
-        (char*)(((uint64_t)desc[10] << 32) | (uint64_t)desc[3]);
     const uint32_t t = blockIdx.x;
     const uint32_t lane = threadIdx.x & 31u;
     const uint32_t wave = threadIdx.x >> 5;
@@ -147,18 +149,24 @@ void ferrite_lora_fp8_side_branch_v1(
         const uint32_t in_q = in_f >> 2;
         for (uint32_t r = wave; r < cnt; r += 8u) {
             const uint8_t* __restrict__ arow = a_rot + (size_t)(base + r) * in_f;
+            const bool vec4_ok = ((in_f & 3u) == 0u)
+                && ((reinterpret_cast<uintptr_t>(arow) & 3u) == 0u)
+                && ((reinterpret_cast<uintptr_t>(xrow) & 15u) == 0u);
             float acc = 0.0f;
-            for (uint32_t q = lane; q < in_q; q += 32u) {
-                const uint32_t c0 = q << 2;
-                const uint32_t a4 = *(const uint32_t*)(arow + c0);
-                const float4 xv = *(const float4*)(xrow + c0);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 0), xv.x, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 1), xv.y, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 2), xv.z, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 3), xv.w, acc);
-            }
-            for (uint32_t c = (in_q << 2) + lane; c < in_f; c += 32u) {
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)arow[c], 0), xrow[c], acc);
+            if (vec4_ok) {
+                for (uint32_t q = lane; q < in_q; q += 32u) {
+                    const uint32_t c0 = q << 2;
+                    const uint32_t a4 = *(const uint32_t*)(arow + c0);
+                    const float4 xv = *(const float4*)(xrow + c0);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 0), xv.x, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 1), xv.y, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 2), xv.z, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 3), xv.w, acc);
+                }
+            } else {
+                for (uint32_t c = lane; c < in_f; c += 32u) {
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)arow[c], 0), xrow[c], acc);
+                }
             }
             #pragma unroll
             for (uint32_t off = 16u; off > 0u; off >>= 1) {
@@ -227,15 +235,18 @@ void ferrite_lora_fp8_ttt_update_v1(
     uint32_t step_seed,
     uint32_t use_sr)
 {
-    const uint32_t rank = desc[7];
-    if (rank == 0u || rank > 64u) {
+    if (desc == nullptr || side_base == nullptr || target_delta_rot == nullptr) {
         return;
     }
+    const uint32_t rank = desc[7];
+    const uint32_t in_f = desc[8];
+    const uint32_t out_f = desc[9];
     const float scaling = __uint_as_float(desc[6]);
     const float a_scale = __uint_as_float(desc[12]);
     const float b_scale = __uint_as_float(desc[13]);
-    const uint32_t in_f = desc[8];
-    const uint32_t out_f = desc[9];
+    if (rank == 0u || rank > 64u || in_f == 0u || out_f == 0u || a_scale <= 0.0f || b_scale <= 0.0f) {
+        return;
+    }
     uint8_t* __restrict__ a_rot = (uint8_t*)(side_base + desc[0]);
     uint8_t* __restrict__ b_rot = (uint8_t*)(side_base + desc[1]);
     const float* __restrict__ x_rot = (const float*)(side_base + desc[2]);
@@ -252,18 +263,24 @@ void ferrite_lora_fp8_ttt_update_v1(
     const uint32_t in_q = in_f >> 2;
     for (uint32_t r = wave; r < rank; r += 8u) {
         const uint8_t* __restrict__ arow = a_rot + (size_t)r * in_f;
+        const bool vec4_ok = ((in_f & 3u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(arow) & 3u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(x_rot) & 15u) == 0u);
         float acc = 0.0f;
-        for (uint32_t q = lane; q < in_q; q += 32u) {
-            const uint32_t c0 = q << 2;
-            const uint32_t a4 = *(const uint32_t*)(arow + c0);
-            const float4 xv = *(const float4*)(x_rot + c0);
-            acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 0), xv.x, acc);
-            acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 1), xv.y, acc);
-            acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 2), xv.z, acc);
-            acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 3), xv.w, acc);
-        }
-        for (uint32_t c = (in_q << 2) + lane; c < in_f; c += 32u) {
-            acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)arow[c], 0), x_rot[c], acc);
+        if (vec4_ok) {
+            for (uint32_t q = lane; q < in_q; q += 32u) {
+                const uint32_t c0 = q << 2;
+                const uint32_t a4 = *(const uint32_t*)(arow + c0);
+                const float4 xv = *(const float4*)(x_rot + c0);
+                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 0), xv.x, acc);
+                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 1), xv.y, acc);
+                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 2), xv.z, acc);
+                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a4, 3), xv.w, acc);
+            }
+        } else {
+            for (uint32_t c = lane; c < in_f; c += 32u) {
+                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)arow[c], 0), x_rot[c], acc);
+            }
         }
         #pragma unroll
         for (uint32_t off = 16u; off > 0u; off >>= 1) {

@@ -414,7 +414,107 @@ fn run() -> Result<(), String> {
         return Err(format!("Closed-loop serve->adapt->serve error reduction too low: {red_pct:.2}%"));
     }
 
-    println!("\nALL MODULE #1 GATES PASSED (ZERO-SPILL HSACO + 4x VRAM CUT + LIVE STOCHASTIC FP8 TTT).");
+    // ========================================================================
+    // EXPERIMENT D: Unaligned Odd Dimension Regression (`in_f = 130`, not % 4)
+    // ========================================================================
+    println!("\n=== EXPERIMENT D: UNALIGNED ODD DIMENSION REGRESSION (in_f=130, out_f=130, rank=8) ===");
+    {
+        let (odd_in, odd_out, odd_rank) = (130usize, 130usize, 8usize);
+        let mut rng_odd = 0x0DD1_3008_1225u64;
+        let mut nf = || -> f32 {
+            rng_odd = rng_odd.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (((rng_odd >> 40) as f32) / ((1u64 << 24) as f32) - 0.5) * 0.2
+        };
+        let a_odd: Vec<f32> = (0..odd_rank * odd_in).map(|_| nf()).collect();
+        let b_odd: Vec<f32> = (0..odd_out * odd_rank).map(|_| nf()).collect();
+        let odd_branch = ferrite_runtime::RotatedSideBranch {
+            a_rot: LoraMatrix::new(odd_rank, odd_in, a_odd),
+            b_rot: LoraMatrix::new(odd_out, odd_rank, b_odd),
+        };
+        let odd_fp8 = RotatedFp8SideBranch::from_rotated_f32(&odd_branch, 2.0);
+        let odd_x: Vec<f32> = (0..odd_in).map(|i| ((i as f32) * 0.09).sin() * 0.1).collect();
+        let odd_tgt: Vec<f32> = (0..odd_out).map(|i| ((i as f32) * 0.05).cos() * 0.15).collect();
+        let mut odd_ref = vec![0.0f32; odd_out];
+        apply_fp8_side_branch(&odd_fp8, 1.0, &odd_x, &mut odd_ref);
+
+        let odd_fold = VramBuffer::alloc(&rt, odd_out * 4).map_err(|e| format!("{e}"))?;
+        let odd_tgt_buf = VramBuffer::alloc(&rt, odd_out * 4).map_err(|e| format!("{e}"))?;
+        let odd_loss_buf = VramBuffer::alloc(&rt, 4).map_err(|e| format!("{e}"))?;
+        let odd_arena = VramBuffer::alloc(&rt, 65536).map_err(|e| format!("{e}"))?;
+        let odd_base = odd_arena.ptr() as usize;
+        let odd_a_off = 256u32;
+        let odd_b_off = 4096u32;
+        let odd_x_off = 8192u32;
+        let fold_addr = odd_fold.ptr() as u64;
+        let odd_desc: [u32; 16] = [
+            odd_a_off,
+            odd_b_off,
+            odd_x_off,
+            (fold_addr & 0xFFFF_FFFF) as u32,
+            odd_out as u32,
+            1u32,
+            1.0f32.to_bits(),
+            odd_rank as u32,
+            odd_in as u32,
+            odd_out as u32,
+            (fold_addr >> 32) as u32,
+            0u32,
+            odd_fp8.a_scale.to_bits(),
+            odd_fp8.b_scale.to_bits(),
+            0u32,
+            0u32,
+        ];
+        upload_slice(&rt, &stream, odd_base as *mut c_void, &odd_desc)?;
+        upload_slice(&rt, &stream, (odd_base + odd_a_off as usize) as *mut c_void, &odd_fp8.a_rot_fp8)?;
+        upload_slice(&rt, &stream, (odd_base + odd_b_off as usize) as *mut c_void, &odd_fp8.b_rot_fp8)?;
+        upload_slice(&rt, &stream, (odd_base + odd_x_off as usize) as *mut c_void, &odd_x)?;
+        upload_slice(&rt, &stream, odd_fold.ptr(), &vec![0.0f32; odd_out])?;
+        upload_slice(&rt, &stream, odd_tgt_buf.ptr(), &odd_tgt)?;
+
+        let mut odd_f_args = KernelArgs::new();
+        odd_f_args.push(odd_base as *mut c_void).push(odd_arena.ptr()).push(1u32);
+        launch_kernel(k_fp8, [1, 1, 1], [256, 1, 1], 0, stream.handle(), &mut odd_f_args)
+            .map_err(|e| format!("odd fp8 forward: {e}"))?;
+        let mut odd_gpu = vec![0.0f32; odd_out];
+        download_slice(&rt, &stream, odd_fold.ptr(), &mut odd_gpu)?;
+        let odd_max_diff = odd_gpu
+            .iter()
+            .zip(&odd_ref)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        if odd_max_diff > 1e-4 {
+            return Err(format!("Odd in_f=130 forward parity mismatch: {odd_max_diff}"));
+        }
+
+        let mut odd_l0 = [0.0f32; 1];
+        let mut odd_lend = [0.0f32; 1];
+        for st in 0..80u32 {
+            let mut targs = KernelArgs::new();
+            targs
+                .push(odd_base as *mut c_void)
+                .push(odd_arena.ptr())
+                .push(odd_tgt_buf.ptr())
+                .push(odd_loss_buf.ptr())
+                .push(0.02f32)
+                .push(st.wrapping_mul(747796405).wrapping_add(99))
+                .push(1u32);
+            launch_kernel(k_ttt, [1, 1, 1], [256, 1, 1], 0, stream.handle(), &mut targs)
+                .map_err(|e| format!("odd ttt launch: {e}"))?;
+            if st == 0 {
+                download_slice(&rt, &stream, odd_loss_buf.ptr(), &mut odd_l0)?;
+            }
+        }
+        download_slice(&rt, &stream, odd_loss_buf.ptr(), &mut odd_lend)?;
+        println!(
+            "  in_f=130 unaligned forward max_diff={odd_max_diff:.6} | Micro-TTT loss {:.5} -> {:.5} : PASS",
+            odd_l0[0], odd_lend[0]
+        );
+        if !odd_lend[0].is_finite() || !odd_l0[0].is_finite() || odd_lend[0] >= odd_l0[0] {
+            return Err(format!("Odd in_f=130 TTT loss did not decrease: {} -> {}", odd_l0[0], odd_lend[0]));
+        }
+    }
+
+    println!("\nALL MODULE #1 GATES PASSED (ZERO-SPILL HSACO + 4x VRAM CUT + UNALIGNED GUARD + LIVE STOCHASTIC FP8 TTT).");
     Ok(())
 }
 

@@ -49,19 +49,34 @@ struct alignas(64) FerriteHybridMailbox {
     alignas(64) float  y_out[HYBRID_MOE_H];  // 16 KiB output activation (CPU -> GPU)
 };
 
+// `dim` = live hidden width (0 or > HYBRID_MOE_H means the full HYBRID_MOE_H).
+// Reads ONLY `dim` bytes from `d_x_i8` and zero-pads `dim..HYBRID_MOE_H` in
+// `mb->x_in`, so a 2048-wide model never reads 2048 B past its activation buffer.
 extern "C" __global__ __launch_bounds__(256)
 void ferrite_hybrid_moe_ship_act_v1(
     const int8_t*         __restrict__ d_x_i8,
     FerriteHybridMailbox* __restrict__ mb,
     uint32_t seq,
     uint32_t expert_idx,
-    uint32_t mode
+    uint32_t mode,
+    uint32_t dim
 ) {
+    if (d_x_i8 == nullptr || mb == nullptr) return;
     const uint32_t tid = threadIdx.x;
-    const uint4* src = reinterpret_cast<const uint4*>(d_x_i8);
+    const uint32_t active_dim = (dim == 0u || dim > HYBRID_MOE_H) ? HYBRID_MOE_H : dim;
     uint4* dst = reinterpret_cast<uint4*>(mb->x_in);
-    if (tid < (HYBRID_MOE_H / 16u)) {
-        dst[tid] = src[tid];
+    if (((active_dim & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(d_x_i8) & 15u) == 0u)) {
+        const uint32_t active_q = active_dim >> 4;
+        const uint4* src = reinterpret_cast<const uint4*>(d_x_i8);
+        if (tid < active_q) {
+            dst[tid] = src[tid];
+        } else if (tid < (HYBRID_MOE_H >> 4)) {
+            dst[tid] = make_uint4(0u, 0u, 0u, 0u);
+        }
+    } else {
+        for (uint32_t i = tid; i < HYBRID_MOE_H; i += 256u) {
+            mb->x_in[i] = (i < active_dim) ? d_x_i8[i] : static_cast<int8_t>(0);
+        }
     }
     __syncthreads();
     if (tid == 0u) {
@@ -79,8 +94,11 @@ void ferrite_hybrid_moe_wait_fold_v1(
     float*                __restrict__ d_y,
     uint32_t seq,
     uint32_t accumulate,
-    uint32_t*             __restrict__ timed_out_flag
+    uint32_t*             __restrict__ timed_out_flag,
+    uint32_t dim
 ) {
+    if (mb == nullptr || d_y == nullptr) return;
+    const uint32_t active_dim = (dim == 0u || dim > HYBRID_MOE_H) ? HYBRID_MOE_H : dim;
     __shared__ uint32_t s_timed_out;
     if (threadIdx.x == 0u) {
         const long long t0 = wall_clock64();
@@ -103,7 +121,7 @@ void ferrite_hybrid_moe_wait_fold_v1(
         return;
     }
 
-    for (uint32_t i = threadIdx.x; i < HYBRID_MOE_H; i += 256u) {
+    for (uint32_t i = threadIdx.x; i < active_dim; i += 256u) {
         const float v = mb->y_out[i];
         if (accumulate != 0u) {
             d_y[i] += v;

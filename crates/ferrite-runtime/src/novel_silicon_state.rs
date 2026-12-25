@@ -76,6 +76,18 @@ impl RtQsaBvh8DeviceLayer {
                 blk_k_bf16.len()
             )));
         }
+        // Fail closed against the kernel's `kRtQsaMaxPagesMask = 163840` bitmask:
+        // more pages would silently truncate inside the device traversal.
+        if n_pages > 163_840 {
+            return Err(EngineError::Backend(format!(
+                "RtQsaBvh8DeviceLayer::build_and_upload n_pages={n_pages} exceeds kernel page mask (163840)"
+            )));
+        }
+        if !box_radius.is_finite() {
+            return Err(EngineError::Backend(format!(
+                "RtQsaBvh8DeviceLayer::build_and_upload box_radius={box_radius} is not finite"
+            )));
+        }
         let proj3 = RtQsaBvh8Index::fit_proj3_from_bf16(blk_k_bf16, n_pages);
         let idx = RtQsaBvh8Index::build_from_bf16_keys(blk_k_bf16, n_pages, proj3, box_radius);
 
@@ -387,6 +399,7 @@ impl GpuAutonomousAqlDeviceState {
         seed: u64,
         early_exit_layers: u32,
     ) -> Result<Vec<u64>, EngineError> {
+        let effective_layers = early_exit_layers.min(Self::MAX_LAYERS);
         let ep = self.queue.endpoints();
         let done_handle = self.queue.done_signal().handle;
         let gddr_out = self.gddr_slab.ptr().cast::<u64>();
@@ -418,17 +431,25 @@ impl GpuAutonomousAqlDeviceState {
                     layer,
                     num_active_experts: Self::NUM_EXPERTS,
                     max_layers: Self::MAX_LAYERS,
-                    early_exit_layers,
+                    early_exit_layers: effective_layers,
                 };
             }
         }
 
+        // Ring budget: seed packet + per-layer (32 experts + 1 chain barrier)
+        // packets the GPU self-enqueues; a 0-layer pass emits seed + barrier only.
+        let reserved_packets = if effective_layers == 0 {
+            2u64
+        } else {
+            (effective_layers as u64) * (Self::NUM_EXPERTS as u64 + 1) + 1
+        };
         self.queue
-            .submit_seed_and_wait(
+            .submit_seed_and_wait_checked(
                 32,
                 32,
                 self.k_router_auto.kernel_object,
                 rauto_ka_base as u64,
+                reserved_packets,
                 5000,
             )
             .map_err(EngineError::Hal)?;

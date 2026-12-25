@@ -264,6 +264,19 @@ pub struct Xdna2Device {
     fd: RawFd,
 }
 
+unsafe fn ioctl_retry_eintr<T>(fd: RawFd, req: libc::c_ulong, arg: *mut T) -> c_int {
+    loop {
+        let rc = unsafe { libc::ioctl(fd, req, arg) };
+        if rc == 0 {
+            return 0;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return rc;
+    }
+}
+
 impl Xdna2Device {
     pub fn open_default() -> Result<Self, HalError> {
         Self::open_path("/dev/accel/accel0")
@@ -295,7 +308,7 @@ impl Xdna2Device {
             buffer_size: std::mem::size_of::<T>() as u32,
             buffer: std::ptr::addr_of_mut!(out) as u64,
         };
-        let rc = unsafe { libc::ioctl(self.fd, DRM_IOCTL_AMDXDNA_GET_INFO, &mut req) };
+        let rc = unsafe { ioctl_retry_eintr(self.fd, DRM_IOCTL_AMDXDNA_GET_INFO, &mut req) };
         if rc != 0 {
             return Err(HalError::InvalidInput {
                 op: "DRM_IOCTL_AMDXDNA_GET_INFO",
@@ -328,6 +341,12 @@ impl Xdna2Device {
 
     /// Allocate a host-coherent `AMDXDNA_BO_SHMEM` buffer on XDNA 2 and mmap it.
     pub fn alloc_shmem_bo(&self, size: usize) -> Result<Xdna2ShmemBo<'_>, HalError> {
+        if size == 0 {
+            return Err(HalError::InvalidInput {
+                op: "Xdna2Device::alloc_shmem_bo",
+                msg: "buffer size must be > 0".into(),
+            });
+        }
         let mut req = AmdxdnaCreateBo {
             flags: 0,
             vaddr: 0,
@@ -335,7 +354,7 @@ impl Xdna2Device {
             bo_type: AMDXDNA_BO_SHMEM,
             handle: 0,
         };
-        if unsafe { libc::ioctl(self.fd, DRM_IOCTL_AMDXDNA_CREATE_BO, &mut req) } != 0 {
+        if unsafe { ioctl_retry_eintr(self.fd, DRM_IOCTL_AMDXDNA_CREATE_BO, &mut req) } != 0 {
             return Err(HalError::InvalidInput {
                 op: "DRM_IOCTL_AMDXDNA_CREATE_BO",
                 msg: std::io::Error::last_os_error().to_string(),
@@ -345,12 +364,12 @@ impl Xdna2Device {
             handle: req.handle,
             ..Default::default()
         };
-        if unsafe { libc::ioctl(self.fd, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &mut bi) } != 0 {
+        if unsafe { ioctl_retry_eintr(self.fd, DRM_IOCTL_AMDXDNA_GET_BO_INFO, &mut bi) } != 0 {
             let mut cl = DrmGemClose {
                 handle: req.handle,
                 pad: 0,
             };
-            unsafe { libc::ioctl(self.fd, DRM_IOCTL_GEM_CLOSE, &mut cl) };
+            unsafe { ioctl_retry_eintr(self.fd, DRM_IOCTL_GEM_CLOSE, &mut cl) };
             return Err(HalError::InvalidInput {
                 op: "DRM_IOCTL_AMDXDNA_GET_BO_INFO",
                 msg: std::io::Error::last_os_error().to_string(),
@@ -371,7 +390,7 @@ impl Xdna2Device {
                 handle: req.handle,
                 pad: 0,
             };
-            unsafe { libc::ioctl(self.fd, DRM_IOCTL_GEM_CLOSE, &mut cl) };
+            unsafe { ioctl_retry_eintr(self.fd, DRM_IOCTL_GEM_CLOSE, &mut cl) };
             return Err(HalError::InvalidInput {
                 op: "mmap(AMDXDNA_BO_SHMEM)",
                 msg: std::io::Error::last_os_error().to_string(),
@@ -392,7 +411,9 @@ impl Xdna2Device {
             flags: DRM_CLOEXEC | DRM_RDWR,
             fd: -1,
         };
-        if unsafe { libc::ioctl(self.fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut ph) } != 0 || ph.fd < 0 {
+        if unsafe { ioctl_retry_eintr(self.fd, DRM_IOCTL_PRIME_HANDLE_TO_FD, &mut ph) } != 0
+            || ph.fd < 0
+        {
             return Err(HalError::InvalidInput {
                 op: "DRM_IOCTL_PRIME_HANDLE_TO_FD(xdna2)",
                 msg: std::io::Error::last_os_error().to_string(),
@@ -402,12 +423,18 @@ impl Xdna2Device {
     }
 
     pub fn import_prime_fd(&self, dmabuf_fd: RawFd) -> Result<u32, HalError> {
+        if dmabuf_fd < 0 {
+            return Err(HalError::InvalidInput {
+                op: "Xdna2Device::import_prime_fd",
+                msg: format!("invalid negative dmabuf fd {dmabuf_fd}"),
+            });
+        }
         let mut ph = DrmPrimeHandle {
             handle: 0,
             flags: 0,
             fd: dmabuf_fd,
         };
-        if unsafe { libc::ioctl(self.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut ph) } != 0 {
+        if unsafe { ioctl_retry_eintr(self.fd, DRM_IOCTL_PRIME_FD_TO_HANDLE, &mut ph) } != 0 {
             return Err(HalError::InvalidInput {
                 op: "DRM_IOCTL_PRIME_FD_TO_HANDLE(xdna2)",
                 msg: std::io::Error::last_os_error().to_string(),
@@ -418,17 +445,23 @@ impl Xdna2Device {
 
     pub fn close_handle(&self, handle: u32) {
         let mut cl = DrmGemClose { handle, pad: 0 };
-        unsafe { libc::ioctl(self.fd, DRM_IOCTL_GEM_CLOSE, &mut cl) };
+        unsafe { ioctl_retry_eintr(self.fd, DRM_IOCTL_GEM_CLOSE, &mut cl) };
     }
 
     pub fn sync_bo(&self, handle: u32, direction: u32, size: usize) -> Result<(), HalError> {
+        if size == 0 {
+            return Err(HalError::InvalidInput {
+                op: "Xdna2Device::sync_bo",
+                msg: "sync size must be > 0".into(),
+            });
+        }
         let mut sb = AmdxdnaSyncBo {
             handle,
             direction,
             offset: 0,
             size: size as u64,
         };
-        if unsafe { libc::ioctl(self.fd, DRM_IOCTL_AMDXDNA_SYNC_BO, &mut sb) } != 0 {
+        if unsafe { ioctl_retry_eintr(self.fd, DRM_IOCTL_AMDXDNA_SYNC_BO, &mut sb) } != 0 {
             return Err(HalError::InvalidInput {
                 op: "DRM_IOCTL_AMDXDNA_SYNC_BO",
                 msg: std::io::Error::last_os_error().to_string(),
@@ -481,6 +514,42 @@ impl Drop for Xdna2ShmemBo<'_> {
 // ---------------------------------------------------------------------------
 // DRM render-node discovery + libdrm_amdgpu zero-copy PRIME GPUVM importer
 // ---------------------------------------------------------------------------
+
+/// Validate a VPE source/output ROI against a surface of `max_w` x `max_h`
+/// pixels: non-negative origin, positive extent, fully inside the surface.
+pub fn validate_vpe_roi(roi: VaRect, max_w: u32, max_h: u32) -> Result<(), HalError> {
+    let ok = roi.x >= 0
+        && roi.y >= 0
+        && roi.width > 0
+        && roi.height > 0
+        && (roi.x as u32 + roi.width as u32) <= max_w
+        && (roi.y as u32 + roi.height as u32) <= max_h;
+    if !ok {
+        return Err(HalError::InvalidInput {
+            op: "validate_vpe_roi",
+            msg: format!(
+                "roi x={} y={} w={} h={} outside {max_w}x{max_h} surface",
+                roi.x, roi.y, roi.width, roi.height
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Clamp `(x, y, w, h)` into a `max_w` x `max_h` surface and build a valid
+/// `VaRect` (positive extent, always inside bounds).
+fn clamp_vpe_roi(x: u32, y: u32, w: u32, h: u32, max_w: u32, max_h: u32) -> VaRect {
+    let x = x.min(max_w.saturating_sub(1)).min(i16::MAX as u32);
+    let y = y.min(max_h.saturating_sub(1)).min(i16::MAX as u32);
+    let width = w.min(max_w - x).max(1);
+    let height = h.min(max_h - y).max(1);
+    VaRect {
+        x: x as i16,
+        y: y as i16,
+        width: width as u16,
+        height: height as u16,
+    }
+}
 
 /// Discover the `/dev/dri/renderD*` path matching a PCI device ID (`0x1586` = 8060S, `0x7551` = R9700).
 pub fn find_render_node_by_pci_id(pci_id_hex: &str) -> Option<(String, Option<String>)> {
@@ -628,6 +697,12 @@ impl AmdgpuPrimeDevice {
     /// Import a Linux `PRIME DMA-BUF` fd zero-copy and bind a live GPUVM virtual address.
     /// Returns `(alloc_size_bytes, gpuvm_va)` and cleanly unmaps/releases afterwards.
     pub fn verify_zero_copy_prime_import(&self, dmabuf_fd: RawFd) -> Result<(u64, u64), HalError> {
+        if dmabuf_fd < 0 {
+            return Err(HalError::InvalidInput {
+                op: "AmdgpuPrimeDevice::verify_zero_copy_prime_import",
+                msg: format!("invalid negative dmabuf fd {dmabuf_fd}"),
+            });
+        }
         let mut imp = AmdgpuBoImportResult::default();
         let rc = unsafe {
             (self.f_bo_import)(
@@ -956,6 +1031,24 @@ pub struct Vpe61VisionEngine {
 
 impl Vpe61VisionEngine {
     pub fn open(render_path: &str, src_w: u32, src_h: u32, dst_w: u32, dst_h: u32) -> Result<Self, HalError> {
+        if src_w == 0
+            || src_h == 0
+            || dst_w == 0
+            || dst_h == 0
+            || src_w > u16::MAX as u32
+            || src_h > u16::MAX as u32
+            || dst_w > u16::MAX as u32
+            || dst_h > u16::MAX as u32
+            || !src_w.is_multiple_of(2)
+            || !src_h.is_multiple_of(2)
+        {
+            return Err(HalError::InvalidInput {
+                op: "Vpe61VisionEngine::open",
+                msg: format!(
+                    "invalid VPE dimensions src={src_w}x{src_h} dst={dst_w}x{dst_h} (require 1..=65535 and even NV12 src)"
+                ),
+            });
+        }
         let libva = unsafe { Library::new("libva.so.2") }.map_err(|e| HalError::LibraryLoad {
             lib: "libva.so.2",
             msg: e.to_string(),
@@ -1235,6 +1328,7 @@ impl Vpe61VisionEngine {
     /// Execute one synchronous `VPE 6.1` pass and export the live RGBA output surface
     /// as a zero-copy Linux `DRM_PRIME_2` `DMA-BUF`.
     pub fn process_and_export_prime(&self, src_roi: VaRect) -> Result<(u64, VpeExportedPrime), HalError> {
+        validate_vpe_roi(src_roi, self.src_w, self.src_h)?;
         let dst_roi = VaRect {
             x: 0,
             y: 0,
@@ -1289,9 +1383,9 @@ impl Vpe61VisionEngine {
             });
         }
         // Close any auxiliary object fds beyond object 0.
-        for i in 1..(desc.num_objects as usize).min(4) {
-            if desc.objects[i].fd >= 0 {
-                unsafe { libc::close(desc.objects[i].fd) };
+        for obj in desc.objects.iter().take((desc.num_objects as usize).min(4)).skip(1) {
+            if obj.fd >= 0 {
+                unsafe { libc::close(obj.fd) };
             }
         }
         Ok((
@@ -1314,18 +1408,19 @@ impl Vpe61VisionEngine {
         frames: usize,
         busy_sysfs_path: Option<&str>,
     ) -> Result<Vpe61BenchResult, HalError> {
+        if frames == 0 {
+            return Err(HalError::InvalidInput {
+                op: "Vpe61VisionEngine::benchmark_vpe",
+                msg: "frames must be > 0".into(),
+            });
+        }
         let dst_roi = VaRect {
             x: 0,
             y: 0,
             width: self.dst_w as u16,
             height: self.dst_h as u16,
         };
-        let base_roi = VaRect {
-            x: 640,
-            y: 240,
-            width: 2560,
-            height: 1680,
-        };
+        let base_roi = clamp_vpe_roi(640, 240, 2560, 1680, self.src_w, self.src_h);
         for _ in 0..20 {
             self.submit_one(self.dst_surf, &base_roi, &dst_roi)?;
             unsafe { (self.f_sync)(self.dpy, self.dst_surf) };
@@ -1334,12 +1429,7 @@ impl Vpe61VisionEngine {
         let c0 = process_cpu_ms();
         let t0 = Instant::now();
         for f in 0..frames {
-            let roi = VaRect {
-                x: 512 + (f as i16 & 127),
-                y: 240,
-                width: 2560,
-                height: 1680,
-            };
+            let roi = clamp_vpe_roi(512 + (f as u32 & 127), 240, 2560, 1680, self.src_w, self.src_h);
             self.submit_one(self.dst_surf, &roi, &dst_roi)?;
             unsafe { (self.f_sync)(self.dpy, self.dst_surf) };
         }
@@ -1392,12 +1482,7 @@ impl Vpe61VisionEngine {
                 if f >= 4 {
                     unsafe { (self.f_sync)(self.dpy, ring[slot]) };
                 }
-                let roi = VaRect {
-                    x: 512 + (f as i16 & 127),
-                    y: 240,
-                    width: 2560,
-                    height: 1680,
-                };
+                let roi = clamp_vpe_roi(512 + (f as u32 & 127), 240, 2560, 1680, self.src_w, self.src_h);
                 self.submit_one(ring[slot], &roi, &dst_roi)?;
                 if f % 30 == 15
                     && let Some(b) = read_busy_pct(busy_sysfs_path)
@@ -1483,5 +1568,26 @@ mod tests {
         }
         assert_eq!(unsafe { libc::fcntl(fd0, libc::F_GETFD) }, -1);
         assert_eq!(unsafe { libc::fcntl(fd1, libc::F_GETFD) }, -1);
+    }
+
+    #[test]
+    fn vpe_roi_and_surface_dimension_validation_fails_closed() {
+        assert!(validate_vpe_roi(VaRect { x: 0, y: 0, width: 3840, height: 2160 }, 3840, 2160).is_ok());
+        assert!(validate_vpe_roi(VaRect { x: -1, y: 0, width: 64, height: 64 }, 3840, 2160).is_err());
+        assert!(validate_vpe_roi(VaRect { x: 0, y: -4, width: 64, height: 64 }, 3840, 2160).is_err());
+        assert!(validate_vpe_roi(VaRect { x: 0, y: 0, width: 0, height: 64 }, 3840, 2160).is_err());
+        assert!(validate_vpe_roi(VaRect { x: 0, y: 0, width: 64, height: 0 }, 3840, 2160).is_err());
+        assert!(validate_vpe_roi(VaRect { x: 3800, y: 0, width: 64, height: 64 }, 3840, 2160).is_err());
+        assert!(validate_vpe_roi(VaRect { x: 0, y: 2100, width: 64, height: 64 }, 3840, 2160).is_err());
+
+        // Zero and odd NV12 dimensions fail closed before loading libva.
+        assert!(Vpe61VisionEngine::open("/dev/dri/nonexistent", 0, 2160, 768, 768).is_err());
+        assert!(Vpe61VisionEngine::open("/dev/dri/nonexistent", 3840, 0, 768, 768).is_err());
+        assert!(Vpe61VisionEngine::open("/dev/dri/nonexistent", 3840, 2160, 0, 768).is_err());
+        assert!(Vpe61VisionEngine::open("/dev/dri/nonexistent", 3841, 2160, 768, 768).is_err());
+        assert!(Vpe61VisionEngine::open("/dev/dri/nonexistent", 3840, 2161, 768, 768).is_err());
+
+        let clamped = clamp_vpe_roi(640, 240, 2560, 1680, 320, 240);
+        assert!(validate_vpe_roi(clamped, 320, 240).is_ok());
     }
 }

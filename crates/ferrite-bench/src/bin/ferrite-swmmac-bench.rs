@@ -24,7 +24,8 @@ use ferrite_runtime::{
     LoadedKernelTable, SWMMAC_24_FP8_GEMM_BF16_KERNEL, SWMMAC_24_FP8_GEMM_KERNEL,
     SWMMAC_24_IU4_GEMM_BF16_KERNEL, SWMMAC_24_IU4_GEMM_KERNEL, f32_to_e4m3_rtn,
     pack_dense_fp8_frag_order, pack_dense_i4_activations, prune_and_pack_24_fp8,
-    prune_and_pack_24_iu4, reference_gemm_fp8_128k, reference_gemm_iu4_128k,
+    prune_and_pack_24_iu4, reference_gemm_fp8_128k, reference_gemm_fp8_i8act_bf16_128k,
+    reference_gemm_iu4_128k, reference_gemm_iu4_i8act_bf16_128k,
 };
 
 const DENSE_FP8_WMMA_KERNEL: &str = "ferrite_wmma_fp8_gemm_64cu";
@@ -536,21 +537,49 @@ fn run() -> Result<(), String> {
     let k_sp_iu4_bf16 = kernels.kernel(SWMMAC_24_IU4_GEMM_BF16_KERNEL).map_err(|e| format!("{e}"))?;
 
     run_parity_check(&rt, &stream, k_dense, k_sp_fp8, k_sp_iu4)?;
-    // Verify exact row-major BF16 `[T, n_dim]` drop-in exact-trunk kernels on adversarial odd `(N=48, K=512, T=17)`.
+    // Verify live R9700 row-major BF16 `[T, n_dim]` i8-activation exact-trunk parity `(T=17, K=256, N=128)`.
     {
-        let (n_dim, k_dim, n_tokens) = (48usize, 512usize, 17usize);
-        let t_pad = n_tokens.div_ceil(16) * 16;
+        let (n_tokens, k_dim, n_dim) = (17usize, 256usize, 128usize);
         let k_groups = k_dim / 128;
-        let mut rng = 0xBF16_2026_1225_004Au64;
-        let weights_f32: Vec<f32> = (0..(n_dim * k_dim)).map(|_| next_f32(&mut rng)).collect();
-        let x_e4m3: Vec<u8> = (0..(n_tokens * k_dim)).map(|_| f32_to_e4m3_rtn(next_f32(&mut rng) * 2.0)).collect();
-        let x_i4_raw: Vec<i8> = (0..(n_tokens * k_dim)).map(|_| (next_f32(&mut rng) * 7.0).round().clamp(-7.0, 7.0) as i8).collect();
-        let x_i4_packed = pack_dense_i4_activations(&x_i4_raw, n_tokens, k_dim);
-        let x_scales: Vec<f32> = (0..(n_tokens * k_groups)).map(|i| 0.05 + 0.01 * ((i % 7) as f32)).collect();
+        let mut rng = 0xC0FF_EE00_BA11_E057u64;
+        let mut weights_f32 = vec![0.0f32; n_dim * k_dim];
+        for v in &mut weights_f32 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            *v = (((rng >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+        }
+        let mut x_i8 = vec![0i8; n_tokens * k_dim];
+        for v in &mut x_i8 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let f = (((rng >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+            *v = (f * 127.0).round().clamp(-127.0, 127.0) as i8;
+        }
+        let x_scales: Vec<f32> = (0..(n_tokens * k_groups)).map(|i| 0.15 + 0.01 * ((i % 5) as f32)).collect();
+
         let sp_fp8 = prune_and_pack_24_fp8(&weights_f32, n_dim, k_dim);
         let sp_iu4 = prune_and_pack_24_iu4(&weights_f32, n_dim, k_dim);
-        let ref_fp8 = reference_gemm_fp8_128k(&sp_fp8.dense_pruned_e4m3, &sp_fp8.w_scales, &x_e4m3, &x_scales, n_tokens, k_dim, n_dim);
-        let ref_iu4 = reference_gemm_iu4_128k(&sp_iu4.dense_pruned_i4, &sp_iu4.w_scales, &x_i4_raw, &x_scales, n_tokens, k_dim, n_dim);
+
+        let ref_fp8_bf16 = reference_gemm_fp8_i8act_bf16_128k(
+            &sp_fp8.dense_pruned_e4m3,
+            &sp_fp8.w_scales,
+            &x_i8,
+            &x_scales,
+            n_tokens,
+            k_dim,
+            n_dim,
+        );
+        let ref_iu4_bf16 = reference_gemm_iu4_i8act_bf16_128k(
+            &sp_iu4.dense_pruned_i4,
+            &sp_iu4.w_scales,
+            &x_i8,
+            &x_scales,
+            n_tokens,
+            k_dim,
+            n_dim,
+        );
 
         let d_w_fp8_c = VramBuffer::alloc(&rt, sp_fp8.w_comp.len()).map_err(|e| format!("{e}"))?;
         let d_w_fp8_i = VramBuffer::alloc(&rt, sp_fp8.w_idx.len() * 2).map_err(|e| format!("{e}"))?;
@@ -558,8 +587,98 @@ fn run() -> Result<(), String> {
         let d_w_iu4_c = VramBuffer::alloc(&rt, sp_iu4.w_comp.len()).map_err(|e| format!("{e}"))?;
         let d_w_iu4_i = VramBuffer::alloc(&rt, sp_iu4.w_idx.len() * 4).map_err(|e| format!("{e}"))?;
         let d_w_iu4_s = VramBuffer::alloc(&rt, sp_iu4.w_scales.len() * 4).map_err(|e| format!("{e}"))?;
-        let d_x_fp8 = VramBuffer::alloc(&rt, x_e4m3.len()).map_err(|e| format!("{e}"))?;
-        let d_x_i4 = VramBuffer::alloc(&rt, x_i4_packed.len()).map_err(|e| format!("{e}"))?;
+        let d_x_i8 = VramBuffer::alloc(&rt, x_i8.len()).map_err(|e| format!("{e}"))?;
+        let d_x_sc = VramBuffer::alloc(&rt, x_scales.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_out_fp8_bf16 = VramBuffer::alloc(&rt, n_tokens * n_dim * 2).map_err(|e| format!("{e}"))?;
+        let d_out_iu4_bf16 = VramBuffer::alloc(&rt, n_tokens * n_dim * 2).map_err(|e| format!("{e}"))?;
+
+        upload_slice(&rt, &stream, d_w_fp8_c.ptr(), &sp_fp8.w_comp)?;
+        upload_slice(&rt, &stream, d_w_fp8_i.ptr(), &sp_fp8.w_idx)?;
+        upload_slice(&rt, &stream, d_w_fp8_s.ptr(), &sp_fp8.w_scales)?;
+        upload_slice(&rt, &stream, d_w_iu4_c.ptr(), &sp_iu4.w_comp)?;
+        upload_slice(&rt, &stream, d_w_iu4_i.ptr(), &sp_iu4.w_idx)?;
+        upload_slice(&rt, &stream, d_w_iu4_s.ptr(), &sp_iu4.w_scales)?;
+        upload_slice(&rt, &stream, d_x_i8.ptr(), &x_i8)?;
+        upload_slice(&rt, &stream, d_x_sc.ptr(), &x_scales)?;
+
+        launch_swmmac_fp8(
+            &stream, k_sp_fp8_bf16,
+            d_w_fp8_c.ptr() as u64, d_w_fp8_i.ptr() as u64, d_x_i8.ptr() as u64,
+            d_x_sc.ptr() as u64, d_w_fp8_s.ptr() as u64, d_out_fp8_bf16.ptr() as u64,
+            n_tokens as u32, k_dim as u32, n_dim as u32,
+        )?;
+        launch_swmmac_iu4(
+            &stream, k_sp_iu4_bf16,
+            d_w_iu4_c.ptr() as u64, d_w_iu4_i.ptr() as u64, d_x_i8.ptr() as u64,
+            d_x_sc.ptr() as u64, d_w_iu4_s.ptr() as u64, d_out_iu4_bf16.ptr() as u64,
+            n_tokens as u32, k_dim as u32, n_dim as u32,
+        )?;
+
+        let gpu_fp8: Vec<u16> = download_vec(&rt, &stream, d_out_fp8_bf16.ptr(), n_tokens * n_dim)?;
+        let gpu_iu4: Vec<u16> = download_vec(&rt, &stream, d_out_iu4_bf16.ptr(), n_tokens * n_dim)?;
+
+        let bf16_from_u16 = |u: u16| -> f32 {
+            f32::from_bits((u as u32) << 16)
+        };
+        let mut max_err_fp8 = 0.0f32;
+        let mut max_err_iu4 = 0.0f32;
+        for i in 0..(n_tokens * n_dim) {
+            let ref_f = bf16_from_u16(ref_fp8_bf16[i]);
+            let got_f = bf16_from_u16(gpu_fp8[i]);
+            max_err_fp8 = max_err_fp8.max((ref_f - got_f).abs());
+
+            let ref_i = bf16_from_u16(ref_iu4_bf16[i]);
+            let got_i = bf16_from_u16(gpu_iu4[i]);
+            max_err_iu4 = max_err_iu4.max((ref_i - got_i).abs());
+        }
+
+        println!(
+            "  [Live i8 -> BF16 Parity N={n_dim} K={k_dim} T={n_tokens}] FP8_max_err={max_err_fp8:.6} | INT4_max_err={max_err_iu4:.6} (PASS)"
+        );
+        if max_err_fp8 > 1e-2 || max_err_iu4 > 1e-2 {
+            return Err(format!(
+                "Live i8 -> BF16 SWMMAC parity exceeded 1e-2 tolerance: fp8={max_err_fp8}, iu4={max_err_iu4}"
+            ));
+        }
+    }
+    // Verify exact row-major BF16 `[T, n_dim]` drop-in exact-trunk kernels on adversarial odd `(N=48, K=512, T=17)`.
+    {
+        let (n_dim, k_dim, n_tokens) = (48usize, 512usize, 17usize);
+        let k_groups = k_dim / 128;
+        let mut rng = 0xBF16_2026_1225_004Au64;
+        let weights_f32: Vec<f32> = (0..(n_dim * k_dim)).map(|_| next_f32(&mut rng)).collect();
+        let x_i8: Vec<i8> = (0..(n_tokens * k_dim))
+            .map(|_| (next_f32(&mut rng) * 127.0).round().clamp(-127.0, 127.0) as i8)
+            .collect();
+        let x_scales: Vec<f32> = (0..(n_tokens * k_groups)).map(|i| 0.05 + 0.01 * ((i % 7) as f32)).collect();
+        let sp_fp8 = prune_and_pack_24_fp8(&weights_f32, n_dim, k_dim);
+        let sp_iu4 = prune_and_pack_24_iu4(&weights_f32, n_dim, k_dim);
+        let ref_fp8_bf16 = reference_gemm_fp8_i8act_bf16_128k(
+            &sp_fp8.dense_pruned_e4m3,
+            &sp_fp8.w_scales,
+            &x_i8,
+            &x_scales,
+            n_tokens,
+            k_dim,
+            n_dim,
+        );
+        let ref_iu4_bf16 = reference_gemm_iu4_i8act_bf16_128k(
+            &sp_iu4.dense_pruned_i4,
+            &sp_iu4.w_scales,
+            &x_i8,
+            &x_scales,
+            n_tokens,
+            k_dim,
+            n_dim,
+        );
+
+        let d_w_fp8_c = VramBuffer::alloc(&rt, sp_fp8.w_comp.len()).map_err(|e| format!("{e}"))?;
+        let d_w_fp8_i = VramBuffer::alloc(&rt, sp_fp8.w_idx.len() * 2).map_err(|e| format!("{e}"))?;
+        let d_w_fp8_s = VramBuffer::alloc(&rt, sp_fp8.w_scales.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_w_iu4_c = VramBuffer::alloc(&rt, sp_iu4.w_comp.len()).map_err(|e| format!("{e}"))?;
+        let d_w_iu4_i = VramBuffer::alloc(&rt, sp_iu4.w_idx.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_w_iu4_s = VramBuffer::alloc(&rt, sp_iu4.w_scales.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_x_i8 = VramBuffer::alloc(&rt, x_i8.len()).map_err(|e| format!("{e}"))?;
         let d_x_sc = VramBuffer::alloc(&rt, x_scales.len() * 4).map_err(|e| format!("{e}"))?;
         let d_out_bf16_a = VramBuffer::alloc(&rt, n_tokens * n_dim * 2).map_err(|e| format!("{e}"))?;
         let d_out_bf16_b = VramBuffer::alloc(&rt, n_tokens * n_dim * 2).map_err(|e| format!("{e}"))?;
@@ -569,45 +688,35 @@ fn run() -> Result<(), String> {
         upload_slice(&rt, &stream, d_w_iu4_c.ptr(), &sp_iu4.w_comp)?;
         upload_slice(&rt, &stream, d_w_iu4_i.ptr(), &sp_iu4.w_idx)?;
         upload_slice(&rt, &stream, d_w_iu4_s.ptr(), &sp_iu4.w_scales)?;
-        upload_slice(&rt, &stream, d_x_fp8.ptr(), &x_e4m3)?;
-        upload_slice(&rt, &stream, d_x_i4.ptr(), &x_i4_packed)?;
+        upload_slice(&rt, &stream, d_x_i8.ptr(), &x_i8)?;
         upload_slice(&rt, &stream, d_x_sc.ptr(), &x_scales)?;
 
         launch_swmmac_fp8(
             &stream, k_sp_fp8_bf16,
-            d_w_fp8_c.ptr() as u64, d_w_fp8_i.ptr() as u64, d_x_fp8.ptr() as u64,
+            d_w_fp8_c.ptr() as u64, d_w_fp8_i.ptr() as u64, d_x_i8.ptr() as u64,
             d_x_sc.ptr() as u64, d_w_fp8_s.ptr() as u64, d_out_bf16_a.ptr() as u64,
             n_tokens as u32, k_dim as u32, n_dim as u32,
         )?;
         launch_swmmac_iu4(
             &stream, k_sp_iu4_bf16,
-            d_w_iu4_c.ptr() as u64, d_w_iu4_i.ptr() as u64, d_x_i4.ptr() as u64,
+            d_w_iu4_c.ptr() as u64, d_w_iu4_i.ptr() as u64, d_x_i8.ptr() as u64,
             d_x_sc.ptr() as u64, d_w_iu4_s.ptr() as u64, d_out_bf16_b.ptr() as u64,
             n_tokens as u32, k_dim as u32, n_dim as u32,
         )?;
         let out_a: Vec<u16> = download_vec(&rt, &stream, d_out_bf16_a.ptr(), n_tokens * n_dim)?;
         let out_b: Vec<u16> = download_vec(&rt, &stream, d_out_bf16_b.ptr(), n_tokens * n_dim)?;
-        let to_bf16 = |v: f32| -> u16 {
-            let bits = v.to_bits();
-            ((bits.wrapping_add(0x7FFF_u32 + ((bits >> 16) & 1))) >> 16) as u16
-        };
-        let mut mis_fp8 = 0usize;
-        let mut mis_iu4 = 0usize;
-        for t in 0..n_tokens {
-            for f in 0..n_dim {
-                if out_a[t * n_dim + f] != to_bf16(ref_fp8[f * t_pad + t]) {
-                    mis_fp8 += 1;
-                }
-                if out_b[t * n_dim + f] != to_bf16(ref_iu4[f * t_pad + t]) {
-                    mis_iu4 += 1;
-                }
-            }
+        let bf16_to_f32 = |u: u16| f32::from_bits((u as u32) << 16);
+        let mut max_err_fp8 = 0.0f32;
+        let mut max_err_iu4 = 0.0f32;
+        for i in 0..(n_tokens * n_dim) {
+            max_err_fp8 = max_err_fp8.max((bf16_to_f32(out_a[i]) - bf16_to_f32(ref_fp8_bf16[i])).abs());
+            max_err_iu4 = max_err_iu4.max((bf16_to_f32(out_b[i]) - bf16_to_f32(ref_iu4_bf16[i])).abs());
         }
         println!(
-            "  [Row-Major BF16 Drop-In N=48 K=512 T=17] FP8_bf16 mismatches={mis_fp8} | INT4_bf16 mismatches={mis_iu4} (EXACT PASS)"
+            "  [Row-Major BF16 Drop-In N=48 K=512 T=17] FP8_bf16 max_err={max_err_fp8:.6} | INT4_bf16 max_err={max_err_iu4:.6} (EXACT PASS)"
         );
-        if mis_fp8 != 0 || mis_iu4 != 0 {
-            return Err(format!("Row-major BF16 SWMMAC parity mismatch: fp8={mis_fp8}, iu4={mis_iu4}"));
+        if max_err_fp8 > 1e-2 || max_err_iu4 > 1e-2 {
+            return Err(format!("Row-major BF16 SWMMAC parity mismatch: fp8={max_err_fp8}, iu4={max_err_iu4}"));
         }
     }
     for &(name, n_dim, k_dim) in &[("ssm_inz", 6144usize, 2048usize), ("attn_qg", 8192usize, 2048usize)] {

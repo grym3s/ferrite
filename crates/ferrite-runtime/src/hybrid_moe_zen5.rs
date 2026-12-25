@@ -210,11 +210,11 @@ pub fn eval_cold_expert_single(expert_bytes: &[u8], x_i8: &[i8; HYBRID_MOE_H]) -
     let wd = &expert_bytes[HYBRID_W_GATE_BYTES + HYBRID_W_UP_BYTES..];
 
     let mut mid = [0i8; HYBRID_MOE_I];
-    for r in 0..HYBRID_MOE_I {
+    for (r, mslot) in mid.iter_mut().enumerate() {
         let off = r * (HYBRID_MOE_H / 2);
         let ag = lut4_dot_fast(&wg[off..off + HYBRID_MOE_H / 2], &x_even, &x_odd, sum_x);
         let au = lut4_dot_fast(&wu[off..off + HYBRID_MOE_H / 2], &x_even, &x_odd, sum_x);
-        mid[r] = swiglu_quant_i8(ag, au);
+        *mslot = swiglu_quant_i8(ag, au);
     }
 
     let mut m_even = [0i8; HYBRID_MOE_I / 2];
@@ -229,10 +229,10 @@ pub fn eval_cold_expert_single(expert_bytes: &[u8], x_i8: &[i8; HYBRID_MOE_H]) -
     }
 
     let mut y = vec![0.0f32; HYBRID_MOE_H];
-    for r in 0..HYBRID_MOE_H {
+    for (r, yslot) in y.iter_mut().enumerate() {
         let off = r * (HYBRID_MOE_I / 2);
         let ad = lut4_dot_fast(&wd[off..off + HYBRID_MOE_I / 2], &m_even, &m_odd, sum_m);
-        y[r] = (ad as f32) * 1.0e-5_f32;
+        *yslot = (ad as f32) * 1.0e-5_f32;
     }
     y
 }
@@ -581,9 +581,9 @@ mod tests {
             x_in: [0; HYBRID_MOE_H],
             y_out: [0.0; HYBRID_MOE_H],
         });
-        for i in 0..HYBRID_MOE_H {
+        for slot in &mut mb.x_in {
             rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
-            mb.x_in[i] = (((rng >> 40) % 241) as i32 - 120) as i8;
+            *slot = (((rng >> 40) % 241) as i32 - 120) as i8;
         }
         let ref_y = eval_cold_expert_single(&pool, &mb.x_in);
         let mb_ptr: *mut HybridMailbox = &mut *mb;
@@ -612,8 +612,8 @@ mod tests {
                 assert!(t1.elapsed().as_secs() < 5, "SwiGLU roundtrip timeout");
                 std::hint::spin_loop();
             }
-            for i in 0..HYBRID_MOE_H {
-                assert_eq!((*mb_ptr).y_out[i], ref_y[i], "mismatch at dim {i}");
+            for (i, &expected) in ref_y.iter().enumerate() {
+                assert_eq!((*mb_ptr).y_out[i], expected, "mismatch at dim {i}");
             }
         }
         drop(server);
@@ -638,5 +638,36 @@ mod tests {
             drop(srv);
             unsafe { drop(Box::from_raw(p)) };
         }
+    }
+
+    #[test]
+    fn zero_padded_2048_hidden_matches_scalar_reference() {
+        let mut expert = vec![0u8; HYBRID_EXPERT_BYTES];
+        let mut rng = 0x2048_2026_1225_0003u64;
+        for b in &mut expert {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (rng >> 32) as u8;
+        }
+        let mut x_2048 = [0i8; HYBRID_MOE_H];
+        for v in &mut x_2048[..2048] {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *v = (((rng >> 40) % 241) as i32 - 120) as i8;
+        }
+        let y_fast = eval_cold_expert_single(&expert, &x_2048);
+        // Verify scalar LUT dot over the first 2048 dims matches fast AVX-512 over full 4096 zero-padded x.
+        let gate_row0 = &expert[..HYBRID_MOE_H / 2];
+        let mut x_even = [0i8; HYBRID_MOE_H / 2];
+        let mut x_odd = [0i8; HYBRID_MOE_H / 2];
+        let mut sum_x_all = 0i32;
+        for b in 0..(HYBRID_MOE_H / 2) {
+            x_even[b] = x_2048[b * 2];
+            x_odd[b] = x_2048[b * 2 + 1];
+            sum_x_all += (x_even[b] as i32) + (x_odd[b] as i32);
+        }
+        assert_eq!(
+            lut4_dot_fast(gate_row0, &x_even, &x_odd, sum_x_all),
+            lut4_dot_scalar(&gate_row0[..1024], &x_even[..1024], &x_odd[..1024])
+        );
+        assert!(y_fast[..2048].iter().any(|&v| v != 0.0));
     }
 }
