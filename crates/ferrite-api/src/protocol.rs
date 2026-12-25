@@ -54,6 +54,9 @@ pub enum FrameKind {
     SubmitWithParams = 8,
     /// Batch of generated tokens: `u32 count` + `count` LE `u32` token ids.
     TokenBatch = 10,
+    /// Prefix-cache metadata sent once before the first token:
+    /// single LE `u32` `cached_tokens` count.
+    PrefillMeta = 11,
 }
 
 impl FrameKind {
@@ -68,6 +71,7 @@ impl FrameKind {
             7 => Ok(FrameKind::Cancel),
             8 => Ok(FrameKind::SubmitWithParams),
             10 => Ok(FrameKind::TokenBatch),
+            11 => Ok(FrameKind::PrefillMeta),
             _ => Err(ProtocolError::BadKind(v)),
         }
     }
@@ -360,6 +364,17 @@ pub fn decode_finish(p: &[u8]) -> ProtoResult<FinishInfo> {
     Ok(FinishInfo { status, sent, detail })
 }
 
+/// Encode a `PrefillMeta` payload: single LE `u32` cached token count.
+pub fn encode_prefill_meta(cached_tokens: u32) -> [u8; 4] {
+    cached_tokens.to_le_bytes()
+}
+
+/// Decode a `PrefillMeta` payload.
+pub fn decode_prefill_meta(p: &[u8]) -> ProtoResult<u32> {
+    let b: [u8; 4] = p.try_into().map_err(|_| ProtocolError::BadPayload("prefill_meta"))?;
+    Ok(u32::from_le_bytes(b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +570,25 @@ mod tests {
             decode_finish(&bad_utf8),
             Err(ProtocolError::BadPayload("finish"))
         ));
+    }
+
+    #[test]
+    fn prefill_meta_roundtrip_and_rejects() {
+        assert_eq!(decode_prefill_meta(&encode_prefill_meta(0)).unwrap(), 0);
+        assert_eq!(decode_prefill_meta(&encode_prefill_meta(70_000)).unwrap(), 70_000);
+        assert_eq!(decode_prefill_meta(&encode_prefill_meta(u32::MAX)).unwrap(), u32::MAX);
+        assert!(matches!(
+            decode_prefill_meta(&[0u8; 3]),
+            Err(ProtocolError::BadPayload("prefill_meta"))
+        ));
+        assert!(matches!(
+            decode_prefill_meta(&[0u8; 5]),
+            Err(ProtocolError::BadPayload("prefill_meta"))
+        ));
+        let mut buf = Vec::new();
+        write_frame(&mut buf, FrameKind::PrefillMeta, 5, &encode_prefill_meta(42)).unwrap();
+        let (hdr, payload) = read_frame(&mut buf.as_slice()).unwrap();
+        assert_eq!(hdr.kind().unwrap(), FrameKind::PrefillMeta);
+        assert_eq!(decode_prefill_meta(&payload).unwrap(), 42);
     }
 }

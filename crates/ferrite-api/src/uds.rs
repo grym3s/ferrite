@@ -16,10 +16,10 @@ use std::time::Duration;
 
 use crate::protocol::{
     self, EngineStats, FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_OK, FinishInfo, FrameKind,
-    ProtoResult, ProtocolError, SamplingParams, decode_delta, decode_finish,
+    ProtoResult, ProtocolError, SamplingParams, decode_delta, decode_finish, decode_prefill_meta,
     decode_submit_with_params, decode_token_batch_into, decode_token_request, encode_delta,
-    encode_finish, encode_submit_with_params, encode_token_batch, encode_token_request, read_frame,
-    write_frame,
+    encode_finish, encode_prefill_meta, encode_submit_with_params, encode_token_batch,
+    encode_token_request, read_frame, write_frame,
 };
 
 /// Token generator: given the prompt, stream completion tokens into `sink`.
@@ -234,6 +234,24 @@ impl ReplySender {
         Ok(())
     }
 
+    /// Send prefix-cache metadata (`FrameKind::PrefillMeta`) once before the
+    /// first generated token. Does not count toward sent tokens or stats.
+    pub fn send_prefill_meta(&self, cached_tokens: u32) -> Result<(), ()> {
+        if self.conn_closed.load(Ordering::Acquire)
+            || self.cancelled.lock().unwrap().contains(&self.seq)
+        {
+            self.status.store(FINISH_CANCELLED, Ordering::Relaxed);
+            return Err(());
+        }
+        if send(&self.tx, FrameKind::PrefillMeta, self.seq, &encode_prefill_meta(cached_tokens))
+            .is_err()
+        {
+            self.status.store(FINISH_CANCELLED, Ordering::Relaxed);
+            return Err(());
+        }
+        Ok(())
+    }
+
     fn finish(&self) -> (u8, u32, String) {
         (
             self.status.load(Ordering::Relaxed),
@@ -335,7 +353,8 @@ fn handle_connection(
                     let _ = send(&tx, FrameKind::Finish, seq, &fin);
                 });
             }
-            FrameKind::Pong | FrameKind::TokenDelta | FrameKind::TokenBatch | FrameKind::Finish => {
+            FrameKind::Pong | FrameKind::TokenDelta | FrameKind::TokenBatch
+            | FrameKind::Finish | FrameKind::PrefillMeta => {
                 // Server never expects server->client kinds inbound; ignore.
             }
         }
@@ -405,6 +424,7 @@ impl FerriteClient {
             pending: Vec::new(),
             pending_idx: 0,
             finish: None,
+            cached_tokens: 0,
         })
     }
 
@@ -423,6 +443,7 @@ impl FerriteClient {
             pending: Vec::new(),
             pending_idx: 0,
             finish: None,
+            cached_tokens: 0,
         })
     }
 
@@ -439,6 +460,7 @@ pub struct StreamHandle {
     pending: Vec<u32>,
     pending_idx: usize,
     finish: Option<FinishInfo>,
+    cached_tokens: u32,
 }
 
 impl StreamHandle {
@@ -455,6 +477,12 @@ impl StreamHandle {
     /// Metadata from the terminal `FrameKind::Finish` frame once received.
     pub fn finish_info(&self) -> Option<&FinishInfo> {
         self.finish.as_ref()
+    }
+
+    /// Prefix-cache hit count from the `FrameKind::PrefillMeta` frame, or `0`
+    /// when the daemon sent none. Populated transparently by `next_token`.
+    pub fn cached_tokens(&self) -> u32 {
+        self.cached_tokens
     }
 
     /// Block for the next token; `None` means the stream finished.
@@ -488,6 +516,10 @@ impl StreamHandle {
                     let info = decode_finish(&payload)?;
                     self.finish = Some(info);
                     return Ok(None);
+                }
+                FrameKind::PrefillMeta => {
+                    self.cached_tokens = decode_prefill_meta(&payload)?;
+                    continue;
                 }
                 _ => continue,
             }
@@ -620,6 +652,7 @@ mod tests {
                 reply.set_finish(FINISH_ERROR, "slot failed");
                 return;
             }
+            let _ = reply.send_prefill_meta(2);
             let _ = reply.send_batch(&[1, 2, 3]);
             reply.set_finish(FINISH_LENGTH, "");
         });
@@ -629,6 +662,7 @@ mod tests {
         let mut s1 = client.submit(&[]).unwrap();
         s1.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
         assert_eq!(s1.collect_tokens().unwrap(), Vec::<u32>::new());
+        assert_eq!(s1.cached_tokens(), 0, "no PrefillMeta frame sent");
         assert_eq!(
             s1.finish_info(),
             Some(&FinishInfo {
@@ -651,6 +685,7 @@ mod tests {
 
         let mut s3 = client.submit(&[1, 2]).unwrap();
         assert_eq!(s3.collect_tokens().unwrap(), vec![1, 2, 3]);
+        assert_eq!(s3.cached_tokens(), 2, "PrefillMeta read transparently before tokens");
         assert_eq!(
             s3.finish_info(),
             Some(&FinishInfo {

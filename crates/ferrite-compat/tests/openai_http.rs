@@ -174,7 +174,41 @@ fn unsupported_json_schema_returns_bad_request() {
     let req = r#"{"messages":[],"response_format":{"type":"json_schema","json_schema":{"schema":{"type":"string"}}}}"#;
     let resp = http_post(h.addr(), "/v1/chat/completions", req);
     assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{resp}");
+    // Malformed variants: empty enum, non-object schema, non-object properties.
+    for schema in [r#"{"enum": []}"#, r#""not-an-object""#, r#"{"type": "object", "properties": 5}"#] {
+        let body = format!(
+            r#"{{"messages":[],"response_format":{{"type":"json_schema","json_schema":{{"schema":{schema}}}}}}}"#
+        );
+        let resp = http_post(h.addr(), "/v1/chat/completions", &body);
+        assert!(resp.starts_with("HTTP/1.1 400 Bad Request"), "{schema}: {resp}");
+    }
     h.shutdown();
+}
+
+#[test]
+fn general_json_schema_passes_through_and_reports_cached_tokens() {
+    // Structurally valid general json_schema (infinite language) must succeed
+    // unconstrained with HTTP 200, and usage must report the daemon's
+    // PrefillMeta cached-token count via prompt_tokens_details.cached_tokens.
+    let sock = TempSock::new("gs");
+    let reply_gen: ferrite_api::uds::ReplyGenerator = std::sync::Arc::new(|prompt, _params, reply| {
+        let _ = reply.send_prefill_meta(2);
+        for &t in prompt.iter().rev() {
+            if reply.send(t).is_err() {
+                return;
+            }
+        }
+    });
+    let server = FerriteIpcServer::with_reply_generator(&sock.0, reply_gen).unwrap();
+    let compat = CompatServer::bind("127.0.0.1:0", server.path()).unwrap();
+    let req = r#"{"messages":[{"role":"user","content":"hello"}],"response_format":{"type":"json_schema","json_schema":{"name":"title","schema":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}}}"#;
+    let resp = http_post(compat.local_addr(), "/v1/chat/completions", req);
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+    assert_eq!(body["usage"]["prompt_tokens_details"]["cached_tokens"], 2);
+    compat.shutdown();
+    server.shutdown().unwrap();
+    drop(sock);
 }
 
 #[test]

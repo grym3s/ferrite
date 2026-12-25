@@ -2195,6 +2195,7 @@ fn sample_from_topk(
 enum ReplyMsg {
     One(u32),
     Batch(Vec<u32>),
+    PrefillMeta(u32),
     Finish { status: u8, detail: String },
 }
 
@@ -2224,6 +2225,13 @@ impl SeqReplyTx {
             1 => self.send(tokens[0]),
             _ => self.tx.send(ReplyMsg::Batch(tokens.to_vec())).map_err(|_| ()),
         }
+    }
+
+    fn send_prefill_meta(&self, cached_tokens: u32) -> Result<(), ()> {
+        if self.is_cancelled() {
+            return Err(());
+        }
+        self.tx.send(ReplyMsg::PrefillMeta(cached_tokens)).map_err(|_| ())
     }
 
     fn finish(&self, status: u8, detail: impl Into<String>) {
@@ -2588,6 +2596,7 @@ struct ActiveSeq {
 
     // Prefill progression & double-buffered PLE overlap state.
     prefill_cursor: usize,
+    sjf_skips: u32,
     last_ckpt_at: usize,
     split_checkpoint_at: Option<usize>,
     next_split_checkpoint_at: Option<usize>,
@@ -3268,6 +3277,7 @@ fn admit_pending_requests(
                 .then(|| AdaptiveDraft::with_hold(st.adaptive_hold)),
             ple_evict_cooldown: 0,
             prefill_cursor: outcome.hit_len,
+            sjf_skips: 0,
             last_ckpt_at: outcome.hit_len,
             split_checkpoint_at: None,
             next_split_checkpoint_at: None,
@@ -3318,6 +3328,8 @@ fn finish_prefill_to_decode(
             &mut seq.in_think,
             &mut seq.think_tokens,
         );
+        // Report the resolved prefix-cache hit once, before the first token.
+        let _ = seq.reply_tx.send_prefill_meta(seq.hit_len as u32);
         if seq.reply_tx.send(first).is_ok() {
             seq.eos = is_stop_token_id(st.tok.eos(), st.tok.eot(), st.tok.token_text(first), first);
         } else {
@@ -5036,6 +5048,23 @@ fn fail_stop_gpu_fault(
     std::process::exit(70);
 }
 
+/// Anti-starvation bound for shortest-remaining-prefill-first scheduling: the
+/// oldest prefill slot wins once it has been skipped this many consecutive
+/// scheduler chunks (then its skip counter resets when it is scheduled).
+const SJF_STARVE_LIMIT: u32 = 8;
+
+/// Pick the next `SeqPhase::Prefill` slot: fewest remaining prefill tokens
+/// first (SJF), ties broken by arrival time `t0`. The oldest slot preempts SJF
+/// after `SJF_STARVE_LIMIT` consecutive skips so large prefills never starve.
+/// Candidates are `(slot, remaining_tokens, t0, sjf_skips)`. Pure: unit-tested.
+fn choose_prefill_slot(cands: &[(usize, usize, std::time::Instant, u32)]) -> Option<usize> {
+    let &(slot, _, _, _) = cands.iter().min_by_key(|&&(slot, rem, t0, skips)| {
+        // Oldest slot key first when starved; otherwise shortest remaining first.
+        if skips >= SJF_STARVE_LIMIT { (0u8, 0usize, t0, slot) } else { (1u8, rem, t0, slot) }
+    })?;
+    Some(slot)
+}
+
 /// Ferrite v0.2: the production live serve path — exact gfx1201 trunk +
 /// DFlash2 speculative decode with true `C=1..=4` interleaved prefill and
 /// continuous-batching decode over a shared dynamic paged QSA KV pool.
@@ -5079,6 +5108,16 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
                     }
                     Ok(ReplyMsg::Batch(batch)) => {
                         if reply.send_batch(&batch).is_err() {
+                            cancel_flag.store(true, Ordering::Release);
+                            reply.set_finish(
+                                ferrite_api::protocol::FINISH_CANCELLED,
+                                "client cancelled",
+                            );
+                            return;
+                        }
+                    }
+                    Ok(ReplyMsg::PrefillMeta(cached)) => {
+                        if reply.send_prefill_meta(cached).is_err() {
                             cancel_flag.store(true, Ordering::Release);
                             reply.set_finish(
                                 ferrite_api::protocol::FINISH_CANCELLED,
@@ -5188,15 +5227,33 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
         let step_res: Result<(), SchedulerError> = (|| {
             admit_pending_requests(&mut st, &mut slots, &mut pending_queue, &mut scratch)?;
 
-            let prefill_slot = slots
+            // Shortest-remaining-prefill-first (SJF) with anti-starvation:
+            // prefer the prefill with the fewest remaining tokens (ties: oldest
+            // arrival); a starved oldest slot preempts after SJF_STARVE_LIMIT
+            // consecutive skips. The scheduled slot's skip counter resets.
+            let prefill_candidates: Vec<(usize, usize, std::time::Instant, u32)> = slots
                 .iter()
                 .enumerate()
                 .filter_map(|(i, s)| match s {
-                    Some(seq) if seq.phase == SeqPhase::Prefill => Some((i, seq.t0)),
+                    Some(seq) if seq.phase == SeqPhase::Prefill => Some((
+                        i,
+                        seq.prompt_ids.len().saturating_sub(seq.prefill_cursor),
+                        seq.t0,
+                        seq.sjf_skips,
+                    )),
                     _ => None,
                 })
-                .min_by_key(|&(_, t0)| t0)
-                .map(|(i, _)| i);
+                .collect();
+            let prefill_slot = choose_prefill_slot(&prefill_candidates);
+            for &(i, _, _, _) in &prefill_candidates {
+                if let Some(seq) = slots[i].as_mut() {
+                    if Some(i) == prefill_slot {
+                        seq.sjf_skips = 0;
+                    } else {
+                        seq.sjf_skips = seq.sjf_skips.saturating_add(1);
+                    }
+                }
+            }
 
             let decode_slots: Vec<usize> = slots
                 .iter()
@@ -8613,5 +8670,30 @@ mod tests {
         assert!(validate_paged_serve_kv_dtype(ferrite_kv::KvDtype::I8).is_ok());
         let err = validate_paged_serve_kv_dtype(ferrite_kv::KvDtype::I4R).unwrap_err();
         assert!(err.contains("i4r"), "{err}");
+    }
+
+    #[test]
+    fn sjf_prefill_choice_prefers_shortest_and_anti_starves() {
+        let base = std::time::Instant::now();
+        let older = base;
+        let newer = base + std::time::Duration::from_millis(1);
+
+        // A +2K prefill arriving later beats an older +70K prefill (SJF).
+        let cands = [(0usize, 70_000usize, older, 0u32), (1, 2_000, newer, 0)];
+        assert_eq!(choose_prefill_slot(&cands), Some(1));
+
+        // Equal remaining tokens: oldest arrival wins the tie.
+        let tie = [(0, 5_000, newer, 0), (1, 5_000, older, 0)];
+        assert_eq!(choose_prefill_slot(&tie), Some(1));
+
+        // After 8 consecutive skips the oldest large prefill gets its chunk.
+        let starved = [(0, 70_000, older, SJF_STARVE_LIMIT), (1, 2_000, newer, 0)];
+        assert_eq!(choose_prefill_slot(&starved), Some(0));
+
+        // 7 skips is not enough to preempt SJF yet.
+        let almost = [(0, 70_000, older, SJF_STARVE_LIMIT - 1), (1, 2_000, newer, 0)];
+        assert_eq!(choose_prefill_slot(&almost), Some(1));
+
+        assert_eq!(choose_prefill_slot(&[]), None);
     }
 }

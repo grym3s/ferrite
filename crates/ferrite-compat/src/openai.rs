@@ -2432,6 +2432,21 @@ fn body_field<'a>(body: &'a Value, key: &str) -> Option<&'a Value> {
         .or_else(|| body.get("extra_body").and_then(|eb| eb.get(key)).filter(|v| !v.is_null()))
 }
 
+/// True for structurally valid general JSON Schemas that exceed the finite
+/// subset: object-typed schemas (with optional object `properties`) and
+/// `enum` with a non-empty array. Non-object schemas and empty enums stay
+/// malformed and keep returning HTTP 400.
+fn is_general_json_schema(schema: &Value) -> bool {
+    let Some(obj) = schema.as_object() else { return false };
+    if let Some(enum_values) = obj.get("enum") {
+        return enum_values.as_array().is_some_and(|a| !a.is_empty());
+    }
+    if obj.get("type").and_then(Value::as_str) != Some("object") {
+        return false;
+    }
+    obj.get("properties").map_or(true, Value::is_object)
+}
+
 fn request_constraint(body: &Value, mode: &CompatTokenizer) -> Result<Option<crate::constraint::TokenMask>, String> {
     let Some(format) = body.get("response_format").filter(|v| !v.is_null()) else {
         return Ok(None);
@@ -2443,7 +2458,16 @@ fn request_constraint(body: &Value, mode: &CompatTokenizer) -> Result<Option<cra
     }
     let schema = format.get("json_schema").and_then(|v| v.get("schema"))
         .ok_or("response_format.json_schema.schema is required")?;
-    let grammar = crate::constraint::JsonSchemaGrammar::compile(schema)?;
+    let grammar = match crate::constraint::JsonSchemaGrammar::compile(schema) {
+        Ok(grammar) => grammar,
+        Err(e) => {
+            // General (infinite-language) but structurally valid object schemas
+            // pass through unconstrained, like json_object, so standard OpenAI
+            // clients succeed with HTTP 200. Malformed schemas stay 400.
+            if is_general_json_schema(schema) { return Ok(None); }
+            return Err(e);
+        }
+    };
     let alternatives = grammar.utf8_alternatives().iter().map(|bytes| {
         let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
         Ok(match mode {
@@ -2773,6 +2797,7 @@ fn handle_completions_with_wait(
         "prompt_tokens": tokens.len(),
         "completion_tokens": result.completion_tokens,
         "total_tokens": tokens.len() + result.completion_tokens,
+        "prompt_tokens_details": { "cached_tokens": stream.cached_tokens() },
     });
     let decode_toks = result.completion_tokens.saturating_sub(1);
     let predicted_per_second = if result.decode_ms > 0.0 && decode_toks > 0 {
@@ -3111,6 +3136,31 @@ mod tests {
         assert_eq!(parse_max_context(Some("junk")), 655_360);
         assert_eq!(parse_max_context(Some("131072")), 131_072);
         assert_eq!(parse_max_context(Some(" 262144 ")), 262_144);
+    }
+
+    #[test]
+    fn json_schema_general_object_passes_through_malformed_stays_err() {
+        let mode = CompatTokenizer::ByteFallback;
+        let rf = |schema: Value| -> Value {
+            json!({"response_format": {"type": "json_schema", "json_schema": {"name": "t", "schema": schema}}})
+        };
+        // General object schema (string/number/integer/boolean/array/nested
+        // properties) exceeds the finite subset: pass through unconstrained.
+        let general = json!({"type": "object", "properties": {
+            "title": {"type": "string"}, "n": {"type": "number"}, "i": {"type": "integer"},
+            "ok": {"type": "boolean"}, "tags": {"type": "array"},
+            "meta": {"type": "object", "properties": {"x": {"type": "string"}}}
+        }, "required": ["title"]});
+        assert!(request_constraint(&rf(general), &mode).unwrap().is_none());
+        // Finite subset schemas still compile to an exact TokenMask.
+        assert!(request_constraint(&rf(json!({"enum": ["ok", "no"]})), &mode).unwrap().is_some());
+        assert!(request_constraint(&rf(json!({"const": 4})), &mode).unwrap().is_some());
+        // Malformed inputs keep returning Err (HTTP 400 at the boundary).
+        assert!(request_constraint(&rf(json!({"type": "string"})), &mode).is_err());
+        assert!(request_constraint(&rf(json!({"enum": []})), &mode).is_err());
+        assert!(request_constraint(&rf(json!("not-an-object")), &mode).is_err());
+        assert!(request_constraint(&json!({"response_format": {"type": "xml"}}), &mode).is_err());
+        assert!(request_constraint(&json!({"response_format": {"type": "json_schema"}}), &mode).is_err());
     }
 
     #[test]
