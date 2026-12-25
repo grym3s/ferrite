@@ -14,6 +14,12 @@ use ferrite_hal::xdna2_vpe_fabric::{
     Xdna2Device, find_render_node_by_pci_id,
 };
 
+fn count_open_fds() -> usize {
+    std::fs::read_dir("/proc/self/fd")
+        .map(|it| it.count())
+        .unwrap_or(0)
+}
+
 fn process_cpu_ms() -> f64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -122,9 +128,10 @@ fn run() -> Result<(), String> {
                 ch.copy_from_slice(&v.to_le_bytes());
             }
         }
-        let dmabuf_fd = xdna
+        let dmabuf = xdna
             .export_prime_fd(bo.handle())
             .map_err(|e| format!("export_prime_fd: {e}"))?;
+        let dmabuf_fd = dmabuf.as_raw_fd();
 
         if let Some(ref sdev) = strix_dev {
             let (sz, va) = sdev
@@ -151,7 +158,6 @@ fn run() -> Result<(), String> {
             )
         };
         if db_ptr == libc::MAP_FAILED {
-            unsafe { libc::close(dmabuf_fd) };
             return Err("mmap(dmabuf_fd) failed".into());
         }
         unsafe {
@@ -159,10 +165,7 @@ fn run() -> Result<(), String> {
         }
         let first_u32 = u32::from_le_bytes(bo.as_slice()[0..4].try_into().unwrap());
         if first_u32 != 0xCAFE_1234 {
-            unsafe {
-                libc::munmap(db_ptr, BUF_BYTES);
-                libc::close(dmabuf_fd);
-            }
+            unsafe { libc::munmap(db_ptr, BUF_BYTES) };
             return Err("Zero-copy physical-page identity mismatch!".into());
         }
         println!("  [Zero-Copy] Live Physical-Page Identity: VERIFIED (0 B copied!)");
@@ -207,10 +210,8 @@ fn run() -> Result<(), String> {
             us_before / us_after_1way
         );
 
-        unsafe {
-            libc::munmap(db_ptr, BUF_BYTES);
-            libc::close(dmabuf_fd);
-        }
+        unsafe { libc::munmap(db_ptr, BUF_BYTES) };
+        drop(dmabuf);
     }
 
     // -------------------------------------------------------------------------
@@ -315,7 +316,60 @@ fn run() -> Result<(), String> {
         );
     }
 
-    println!("\nALL MODULE #5 GATES PASSED.");
+    // -------------------------------------------------------------------------
+    // Part C: Shift-Left 10-Wave Resource & FD Leak Soak (assert fd_delta == 0)
+    // -------------------------------------------------------------------------
+    println!("\n--- Part C: Shift-Left 10-Wave Resource & FD Leak Soak ---");
+    let fd_before = count_open_fds();
+    for wave in 0..10u32 {
+        if let Some(ref xdna) = xdna_opt {
+            let bo = xdna
+                .alloc_shmem_bo(4 * 1024 * 1024)
+                .map_err(|e| format!("soak wave {wave} xdna alloc: {e}"))?;
+            let dmabuf = xdna
+                .export_prime_fd(bo.handle())
+                .map_err(|e| format!("soak wave {wave} xdna export: {e}"))?;
+            if let Some(ref rdev) = r9700_dev {
+                rdev.verify_zero_copy_prime_import(dmabuf.as_raw_fd())
+                    .map_err(|e| format!("soak wave {wave} R9700 import: {e}"))?;
+            }
+            if let Some(ref sdev) = strix_dev {
+                sdev.verify_zero_copy_prime_import(dmabuf.as_raw_fd())
+                    .map_err(|e| format!("soak wave {wave} 8060S import: {e}"))?;
+            }
+        }
+        if let Some((ref strix_path, _)) = strix_node {
+            let vpe = Vpe61VisionEngine::open(strix_path, 1920, 1080, 512, 512)
+                .map_err(|e| format!("soak wave {wave} vpe open: {e}"))?;
+            let roi = VaRect {
+                x: 160,
+                y: 90,
+                width: 1600,
+                height: 900,
+            };
+            let (_sum, exp) = vpe
+                .process_and_export_prime(roi)
+                .map_err(|e| format!("soak wave {wave} vpe export: {e}"))?;
+            if let Some(ref xdna) = xdna_opt {
+                let h = xdna
+                    .import_prime_fd(exp.fd)
+                    .map_err(|e| format!("soak wave {wave} xdna vpe import: {e}"))?;
+                xdna.close_handle(h);
+            }
+            if let Some(ref rdev) = r9700_dev {
+                rdev.verify_zero_copy_prime_import(exp.fd)
+                    .map_err(|e| format!("soak wave {wave} r9700 vpe import: {e}"))?;
+            }
+        }
+    }
+    let fd_after = count_open_fds();
+    let fd_delta = fd_after as isize - fd_before as isize;
+    println!("  10-Wave Create/Export/Import/Drop Soak: open_fds before={fd_before}, after={fd_after}, delta={fd_delta}");
+    if fd_delta != 0 {
+        return Err(format!("FD LEAK DETECTED in 10-wave soak: delta={fd_delta}"));
+    }
+
+    println!("\nALL MODULE #5 GATES PASSED (ZERO FD LEAKS ACROSS 10 WAVES).");
     Ok(())
 }
 

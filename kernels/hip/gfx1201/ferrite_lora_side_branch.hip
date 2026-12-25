@@ -316,7 +316,7 @@ void ferrite_lora_fp8_ttt_update_v1(
         s_wave[wave] = local_loss;
     }
     __syncthreads();
-    if (tid == 0u) {
+    if (tid == 0u && loss_out != nullptr && out_f > 0u) {
         float tot = 0.0f;
         #pragma unroll
         for (uint32_t w = 0u; w < 8u; ++w) {

@@ -81,6 +81,7 @@ void ferrite_hybrid_moe_wait_fold_v1(
     uint32_t accumulate,
     uint32_t*             __restrict__ timed_out_flag
 ) {
+    __shared__ uint32_t s_timed_out;
     if (threadIdx.x == 0u) {
         const long long t0 = wall_clock64();
         uint32_t timed_out = 0u;
@@ -91,11 +92,14 @@ void ferrite_hybrid_moe_wait_fold_v1(
             }
             __builtin_amdgcn_s_sleep(1);
         }
-        __scoped_atomic_store_n(timed_out_flag, timed_out, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        s_timed_out = timed_out;
+        if (timed_out_flag != nullptr) {
+            __scoped_atomic_store_n(timed_out_flag, timed_out, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        }
         __scoped_atomic_thread_fence(__ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
     }
     __syncthreads();
-    if (__scoped_atomic_load_n(timed_out_flag, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) != 0u) {
+    if (s_timed_out != 0u) {
         return;
     }
 

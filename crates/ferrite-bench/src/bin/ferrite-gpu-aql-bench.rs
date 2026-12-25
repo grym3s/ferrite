@@ -176,9 +176,8 @@ fn run() -> Result<(), String> {
         ep.hardware_doorbell_ptr,
         ep.doorbell_kind
     );
-    if ep.doorbell_kind != -1 || ep.hardware_doorbell_ptr == 0 || ep.ring_base_addr == 0 {
-        return Err("ABORT: queue doorbell endpoints are not valid hardware doorbell".into());
-    }
+    ep.validate_for_gpu_self_enqueue()
+        .map_err(|e| format!("ABORT: invalid queue doorbell endpoints: {e}"))?;
 
     let (host_pool, host_align) = rt
         .select_host_fine_pool()
@@ -430,6 +429,62 @@ fn run() -> Result<(), String> {
         let _ = th.join();
     }
     res_b?;
+
+    println!("\n=== Scenario C: Shift-Left Adversarial Edge & 4.8x AQL Ring-Wrap Soak ===");
+    // Edge case: early_exit_layers = 0 must emit completion barrier cleanly with 0 experts run.
+    prep_auto(0);
+    unsafe {
+        std::ptr::write_bytes(gddr_out_before, 0, OUT_WORDS);
+        std::ptr::write_bytes(gddr_out_after, 0, OUT_WORDS);
+    }
+    run_before(0x5555_AAAA, 0)?;
+    run_after(0x5555_AAAA)?;
+    {
+        let out_b = unsafe { std::slice::from_raw_parts(gddr_out_before, OUT_WORDS) };
+        let out_a = unsafe { std::slice::from_raw_parts(gddr_out_after, OUT_WORDS) };
+        if out_b != out_a || out_a.iter().any(|&v| v != 0) {
+            return Err("early_exit_layers=0 edge check failed!".into());
+        }
+    }
+    println!("  [Edge: early_exit_layers=0] Clean 0-expert GPU completion barrier: PASS");
+
+    // 4.8x ring-wrap soak: 150 iters * 4 layers * 33 GPU-written packets = 19,800 pkts across 4096-slot ring!
+    prep_auto(4);
+    let w_start = q.base_write_index();
+    let soak_t0 = Instant::now();
+    const SOAK_ITERS: usize = 150;
+    for i in 0..SOAK_ITERS {
+        run_after(0xF00D_0000 + i as u64)?;
+    }
+    let soak_ms = soak_t0.elapsed().as_secs_f64() * 1e3;
+    let w_end = q.base_write_index();
+    let r_end = q.load_read_index_scacquire();
+    let wrapped_pkts = w_end.saturating_sub(w_start);
+    let wraps = wrapped_pkts as f64 / q.capacity() as f64;
+    if r_end < w_end {
+        // Wait briefly for CP read_index to reflect completed final barrier packet
+        let wt = Instant::now();
+        while q.load_read_index_scacquire() < w_end && wt.elapsed() < Duration::from_millis(500) {
+            std::hint::spin_loop();
+        }
+    }
+    let r_final = q.load_read_index_scacquire();
+    if r_final < w_end {
+        return Err(format!("Ring-wrap soak drain mismatch: read_index={r_final} < write_index={w_end}"));
+    }
+    // Verify bit-exact parity of the final post-wrap step against CPU baseline
+    unsafe { std::ptr::write_bytes(gddr_out_before, 0, OUT_WORDS) };
+    run_before(0xF00D_0000 + (SOAK_ITERS - 1) as u64, 4)?;
+    {
+        let out_b = unsafe { std::slice::from_raw_parts(gddr_out_before, 4 * NUM_EXP as usize) };
+        let out_a = unsafe { std::slice::from_raw_parts(gddr_out_after, 4 * NUM_EXP as usize) };
+        if out_b != out_a {
+            return Err("Post-ring-wrap bit-exact parity failed!".into());
+        }
+    }
+    println!(
+        "  [Soak: 4096-slot Ring Wrap] {wrapped_pkts} GPU packets ({wraps:.2}x ring wraps) in {soak_ms:.1} ms | read_idx={r_final}==write_idx={w_end} | BIT-EXACT PASS"
+    );
 
     drop(done);
     drop(host_slab);

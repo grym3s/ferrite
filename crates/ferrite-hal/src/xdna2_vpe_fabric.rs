@@ -231,6 +231,34 @@ pub struct Xdna2Telemetry {
     pub active_tasks: u64,
 }
 
+/// RAII owner for an exported Linux `PRIME DMA-BUF` file descriptor.
+/// Automatically closes the fd on drop so early `?` error paths never leak fds.
+pub struct OwnedDmabufFd {
+    fd: RawFd,
+}
+
+impl OwnedDmabufFd {
+    /// Wrap a raw non-negative fd into an RAII guard.
+    ///
+    /// # Safety
+    /// Caller transfers sole ownership of `fd`.
+    pub unsafe fn from_raw_fd(fd: RawFd) -> Self {
+        Self { fd }
+    }
+
+    pub fn as_raw_fd(&self) -> RawFd {
+        self.fd
+    }
+}
+
+impl Drop for OwnedDmabufFd {
+    fn drop(&mut self) {
+        if self.fd >= 0 {
+            unsafe { libc::close(self.fd) };
+        }
+    }
+}
+
 /// RAII handle to `/dev/accel/accel0` (`amdxdna`).
 pub struct Xdna2Device {
     fd: RawFd,
@@ -358,7 +386,7 @@ impl Xdna2Device {
         })
     }
 
-    pub fn export_prime_fd(&self, handle: u32) -> Result<RawFd, HalError> {
+    pub fn export_prime_fd(&self, handle: u32) -> Result<OwnedDmabufFd, HalError> {
         let mut ph = DrmPrimeHandle {
             handle,
             flags: DRM_CLOEXEC | DRM_RDWR,
@@ -370,7 +398,7 @@ impl Xdna2Device {
                 msg: std::io::Error::last_os_error().to_string(),
             });
         }
-        Ok(ph.fd)
+        Ok(unsafe { OwnedDmabufFd::from_raw_fd(ph.fd) })
     }
 
     pub fn import_prime_fd(&self, dmabuf_fd: RawFd) -> Result<u32, HalError> {
@@ -522,13 +550,6 @@ impl AmdgpuPrimeDevice {
             op: "AmdgpuPrimeDevice::open",
             msg: "invalid path".into(),
         })?;
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(HalError::InvalidInput {
-                op: "open(renderD*)",
-                msg: std::io::Error::last_os_error().to_string(),
-            });
-        }
         unsafe {
             let f_init: FnAmdgpuDevInit = *lib
                 .get(b"amdgpu_device_initialize\0")
@@ -572,6 +593,14 @@ impl AmdgpuPrimeDevice {
                     lib: "libdrm_amdgpu.so.1",
                     msg: e.to_string(),
                 })?;
+
+            let fd = libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC);
+            if fd < 0 {
+                return Err(HalError::InvalidInput {
+                    op: "open(renderD*)",
+                    msg: std::io::Error::last_os_error().to_string(),
+                });
+            }
 
             let (mut maj, mut min) = (0u32, 0u32);
             let mut dev: *mut c_void = std::ptr::null_mut();
@@ -866,11 +895,10 @@ impl Drop for VpeExportedPrime {
     }
 }
 
-/// Measured throughput & zero-CU-steal report from `Vpe61VisionEngine::benchmark_pipelined`.
+/// Measured throughput & zero-CU-steal report from `Vpe61VisionEngine::benchmark_vpe`.
 #[derive(Clone, Debug)]
 pub struct Vpe61BenchResult {
     pub vendor: String,
-    pub pixel_sum: u64,
     pub sync_ms_per_frame: f64,
     pub sync_cpu_ms_per_frame: f64,
     pub pipe_ms_per_frame: f64,
@@ -941,13 +969,6 @@ impl Vpe61VisionEngine {
             op: "Vpe61VisionEngine::open",
             msg: "invalid path".into(),
         })?;
-        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-        if fd < 0 {
-            return Err(HalError::InvalidInput {
-                op: "open(VPE render node)",
-                msg: std::io::Error::last_os_error().to_string(),
-            });
-        }
 
         macro_rules! sym {
             ($lib:expr, $ty:ty, $name:literal) => {{
@@ -980,6 +1001,14 @@ impl Vpe61VisionEngine {
         let f_map_buf = sym!(libva, FnVaMapBuffer, b"vaMapBuffer\0");
         let f_unmap_buf = sym!(libva, FnVaUnmapBuffer, b"vaUnmapBuffer\0");
         let f_export = sym!(libva, FnVaExportSurfaceHandle, b"vaExportSurfaceHandle\0");
+
+        let fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
+        if fd < 0 {
+            return Err(HalError::InvalidInput {
+                op: "open(VPE render node)",
+                msg: std::io::Error::last_os_error().to_string(),
+            });
+        }
 
         unsafe {
             let dpy = f_get_dpy(fd);
@@ -1034,15 +1063,25 @@ impl Vpe61VisionEngine {
             let mut dst_surf = 0u32;
             if f_create_surfs(dpy, VA_RT_FORMAT_YUV420, src_w, src_h, &mut src_surf, 1, &mut src_attr, 1)
                 != VA_STATUS_SUCCESS
-                || f_create_surfs(dpy, VA_RT_FORMAT_RGB32, dst_w, dst_h, &mut dst_surf, 1, &mut dst_attr, 1)
-                    != VA_STATUS_SUCCESS
             {
                 f_destroy_cfg(dpy, cfg);
                 f_terminate(dpy);
                 libc::close(fd);
                 return Err(HalError::InvalidInput {
-                    op: "vaCreateSurfaces",
-                    msg: "surface creation failed".into(),
+                    op: "vaCreateSurfaces(src)",
+                    msg: "source surface creation failed".into(),
+                });
+            }
+            if f_create_surfs(dpy, VA_RT_FORMAT_RGB32, dst_w, dst_h, &mut dst_surf, 1, &mut dst_attr, 1)
+                != VA_STATUS_SUCCESS
+            {
+                f_destroy_surfs(dpy, &mut src_surf, 1);
+                f_destroy_cfg(dpy, cfg);
+                f_terminate(dpy);
+                libc::close(fd);
+                return Err(HalError::InvalidInput {
+                    op: "vaCreateSurfaces(dst)",
+                    msg: "destination surface creation failed".into(),
                 });
             }
 
@@ -1337,52 +1376,60 @@ impl Vpe61VisionEngine {
                 msg: "failed".into(),
             });
         }
-        for &s in &ring {
-            self.submit_one(s, &base_roi, &dst_roi)?;
-        }
-        for &s in &ring {
-            unsafe { (self.f_sync)(self.dpy, s) };
-        }
+        let ring_res: Result<(f64, f64, Option<f64>, Option<i32>), HalError> = (|| {
+            for &s in &ring {
+                self.submit_one(s, &base_roi, &dst_roi)?;
+            }
+            for &s in &ring {
+                unsafe { (self.f_sync)(self.dpy, s) };
+            }
 
-        let (mut busy_sum, mut busy_n, mut busy_max) = (0i64, 0i64, 0i32);
-        let cp0 = process_cpu_ms();
-        let tp0 = Instant::now();
-        for f in 0..frames {
-            let slot = f & 3;
-            if f >= 4 {
-                unsafe { (self.f_sync)(self.dpy, ring[slot]) };
+            let (mut busy_sum, mut busy_n, mut busy_max) = (0i64, 0i64, 0i32);
+            let cp0 = process_cpu_ms();
+            let tp0 = Instant::now();
+            for f in 0..frames {
+                let slot = f & 3;
+                if f >= 4 {
+                    unsafe { (self.f_sync)(self.dpy, ring[slot]) };
+                }
+                let roi = VaRect {
+                    x: 512 + (f as i16 & 127),
+                    y: 240,
+                    width: 2560,
+                    height: 1680,
+                };
+                self.submit_one(ring[slot], &roi, &dst_roi)?;
+                if f % 30 == 15
+                    && let Some(b) = read_busy_pct(busy_sysfs_path)
+                {
+                    busy_sum += b as i64;
+                    busy_max = busy_max.max(b);
+                    busy_n += 1;
+                }
             }
-            let roi = VaRect {
-                x: 512 + (f as i16 & 127),
-                y: 240,
-                width: 2560,
-                height: 1680,
-            };
-            self.submit_one(ring[slot], &roi, &dst_roi)?;
-            if f % 30 == 15
-                && let Some(b) = read_busy_pct(busy_sysfs_path)
-            {
-                busy_sum += b as i64;
-                busy_max = busy_max.max(b);
-                busy_n += 1;
+            for &s in &ring {
+                unsafe { (self.f_sync)(self.dpy, s) };
             }
-        }
-        for &s in &ring {
-            unsafe { (self.f_sync)(self.dpy, s) };
-        }
-        let pipe_ms = tp0.elapsed().as_secs_f64() * 1e3 / frames as f64;
-        let pipe_cpu_ms = (process_cpu_ms() - cp0) / frames as f64;
+            let pipe_ms = tp0.elapsed().as_secs_f64() * 1e3 / frames as f64;
+            let pipe_cpu_ms = (process_cpu_ms() - cp0) / frames as f64;
+            Ok((
+                pipe_ms,
+                pipe_cpu_ms,
+                (busy_n > 0).then(|| busy_sum as f64 / busy_n as f64),
+                (busy_n > 0).then_some(busy_max),
+            ))
+        })();
         unsafe { (self.f_destroy_surfs)(self.dpy, ring.as_mut_ptr(), 4) };
+        let (pipe_ms, pipe_cpu_ms, gpu_busy_avg_pct, gpu_busy_max_pct) = ring_res?;
 
         Ok(Vpe61BenchResult {
             vendor: self.vendor.clone(),
-            pixel_sum: 0,
             sync_ms_per_frame: sync_ms,
             sync_cpu_ms_per_frame: sync_cpu_ms,
             pipe_ms_per_frame: pipe_ms,
             pipe_cpu_ms_per_frame: pipe_cpu_ms,
-            gpu_busy_avg_pct: (busy_n > 0).then(|| busy_sum as f64 / busy_n as f64),
-            gpu_busy_max_pct: (busy_n > 0).then_some(busy_max),
+            gpu_busy_avg_pct,
+            gpu_busy_max_pct,
         })
     }
 }
@@ -1419,5 +1466,22 @@ mod tests {
     #[test]
     fn missing_xdna_path_fails_closed_cleanly() {
         assert!(Xdna2Device::open_path("/dev/accel/nonexistent_test_node").is_err());
+    }
+
+    #[test]
+    fn owned_dmabuf_fd_closes_descriptor_on_drop() {
+        let mut fds = [-1 as c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let fd0 = fds[0];
+        let fd1 = fds[1];
+        {
+            let g0 = unsafe { OwnedDmabufFd::from_raw_fd(fd0) };
+            let g1 = unsafe { OwnedDmabufFd::from_raw_fd(fd1) };
+            assert_eq!(g0.as_raw_fd(), fd0);
+            assert_eq!(g1.as_raw_fd(), fd1);
+            assert!(unsafe { libc::fcntl(fd0, libc::F_GETFD) } >= 0);
+        }
+        assert_eq!(unsafe { libc::fcntl(fd0, libc::F_GETFD) }, -1);
+        assert_eq!(unsafe { libc::fcntl(fd1, libc::F_GETFD) }, -1);
     }
 }

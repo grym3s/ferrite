@@ -77,7 +77,7 @@ void ferrite_swmmac_24_fp8_gemm_64cu(
     const uint32_t ft0 = (blockIdx.x * 4u + wave) * 2u;
     const uint32_t ft1 = ft0 + 1u;
     const uint32_t tt  = blockIdx.y;
-    if (ft0 >= n_tiles || tt >= t_tiles) return;
+    if (n_tokens == 0u || ft0 >= n_tiles || tt >= t_tiles) return;
 
     const bool has_ft1 = (ft1 < n_tiles);
     const uint32_t tok = min(tt * 16u + r, n_tokens - 1u);
@@ -196,7 +196,7 @@ void ferrite_swmmac_24_iu4_gemm_64cu(
     const uint32_t ft0 = (blockIdx.x * 4u + wave) * 2u;
     const uint32_t ft1 = ft0 + 1u;
     const uint32_t tt  = blockIdx.y;
-    if (ft0 >= n_tiles || tt >= t_tiles) return;
+    if (n_tokens == 0u || ft0 >= n_tiles || tt >= t_tiles) return;
 
     const bool has_ft1 = (ft1 < n_tiles);
     const uint32_t tok = min(tt * 16u + r, n_tokens - 1u);

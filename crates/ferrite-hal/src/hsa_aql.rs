@@ -184,6 +184,39 @@ pub struct HsaGpuDoorbellEndpoints {
     pub doorbell_kind: i64,
 }
 
+impl HsaGpuDoorbellEndpoints {
+    /// Fail-closed validation required before allowing GPU CUs to write packets
+    /// into the AQL ring and ring the Command Processor hardware doorbell.
+    pub fn validate_for_gpu_self_enqueue(&self) -> Result<(), HalError> {
+        if self.doorbell_kind != -1 {
+            return Err(HalError::InvalidInput {
+                op: "HsaGpuDoorbellEndpoints::validate_for_gpu_self_enqueue",
+                msg: format!(
+                    "expected AMD_SIGNAL_KIND_DOORBELL (-1), got {}",
+                    self.doorbell_kind
+                ),
+            });
+        }
+        if self.ring_base_addr == 0
+            || self.write_dispatch_id_ptr == 0
+            || self.hardware_doorbell_ptr == 0
+        {
+            return Err(HalError::InvalidInput {
+                op: "HsaGpuDoorbellEndpoints::validate_for_gpu_self_enqueue",
+                msg: "null ring_base_addr, write_dispatch_id_ptr, or hardware_doorbell_ptr".into(),
+            });
+        }
+        let ring_size = (self.ring_mask as u64).saturating_add(1);
+        if self.ring_mask == 0 || !ring_size.is_power_of_two() {
+            return Err(HalError::InvalidInput {
+                op: "HsaGpuDoorbellEndpoints::validate_for_gpu_self_enqueue",
+                msg: format!("ring_mask 0x{:x} does not encode a power-of-two ring >= 2", self.ring_mask),
+            });
+        }
+        Ok(())
+    }
+}
+
 const _: () = {
     use std::mem::offset_of;
     assert!(offset_of!(AmdQueueV2Prefix, write_dispatch_id) == 56);
@@ -3309,5 +3342,29 @@ long fake_get(const char* name) {
         assert_eq!(fake_get(&rt, "exec_destroy"), 0, "faulted exe must skip exec_destroy");
         assert_eq!(fake_get(&rt, "reader_destroy"), 0, "faulted exe must skip reader_destroy");
         rt.shut_down().unwrap();
+    }
+
+    #[test]
+    fn gpu_doorbell_endpoints_validation_fails_closed() {
+        let valid = HsaGpuDoorbellEndpoints {
+            ring_base_addr: 0x7f00_0000_0000,
+            ring_mask: 4095,
+            write_dispatch_id_ptr: 0x7f00_0004_0038,
+            hardware_doorbell_ptr: 0x7f00_0008_0000,
+            doorbell_kind: -1,
+        };
+        assert!(valid.validate_for_gpu_self_enqueue().is_ok());
+
+        let mut bad_kind = valid;
+        bad_kind.doorbell_kind = 1; // USER signal, not hardware doorbell
+        assert!(bad_kind.validate_for_gpu_self_enqueue().is_err());
+
+        let mut bad_ptr = valid;
+        bad_ptr.hardware_doorbell_ptr = 0;
+        assert!(bad_ptr.validate_for_gpu_self_enqueue().is_err());
+
+        let mut bad_mask = valid;
+        bad_mask.ring_mask = 100; // 101 is not power of two
+        assert!(bad_mask.validate_for_gpu_self_enqueue().is_err());
     }
 }

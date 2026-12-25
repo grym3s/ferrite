@@ -372,7 +372,8 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         if (!covered) cast_mask |= (1u << r);
     }
 
-    for (uint32_t r = 0u; r < 5u; ++r) {
+    // Step 2: Traverse hardware BVH8 with adaptive rays (skipped cleanly if tree is empty).
+    for (uint32_t r = 0u; r < 5u && n_indexed_pages > 0u && bvh != nullptr && leaf_to_page != nullptr; ++r) {
         if (((cast_mask >> r) & 1u) == 0u) continue;
         const f32x3 orig = {s_rays[r][0], s_rays[r][1], s_rays[r][2]};
         if (tid == 0u) {
@@ -422,10 +423,17 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
                 }
                 if (n_int > 0u) {
                     const uint32_t pos_q = atomicAdd(&s_tail, n_int);
+                    const uint32_t cap_limit = head + kRtQsaQueueCap;
                     for (uint32_t k = 0u; k < n_int; ++k) {
-                        u_lds.bvh.queue[(pos_q + k) & kRtQsaQueueMask] = int_nodes[k];
+                        if (pos_q + k < cap_limit) {
+                            u_lds.bvh.queue[(pos_q + k) & kRtQsaQueueMask] = int_nodes[k];
+                        }
                     }
                 }
+            }
+            __syncthreads();
+            if (tid == 0u && s_tail > head + kRtQsaQueueCap) {
+                s_tail = head + kRtQsaQueueCap;
             }
             __syncthreads();
         }

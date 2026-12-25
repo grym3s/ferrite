@@ -349,6 +349,101 @@ fn run() -> Result<(), String> {
         ("T=128 Prefill", 128, 15),
     ];
 
+    println!("\n=== SHIFT-LEFT ADVERSARIAL EDGE-CASE GATE (Tiny <=512 Fast-Path + Heavy-Frontier BFS Clamp) ===");
+    {
+        // Case 1: Tiny context (total_pages = 32 <= 512) -> must take direct-pass path & return 0..32 ascending.
+        let tiny_pos = vec![32u32 * 4 - 1; 4];
+        upload_slice(&rt, &stream, d_pos.ptr(), &tiny_pos)?;
+        launch_after_bvh8(
+            &stream,
+            k_after_rt,
+            std::ptr::null_mut(), // empty BVH pointer must be safe on tiny fast-path!
+            std::ptr::null_mut(),
+            d_proj3.ptr(),
+            d_q.ptr(),
+            d_blk_k.ptr(),
+            d_pos.ptr(),
+            d_pt.ptr(),
+            d_ctrl.ptr(),
+            d_sel_after.ptr(),
+            d_nsel_after.ptr(),
+            d_dbg_cands.ptr(),
+            32,
+            4,
+        )?;
+        let mut tiny_sel = vec![0i32; 4 * QSA_BUDGET];
+        let mut tiny_nsel = vec![0u32; 4];
+        download_slice(&rt, &stream, d_sel_after.ptr(), &mut tiny_sel)?;
+        download_slice(&rt, &stream, d_nsel_after.ptr(), &mut tiny_nsel)?;
+        for tok in 0..4usize {
+            if tiny_nsel[tok] != 32 {
+                return Err(format!("Tiny fast-path expected nsel=32, got {}", tiny_nsel[tok]));
+            }
+            for i in 0..32usize {
+                if tiny_sel[tok * QSA_BUDGET + i] != i as i32 {
+                    return Err(format!("Tiny fast-path mismatch at tok={tok} i={i}"));
+                }
+            }
+        }
+        println!("  [Edge 1: Tiny 32-page Null-BVH Fast-Path] Exact 0..32 ascending output: PASS");
+
+        // Case 2: Heavy-frontier stress (8000 pages, oversized box_radius=1.0 -> saturates BFS ring queue!).
+        // Exercises our shift-left BFS ring-queue capacity clamp (`pos_q + k < head + kRtQsaQueueCap`).
+        let stress_pages = 8_000usize;
+        let proj3_s = RtQsaBvh8Index::fit_proj3_from_bf16(&blk_k_bf16, stress_pages);
+        let bvh_s = RtQsaBvh8Index::build_from_bf16_keys(&blk_k_bf16, stress_pages, proj3_s, 1.0);
+        let d_bvh_s = VramBuffer::alloc(&rt, bvh_s.bvh_bytes()).map_err(|e| format!("{e}"))?;
+        let d_l2p_s = VramBuffer::alloc(&rt, bvh_s.leaf_to_page.len() * 4).map_err(|e| format!("{e}"))?;
+        upload_slice(&rt, &stream, d_bvh_s.ptr(), &bvh_s.nodes)?;
+        upload_slice(&rt, &stream, d_l2p_s.ptr(), &bvh_s.leaf_to_page)?;
+        upload_slice(&rt, &stream, d_proj3.ptr(), &bvh_s.proj3_f32)?;
+        let stress_pos: Vec<u32> = (0..8u32).map(|t| (stress_pages as u32 * 4) - 8 + t).collect();
+        upload_slice(&rt, &stream, d_pos.ptr(), &stress_pos)?;
+        launch_after_bvh8(
+            &stream,
+            k_after_rt,
+            d_bvh_s.ptr(),
+            d_l2p_s.ptr(),
+            d_proj3.ptr(),
+            d_q.ptr(),
+            d_blk_k.ptr(),
+            d_pos.ptr(),
+            d_pt.ptr(),
+            d_ctrl.ptr(),
+            d_sel_after.ptr(),
+            d_nsel_after.ptr(),
+            d_dbg_cands.ptr(),
+            stress_pages as u32,
+            8,
+        )?;
+        let mut s_sel = vec![0i32; 8 * QSA_BUDGET];
+        let mut s_nsel = vec![0u32; 8];
+        let mut s_cands = vec![0u32; 8];
+        download_slice(&rt, &stream, d_sel_after.ptr(), &mut s_sel)?;
+        download_slice(&rt, &stream, d_nsel_after.ptr(), &mut s_nsel)?;
+        download_slice(&rt, &stream, d_dbg_cands.ptr(), &mut s_cands)?;
+        for tok in 0..8usize {
+            if s_nsel[tok] != QSA_BUDGET as u32 {
+                return Err(format!("Heavy-frontier expected nsel=512, got {}", s_nsel[tok]));
+            }
+            let max_p = (stress_pos[tok] >> 2) as i32;
+            for i in 0..QSA_BUDGET {
+                let p = s_sel[tok * QSA_BUDGET + i];
+                if p < 0 || p > max_p {
+                    return Err(format!("Heavy-frontier page {p} out of causal range 0..={max_p}"));
+                }
+                if i > 0 && p <= s_sel[tok * QSA_BUDGET + i - 1] {
+                    return Err(format!("Heavy-frontier not strictly ascending at tok={tok} i={i}"));
+                }
+            }
+        }
+        println!(
+            "  [Edge 2: Heavy-Frontier R=1.0 BFS Queue-Clamp] cands={}..{} | 512/512 strictly ascending: PASS",
+            s_cands.iter().copied().min().unwrap_or(0),
+            s_cands.iter().copied().max().unwrap_or(0)
+        );
+    }
+
     println!("\n=== LIVE R9700 BEFORE vs AFTER: FERRITE v0.3.3 QSA INDEXER vs MODULE #2 HARDWARE BVH8 ===");
     println!("BEFORE = ferrite_w97_qsa_score_pages_paged_bf16_wmma + ferrite_w92_qsa_select_wide_sampled");
     println!("AFTER  = ferrite_rt_qsa_bvh8_select_top512_v1 (1 fused kernel, 0 B scores_f32, R={box_radius:.2})\n");

@@ -176,18 +176,21 @@ fn launch_swmmac_iu4(
         .map_err(|e| format!("launch swmmac iu4 failed: {e}"))
 }
 
-fn run_parity_check(
+fn run_parity_case(
     rt: &Arc<HipRuntime>,
     stream: &HipStreamGuard,
     k_dense: &HipFunction,
     k_sp_fp8: &HipFunction,
     k_sp_iu4: &HipFunction,
-) -> Result<(), String> {
-    let (n_dim, k_dim, n_tokens) = (256usize, 2048usize, 16usize);
+    n_dim: usize,
+    k_dim: usize,
+    n_tokens: usize,
+    seed: u64,
+) -> Result<(f32, f32, f32), String> {
     let t_pad = n_tokens.div_ceil(16) * 16;
     let k_groups = k_dim / 128;
 
-    let mut rng = 0x2026_1225_ABCD_004Au64;
+    let mut rng = seed;
     let weights_f32: Vec<f32> = (0..(n_dim * k_dim)).map(|_| next_f32(&mut rng)).collect();
     let x_e4m3: Vec<u8> = (0..(n_tokens * k_dim))
         .map(|_| f32_to_e4m3_rtn(next_f32(&mut rng) * 2.0))
@@ -248,12 +251,15 @@ fn run_parity_check(
     upload_slice(rt, stream, d_x_i4.ptr(), &x_i4_packed)?;
     upload_slice(rt, stream, d_x_sc.ptr(), &x_scales)?;
 
-    launch_dense_fp8(
-        stream, k_dense,
-        d_w_dense.ptr() as u64, d_x_fp8.ptr() as u64, d_x_sc.ptr() as u64,
-        d_w_fp8_s.ptr() as u64, d_out_a.ptr() as u64,
-        n_tokens as u32, k_dim as u32, n_dim as u32,
-    )?;
+    let run_dense_cmp = n_dim.is_multiple_of(64) && n_tokens.is_multiple_of(16);
+    if run_dense_cmp {
+        launch_dense_fp8(
+            stream, k_dense,
+            d_w_dense.ptr() as u64, d_x_fp8.ptr() as u64, d_x_sc.ptr() as u64,
+            d_w_fp8_s.ptr() as u64, d_out_a.ptr() as u64,
+            n_tokens as u32, k_dim as u32, n_dim as u32,
+        )?;
+    }
     launch_swmmac_fp8(
         stream, k_sp_fp8,
         d_w_fp8_c.ptr() as u64, d_w_fp8_i.ptr() as u64, d_x_fp8.ptr() as u64,
@@ -267,45 +273,86 @@ fn run_parity_check(
         n_tokens as u32, k_dim as u32, n_dim as u32,
     )?;
 
-    let out_dense: Vec<f32> = download_vec(rt, stream, d_out_a.ptr(), n_dim * t_pad)?;
+    let out_dense: Vec<f32> = if run_dense_cmp {
+        download_vec(rt, stream, d_out_a.ptr(), n_dim * t_pad)?
+    } else {
+        Vec::new()
+    };
     let out_sp_fp8: Vec<f32> = download_vec(rt, stream, d_out_b.ptr(), n_dim * t_pad)?;
     let out_sp_iu4: Vec<f32> = download_vec(rt, stream, d_out_c.ptr(), n_dim * t_pad)?;
 
-    let max_diff_gpu_fp8 = out_dense
-        .iter()
-        .zip(&out_sp_fp8)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    let max_diff_ref_fp8 = ref_fp8
-        .iter()
-        .zip(&out_sp_fp8)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-    let max_diff_ref_iu4 = ref_iu4
-        .iter()
-        .zip(&out_sp_iu4)
-        .map(|(a, b)| (a - b).abs())
-        .fold(0.0f32, f32::max);
-
-    println!("=== Parity Gate (N={n_dim}, K={k_dim}, T={n_tokens}, 128-K group scales) ===");
-    println!(
-        "  2:4 Sparse FP8 SWMMAC vs Prod Dense FP8 WMMA : max_abs_diff = {:.6} ({})",
-        max_diff_gpu_fp8,
-        if max_diff_gpu_fp8 < 1e-4 { "EXACT PASS" } else { "FAIL" }
-    );
-    println!(
-        "  2:4 Sparse FP8 SWMMAC vs CPU Exact Reference : max_abs_diff = {:.6} ({})",
-        max_diff_ref_fp8,
-        if max_diff_ref_fp8 < 1e-4 { "EXACT PASS" } else { "FAIL" }
-    );
-    println!(
-        "  2:4 Sparse INT4 SWMMAC vs CPU Exact Reference: max_abs_diff = {:.6} ({})",
-        max_diff_ref_iu4,
-        if max_diff_ref_iu4 < 1e-4 { "EXACT PASS" } else { "FAIL" }
-    );
-    if max_diff_gpu_fp8 >= 1e-4 || max_diff_ref_fp8 >= 1e-4 || max_diff_ref_iu4 >= 1e-4 {
-        return Err("Parity gate failed!".to_string());
+    let mut max_diff_gpu_fp8 = 0.0f32;
+    let mut max_diff_ref_fp8 = 0.0f32;
+    let mut max_diff_ref_iu4 = 0.0f32;
+    for f in 0..n_dim {
+        for t in 0..n_tokens {
+            let idx = f * t_pad + t;
+            if run_dense_cmp {
+                max_diff_gpu_fp8 = max_diff_gpu_fp8.max((out_dense[idx] - out_sp_fp8[idx]).abs());
+            }
+            max_diff_ref_fp8 = max_diff_ref_fp8.max((ref_fp8[idx] - out_sp_fp8[idx]).abs());
+            max_diff_ref_iu4 = max_diff_ref_iu4.max((ref_iu4[idx] - out_sp_iu4[idx]).abs());
+        }
     }
+    if max_diff_gpu_fp8 >= 1e-4 || max_diff_ref_fp8 >= 1e-4 || max_diff_ref_iu4 >= 1e-4 {
+        return Err(format!(
+            "Parity gate failed on N={n_dim} K={k_dim} T={n_tokens}: gpu_fp8={max_diff_gpu_fp8:.6}, ref_fp8={max_diff_ref_fp8:.6}, ref_iu4={max_diff_ref_iu4:.6}"
+        ));
+    }
+    Ok((if run_dense_cmp { max_diff_gpu_fp8 } else { -1.0 }, max_diff_ref_fp8, max_diff_ref_iu4))
+}
+
+fn run_parity_check(
+    rt: &Arc<HipRuntime>,
+    stream: &HipStreamGuard,
+    k_dense: &HipFunction,
+    k_sp_fp8: &HipFunction,
+    k_sp_iu4: &HipFunction,
+) -> Result<(), String> {
+    println!("=== Adversarial Parity Gate (odd N-tiles & non-16-multiple T, 128-K group scales) ===");
+    // Exercises: T=1/7/17/63 (non-multiple-of-16 tail clamping) + N=16/48 (odd feature tile `has_ft1=false`) + standard (256, 16)
+    let cases: &[(usize, usize, usize)] = &[
+        (16, 256, 1),
+        (48, 512, 7),
+        (256, 2048, 16),
+        (48, 512, 17),
+        (256, 1024, 63),
+    ];
+    for (ci, &(n_dim, k_dim, n_tokens)) in cases.iter().enumerate() {
+        let (dg, drf, dri) = run_parity_case(
+            rt,
+            stream,
+            k_dense,
+            k_sp_fp8,
+            k_sp_iu4,
+            n_dim,
+            k_dim,
+            n_tokens,
+            0x2026_1225_ABCD_004Au64.wrapping_add(ci as u64 * 997),
+        )?;
+        let dense_col = if dg >= 0.0 {
+            format!("{dg:.6}")
+        } else {
+            "n/a(odd)".to_string()
+        };
+        println!(
+            "  [N={n_dim:3}, K={k_dim:4}, T={n_tokens:2}] FP8-vs-Dense={dense_col:>8} | FP8-vs-CPU={drf:.6} | INT4-vs-CPU={dri:.6} (EXACT PASS)"
+        );
+    }
+
+    // Shift-left T=0 safety check: launching with n_tokens=0 must early-return cleanly with zero GPU fault!
+    let mut a0 = KernelArgs::new();
+    a0.push(0u64).push(0u64).push(0u64).push(0u64).push(0u64).push(0u64)
+        .push(0u32).push(256u32).push(16u32);
+    launch_kernel(k_sp_fp8, [1, 1, 1], [128, 1, 1], 0, stream.handle(), &mut a0)
+        .map_err(|e| format!("T=0 swmmac fp8 launch failed: {e}"))?;
+    let mut a1 = KernelArgs::new();
+    a1.push(0u64).push(0u64).push(0u64).push(0u64).push(0u64).push(0u64)
+        .push(0u32).push(256u32).push(16u32);
+    launch_kernel(k_sp_iu4, [1, 1, 1], [128, 1, 1], 0, stream.handle(), &mut a1)
+        .map_err(|e| format!("T=0 swmmac iu4 launch failed: {e}"))?;
+    stream.synchronize().map_err(|e| format!("T=0 sync failed: {e}"))?;
+    println!("  [T=0 Guard] FP8 & INT4 SWMMAC zero-token early-return: PASS (0 faults)");
     Ok(())
 }
 
@@ -490,7 +537,7 @@ fn run() -> Result<(), String> {
         bench_projection(&rt, &stream, k_dense, k_sp_fp8, k_sp_iu4, name, n_dim, k_dim)?;
     }
 
-    println!("\nALL MODULE #4A GATES PASSED (288/288 ZERO-SPILL HSACO + BIT-EXACT PARITY + LIVE R9700 BEFORE/AFTER).");
+    println!("\nALL MODULE #4A GATES PASSED (295/295 ZERO-SPILL HSACO + BIT-EXACT PARITY + LIVE R9700 BEFORE/AFTER).");
     Ok(())
 }
 

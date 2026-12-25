@@ -266,10 +266,15 @@ unsafe impl Sync for SharedPoolState {}
 
 #[cfg(target_os = "linux")]
 fn pin_thread_to_core(core_id: usize) {
+    let n_cpus = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .max(1);
+    let target_core = core_id % n_cpus;
     unsafe {
         let mut set: libc::cpu_set_t = std::mem::zeroed();
         libc::CPU_ZERO(&mut set);
-        libc::CPU_SET(core_id, &mut set);
+        libc::CPU_SET(target_core, &mut set);
         libc::pthread_setaffinity_np(
             libc::pthread_self(),
             std::mem::size_of::<libc::cpu_set_t>(),
@@ -303,6 +308,9 @@ impl Zen5HybridMoeServer {
         n_experts: usize,
         mailbox: *mut HybridMailbox,
     ) -> Self {
+        assert!(n_experts > 0, "Zen5HybridMoeServer requires n_experts > 0");
+        assert!(!pool_base.is_null(), "Zen5HybridMoeServer requires non-null pool_base");
+        assert!(!mailbox.is_null(), "Zen5HybridMoeServer requires non-null mailbox");
         let mut scratch_box = Box::new(AlignedScratch {
             x_even: [0; HYBRID_MOE_H / 2],
             x_odd: [0; HYBRID_MOE_H / 2],
@@ -439,7 +447,13 @@ impl Zen5HybridMoeServer {
                     st_disp.phase_id.store(1, Ordering::Relaxed);
                     st_disp.phase_gen.fetch_add(1, Ordering::Release);
                     while st_disp.done_cnt.load(Ordering::Acquire) < Self::N_THREADS as u32 {
+                        if st_disp.stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         std::hint::spin_loop();
+                    }
+                    if st_disp.stop.load(Ordering::Acquire) {
+                        break;
                     }
 
                     let mut sum_m = 0i32;
@@ -457,7 +471,13 @@ impl Zen5HybridMoeServer {
                     st_disp.phase_id.store(2, Ordering::Relaxed);
                     st_disp.phase_gen.fetch_add(1, Ordering::Release);
                     while st_disp.done_cnt.load(Ordering::Acquire) < Self::N_THREADS as u32 {
+                        if st_disp.stop.load(Ordering::Acquire) {
+                            break;
+                        }
                         std::hint::spin_loop();
+                    }
+                    if st_disp.stop.load(Ordering::Acquire) {
+                        break;
                     }
 
                     unsafe {
@@ -539,5 +559,84 @@ mod tests {
         let mut dst = Buf([0u8; 256]);
         unsafe { movdir64b_copy(dst.0.as_mut_ptr(), src.0.as_ptr(), 256) };
         assert_eq!(dst.0, src.0);
+    }
+
+    #[test]
+    fn zen5_server_mailbox_roundtrip_matches_single_and_shuts_down_cleanly() {
+        let mut pool = vec![0u8; HYBRID_EXPERT_BYTES];
+        let mut rng = 0x5151_2026_1225_0003u64;
+        for b in &mut pool {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            *b = (rng >> 32) as u8;
+        }
+        let mut mb = Box::new(HybridMailbox {
+            req_seq: AtomicU32::new(0),
+            expert_idx: AtomicU32::new(0),
+            mode: AtomicU32::new(0),
+            stop_flag: AtomicU32::new(0),
+            _pad0: [0; 12],
+            done_seq: AtomicU32::new(0),
+            cpu_us_x10: AtomicU32::new(0),
+            _pad1: [0; 14],
+            x_in: [0; HYBRID_MOE_H],
+            y_out: [0.0; HYBRID_MOE_H],
+        });
+        for i in 0..HYBRID_MOE_H {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            mb.x_in[i] = (((rng >> 40) % 241) as i32 - 120) as i8;
+        }
+        let ref_y = eval_cold_expert_single(&pool, &mb.x_in);
+        let mb_ptr: *mut HybridMailbox = &mut *mb;
+
+        let server = unsafe { Zen5HybridMoeServer::start(pool.as_ptr(), 1, mb_ptr) };
+
+        // Mode 0: echo roundtrip
+        unsafe {
+            (*mb_ptr).mode.store(0, Ordering::Relaxed);
+            (*mb_ptr).req_seq.store(1, Ordering::Release);
+            let t0 = Instant::now();
+            while (*mb_ptr).done_seq.load(Ordering::Acquire) < 1 {
+                assert!(t0.elapsed().as_secs() < 5, "echo roundtrip timeout");
+                std::hint::spin_loop();
+            }
+            for i in 0..HYBRID_MOE_H {
+                assert_eq!((*mb_ptr).y_out[i], (*mb_ptr).x_in[i] as f32);
+            }
+
+            // Mode 1: full 12 MiB SwiGLU roundtrip
+            (*mb_ptr).expert_idx.store(0, Ordering::Relaxed);
+            (*mb_ptr).mode.store(1, Ordering::Relaxed);
+            (*mb_ptr).req_seq.store(2, Ordering::Release);
+            let t1 = Instant::now();
+            while (*mb_ptr).done_seq.load(Ordering::Acquire) < 2 {
+                assert!(t1.elapsed().as_secs() < 5, "SwiGLU roundtrip timeout");
+                std::hint::spin_loop();
+            }
+            for i in 0..HYBRID_MOE_H {
+                assert_eq!((*mb_ptr).y_out[i], ref_y[i], "mismatch at dim {i}");
+            }
+        }
+        drop(server);
+
+        // Rapid start + concurrent request + immediate drop must never deadlock.
+        for iter in 0..3u32 {
+            let mb_rapid = Box::new(HybridMailbox {
+                req_seq: AtomicU32::new(0),
+                expert_idx: AtomicU32::new(0),
+                mode: AtomicU32::new(1),
+                stop_flag: AtomicU32::new(0),
+                _pad0: [0; 12],
+                done_seq: AtomicU32::new(0),
+                cpu_us_x10: AtomicU32::new(0),
+                _pad1: [0; 14],
+                x_in: [7; HYBRID_MOE_H],
+                y_out: [0.0; HYBRID_MOE_H],
+            });
+            let p = Box::into_raw(mb_rapid);
+            let srv = unsafe { Zen5HybridMoeServer::start(pool.as_ptr(), 1, p) };
+            unsafe { (*p).req_seq.store(iter + 1, Ordering::Release) };
+            drop(srv);
+            unsafe { drop(Box::from_raw(p)) };
+        }
     }
 }

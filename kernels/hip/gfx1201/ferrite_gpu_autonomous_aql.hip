@@ -157,6 +157,7 @@ void ferrite_aql_moe_router_cpu_v1(
     uint32_t early_exit_layers
 ) {
     const uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    if (num_active_experts == 0u || num_active_experts > 32u) return;
     const uint64_t prev_mix = (layer == 0u)
         ? initial_seed_ptr[0]
         : (gddr_expert_out[(layer - 1u) * 32u + 0u] ^ gddr_expert_out[(layer - 1u) * 32u + 31u]);
@@ -197,6 +198,21 @@ void ferrite_aql_moe_router_autonomous_v1(
     uint32_t early_exit_layers
 ) {
     const uint32_t tid = __builtin_amdgcn_workitem_id_x();
+    if (num_active_experts == 0u || num_active_experts > 32u) return;
+    if (layer >= max_layers || layer >= early_exit_layers) {
+        if (tid == 0u) {
+            const uint64_t slot = __scoped_atomic_load_n(
+                write_dispatch_id_ptr, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM);
+            __scoped_atomic_store_n(
+                write_dispatch_id_ptr, slot + 1ULL, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+            emit_aql_pkt_sys(
+                ring_base_addr, ring_mask, slot,
+                AQL_FULL_HDR_BARRIER_SYS, 0u, 0u, 0ULL, 0ULL, final_completion_signal);
+            __scoped_atomic_thread_fence(__ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+            __scoped_atomic_store_n(doorbell_mmio_ptr, slot, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        }
+        return;
+    }
     const uint64_t prev_mix = (layer == 0u)
         ? initial_seed_ptr[0]
         : (gddr_expert_out[(layer - 1u) * 32u + 0u] ^ gddr_expert_out[(layer - 1u) * 32u + 31u]);
