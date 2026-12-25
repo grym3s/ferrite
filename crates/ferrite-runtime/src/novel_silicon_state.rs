@@ -30,7 +30,7 @@ use crate::gpu_autonomous_aql::{
     AQL_MOE_EXPERT_WORKER_KERNEL, AQL_MOE_ROUTER_AUTONOMOUS_KERNEL, AqlMoeRouterAutoArgs,
 };
 use crate::hybrid_moe_zen5::{HYBRID_EXPERT_BYTES, HybridMailbox, Zen5HybridMoeServer};
-use crate::rt_qsa_bvh8::RtQsaBvh8Index;
+use crate::rt_qsa_bvh8::{RtQsaBvh8Index, rt_qsa_bvh8_6d_enabled_from_env};
 use crate::swmmac_24::{Swmmac24Mode, prune_and_pack_24_fp8, prune_and_pack_24_iu4};
 
 /// Helper: allocate a setup/refresh `VramBuffer` while temporarily lifting
@@ -50,19 +50,23 @@ pub(crate) fn alloc_vram_guarded(
     res
 }
 
-/// Module #2: Device-resident RDNA 4 hardware BVH8 index for one QSA layer.
+/// Module #2: Device-resident RDNA 4 hardware BVH8 index for one QSA layer
+/// (supports optional 6-D dual-orthogonal Tree B via `FERRITE_RT_QSA_BVH8_6D=1`).
 pub struct RtQsaBvh8DeviceLayer {
     d_bvh: VramBuffer,
     d_l2p: VramBuffer,
     d_proj3: VramBuffer,
+    d_bvh_b: Option<VramBuffer>,
+    d_l2p_b: Option<VramBuffer>,
+    d_proj3_b: Option<VramBuffer>,
     pub n_indexed_pages: u32,
     pub box_radius: f32,
     pub node_count: usize,
 }
 
 impl RtQsaBvh8DeviceLayer {
-    /// Fit 3-D subspace, build a 128-byte GFX12 BVH8 tree from BF16 block keys,
-    /// and upload all 3 planes to R9700 VRAM.
+    /// Fit 3-D (or 6-D dual-orthogonal) subspace, build 128-byte GFX12 BVH8 tree(s)
+    /// from BF16 block keys, and upload planes to R9700 VRAM.
     pub fn build_and_upload(
         rt: &Arc<HipRuntime>,
         stream: &HipStreamGuard,
@@ -88,43 +92,48 @@ impl RtQsaBvh8DeviceLayer {
                 "RtQsaBvh8DeviceLayer::build_and_upload box_radius={box_radius} is not finite"
             )));
         }
-        let proj3 = RtQsaBvh8Index::fit_proj3_from_bf16(blk_k_bf16, n_pages);
-        let idx = RtQsaBvh8Index::build_from_bf16_keys(blk_k_bf16, n_pages, proj3, box_radius);
+        let use_6d = rt_qsa_bvh8_6d_enabled_from_env();
+        let (proj3_a, proj3_b) = RtQsaBvh8Index::fit_proj6_from_bf16(blk_k_bf16, n_pages);
+        let idx_a = RtQsaBvh8Index::build_from_bf16_keys(blk_k_bf16, n_pages, proj3_a, box_radius);
 
-        let d_bvh = alloc_vram_guarded(rt, idx.bvh_bytes())?;
-        let d_l2p = alloc_vram_guarded(rt, idx.leaf_to_page.len() * 4)?;
-        let d_proj3 = alloc_vram_guarded(rt, idx.proj3_f32.len() * 4)?;
+        let d_bvh = alloc_vram_guarded(rt, idx_a.bvh_bytes())?;
+        let d_l2p = alloc_vram_guarded(rt, idx_a.leaf_to_page.len() * 4)?;
+        let d_proj3 = alloc_vram_guarded(rt, idx_a.proj3_f32.len() * 4)?;
 
-        rt.memcpy_htod_async(
-            d_bvh.ptr(),
-            idx.nodes.as_ptr().cast(),
-            idx.bvh_bytes(),
-            stream.handle(),
-        )
-        .map_err(EngineError::Hal)?;
-        rt.memcpy_htod_async(
-            d_l2p.ptr(),
-            idx.leaf_to_page.as_ptr().cast(),
-            idx.leaf_to_page.len() * 4,
-            stream.handle(),
-        )
-        .map_err(EngineError::Hal)?;
-        rt.memcpy_htod_async(
-            d_proj3.ptr(),
-            idx.proj3_f32.as_ptr().cast(),
-            idx.proj3_f32.len() * 4,
-            stream.handle(),
-        )
-        .map_err(EngineError::Hal)?;
+        rt.memcpy_htod_async(d_bvh.ptr(), idx_a.nodes.as_ptr().cast(), idx_a.bvh_bytes(), stream.handle())
+            .map_err(EngineError::Hal)?;
+        rt.memcpy_htod_async(d_l2p.ptr(), idx_a.leaf_to_page.as_ptr().cast(), idx_a.leaf_to_page.len() * 4, stream.handle())
+            .map_err(EngineError::Hal)?;
+        rt.memcpy_htod_async(d_proj3.ptr(), idx_a.proj3_f32.as_ptr().cast(), idx_a.proj3_f32.len() * 4, stream.handle())
+            .map_err(EngineError::Hal)?;
+
+        let (d_bvh_b, d_l2p_b, d_proj3_b, extra_nodes) = if use_6d {
+            let idx_b = RtQsaBvh8Index::build_from_bf16_keys(blk_k_bf16, n_pages, proj3_b, box_radius);
+            let bb = alloc_vram_guarded(rt, idx_b.bvh_bytes())?;
+            let lb = alloc_vram_guarded(rt, idx_b.leaf_to_page.len() * 4)?;
+            let pb = alloc_vram_guarded(rt, idx_b.proj3_f32.len() * 4)?;
+            rt.memcpy_htod_async(bb.ptr(), idx_b.nodes.as_ptr().cast(), idx_b.bvh_bytes(), stream.handle())
+                .map_err(EngineError::Hal)?;
+            rt.memcpy_htod_async(lb.ptr(), idx_b.leaf_to_page.as_ptr().cast(), idx_b.leaf_to_page.len() * 4, stream.handle())
+                .map_err(EngineError::Hal)?;
+            rt.memcpy_htod_async(pb.ptr(), idx_b.proj3_f32.as_ptr().cast(), idx_b.proj3_f32.len() * 4, stream.handle())
+                .map_err(EngineError::Hal)?;
+            (Some(bb), Some(lb), Some(pb), idx_b.nodes.len())
+        } else {
+            (None, None, None, 0)
+        };
         stream.synchronize().map_err(EngineError::Hal)?;
 
         Ok(Self {
             d_bvh,
             d_l2p,
             d_proj3,
+            d_bvh_b,
+            d_l2p_b,
+            d_proj3_b,
             n_indexed_pages: n_pages as u32,
             box_radius,
-            node_count: idx.nodes.len(),
+            node_count: idx_a.nodes.len() + extra_nodes,
         })
     }
 
@@ -138,6 +147,18 @@ impl RtQsaBvh8DeviceLayer {
 
     pub fn proj3_ptr(&self) -> u64 {
         self.d_proj3.ptr() as u64
+    }
+
+    pub fn bvh_b_ptr(&self) -> u64 {
+        self.d_bvh_b.as_ref().map(|b| b.ptr() as u64).unwrap_or(0)
+    }
+
+    pub fn l2p_b_ptr(&self) -> u64 {
+        self.d_l2p_b.as_ref().map(|b| b.ptr() as u64).unwrap_or(0)
+    }
+
+    pub fn proj3_b_ptr(&self) -> u64 {
+        self.d_proj3_b.as_ref().map(|b| b.ptr() as u64).unwrap_or(0)
     }
 }
 
@@ -307,8 +328,17 @@ impl HybridMoeZen5DeviceState {
     }
 
     pub fn next_seq(&self) -> u32 {
-        let prev = self.seq.fetch_add(1, Ordering::Relaxed);
-        prev.wrapping_add(1).max(1)
+        loop {
+            let cur = self.seq.load(Ordering::Relaxed);
+            let next = if cur == u32::MAX { 1 } else { cur + 1 };
+            if self
+                .seq
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
+            {
+                return next;
+            }
+        }
     }
 }
 
@@ -371,7 +401,8 @@ impl GpuAutonomousAqlDeviceState {
         let (gpu_pool, gpu_align) = rt.select_kernarg_pool(gpu).map_err(EngineError::Hal)?;
         let gddr_slab = OwnedHsaPoolSlab::allocate(rt.clone(), gpu_pool, gpu_align, 16_384, faulted.clone())
             .map_err(EngineError::Hal)?;
-        let _ = rt.agents_allow_access(&allow_agents, gddr_slab.ptr());
+        rt.agents_allow_access(&allow_agents, gddr_slab.ptr())
+            .map_err(EngineError::Hal)?;
         let host_slab = OwnedHsaPoolSlab::allocate(rt.clone(), host_pool, host_align, 131_072, faulted)
             .map_err(EngineError::Hal)?;
         rt.agents_allow_access(&allow_agents, host_slab.ptr())

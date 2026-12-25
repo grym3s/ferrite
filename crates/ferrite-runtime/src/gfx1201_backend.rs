@@ -12272,6 +12272,9 @@ impl Gfx1201LiveBackend {
                             a_bvh.push(pt_stride);
                             a_bvh.push(bvh.n_indexed_pages);
                             a_bvh.push(t_tokens as u32);
+                            a_bvh.push(bvh.bvh_b_ptr());
+                            a_bvh.push(bvh.l2p_b_ptr());
+                            a_bvh.push(bvh.proj3_b_ptr());
                             emit_one(
                                 target,
                                 launch_stream,
@@ -22899,7 +22902,7 @@ long fake_get(const char* name) {{
             .filter(|s| s.kernel == RT_QSA_BVH8_SELECT_KERNEL)
             .collect();
         assert_eq!(bvh_steps.len(), cfg.n_layers / 4, "all 10 QSA layers must dispatch BVH8");
-        assert!(bvh_steps.iter().all(|s| s.args.count() == 14 && s.block == [256, 1, 1]));
+        assert!(bvh_steps.iter().all(|s| s.args.count() == 17 && s.block == [256, 1, 1]));
         assert!(
             !rec_bvh
                 .iter()

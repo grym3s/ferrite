@@ -178,6 +178,7 @@ fn launch_swmmac_iu4(
         .map_err(|e| format!("launch swmmac iu4 failed: {e}"))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_parity_case(
     rt: &Arc<HipRuntime>,
     stream: &HipStreamGuard,

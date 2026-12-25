@@ -492,7 +492,7 @@ fn run() -> Result<(), String> {
     drop(q);
     drop(exec);
     let _ = rt.shut_down();
-    println!("\nALL MODULE #4B GATES PASSED (295/295 ZERO-SPILL HSACO + 1,280/1,280 BIT-EXACT + LIVE R9700 AUTONOMOUS AQL).");
+    println!("\nALL MODULE #4B GATES PASSED (297/297 ZERO-SPILL HSACO + 1,280/1,280 BIT-EXACT + LIVE R9700 AUTONOMOUS AQL).");
     Ok(())
 }
 

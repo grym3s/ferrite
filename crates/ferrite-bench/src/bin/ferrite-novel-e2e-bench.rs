@@ -391,7 +391,7 @@ fn run() -> Result<(), String> {
             .map(|(a, b)| (a - b).abs())
             .fold(0.0f32, f32::max);
         println!(
-            "  [W{wave} 4/5 Module #3 Hybrid MoE Zen 5] live R9700 <-> 8-core AVX-512 roundtrip={m3_us:.1} us | max_abs_diff={max_diff:.6} : PASS"
+            "  [W{wave} 4/5 Module #3 Hybrid MoE Zen 5] live R9700 <-> 16-core AVX-512 roundtrip={m3_us:.1} us | max_abs_diff={max_diff:.6} : PASS"
         );
         if max_diff > 1e-6 {
             return Err(format!("Module #3 parity failed: max_abs_diff={max_diff}"));

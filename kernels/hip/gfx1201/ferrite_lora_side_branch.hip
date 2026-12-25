@@ -178,21 +178,25 @@ void ferrite_lora_fp8_side_branch_v1(
         }
         __syncthreads();
 
-        // GEMV 2 + fold into target plane (bf16 or f32).
+        // GEMV 2 + fold into target plane (bf16 or f32) with vectorized 4-byte E4M3 loads.
         const float out_gain = scaling * b_scale;
         for (uint32_t o = threadIdx.x; o < out_f; o += 256u) {
             const uint32_t oc = col_off + o;
             const uint8_t* __restrict__ brow = b_rot + (size_t)o * rank + base;
+            const bool b_vec4 = ((cnt & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(brow) & 3u) == 0u);
             float acc = 0.0f;
-            uint32_t j = 0u;
-            for (; j + 3u < cnt; j += 4u) {
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[j],      0), down[j],      acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[j + 1u], 0), down[j + 1u], acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[j + 2u], 0), down[j + 2u], acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[j + 3u], 0), down[j + 3u], acc);
-            }
-            for (; j < cnt; ++j) {
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[j], 0), down[j], acc);
+            if (b_vec4) {
+                for (uint32_t j = 0u; j < cnt; j += 4u) {
+                    const uint32_t b4 = *reinterpret_cast<const uint32_t*>(brow + j);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b4, 0), down[j],      acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b4, 1), down[j + 1u], acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b4, 2), down[j + 2u], acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b4, 3), down[j + 3u], acc);
+                }
+            } else {
+                for (uint32_t j = 0u; j < cnt; ++j) {
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[j], 0), down[j], acc);
+                }
             }
             const float scaled = out_gain * acc;
             if (fold_f32) {
@@ -212,7 +216,8 @@ void ferrite_lora_fp8_side_branch_v1(
 __device__ __forceinline__ uint8_t ferrite_quant_e4m3_sr(
     float val, uint32_t& rng, uint32_t use_sr)
 {
-    const float clamped = fminf(448.0f, fmaxf(-448.0f, val));
+    const float clean = isfinite(val) ? val : 0.0f;
+    const float clamped = fminf(448.0f, fmaxf(-448.0f, clean));
     if (use_sr != 0u) {
         rng ^= rng << 13;
         rng ^= rng >> 17;
@@ -235,7 +240,8 @@ void ferrite_lora_fp8_ttt_update_v1(
     uint32_t step_seed,
     uint32_t use_sr)
 {
-    if (desc == nullptr || side_base == nullptr || target_delta_rot == nullptr) {
+    if (blockIdx.x != 0u || blockIdx.y != 0u || blockIdx.z != 0u
+        || desc == nullptr || side_base == nullptr || target_delta_rot == nullptr) {
         return;
     }
     const uint32_t rank = desc[7];
@@ -244,7 +250,10 @@ void ferrite_lora_fp8_ttt_update_v1(
     const float scaling = __uint_as_float(desc[6]);
     const float a_scale = __uint_as_float(desc[12]);
     const float b_scale = __uint_as_float(desc[13]);
-    if (rank == 0u || rank > 64u || in_f == 0u || out_f == 0u || a_scale <= 0.0f || b_scale <= 0.0f) {
+    if (rank == 0u || rank > 64u || in_f == 0u || out_f == 0u
+        || !(a_scale > 0.0f) || !isfinite(a_scale)
+        || !(b_scale > 0.0f) || !isfinite(b_scale)
+        || !isfinite(scaling) || !isfinite(lr)) {
         return;
     }
     uint8_t* __restrict__ a_rot = (uint8_t*)(side_base + desc[0]);

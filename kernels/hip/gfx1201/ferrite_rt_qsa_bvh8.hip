@@ -4,9 +4,13 @@
 // Module #2: RT-QSA — Direct-HIP RDNA 4 Hardware BVH8 Sparse Attention Indexer
 // (`ferrite_rt_qsa_bvh8_select_top512_v1`, zero-spill, Wave32 gfx1201).
 //
-// Fuses hardware ray-box pruning, 16-halfwave coalesced & prefetched BF16
-// ReLU-sum exact scoring, and exact 3-pass in-LDS radix Top-512 selection into
-// ONE kernel launch with ZERO intermediate `scores_f32[T, max_pages]` buffer.
+// Features:
+// - Single-3D OR 6-D Dual-Orthogonal Hardware BVH8 (`Tree A [PCA 0..2] ∩
+//   Tree B [PCA 3..5]`) in the EXACT same 62.6 KiB LDS budget (`0` extra LDS).
+// - Parallel LIFO DFS stack (`stack[2048]`, `batch <= 128` -> max stack <= 1,408
+//   even on 100% traversal of 655,360 tokens / 163,840 pages at R=1.00).
+// - Zero-truncation buffered streaming Top-512 with 256-word zero-superblock
+//   fast-skip and ONE unified score + 3-pass radix body (minimal VGPRs, 0 spills).
 // ============================================================================
 
 namespace {
@@ -15,9 +19,10 @@ constexpr uint32_t kRtQsaBudget       = 512u;
 constexpr uint32_t kRtQsaHeadDim      = 128u;
 constexpr uint32_t kRtQsaMaxPagesMask = 163840u; // 655,360 tokens / 4 slots
 constexpr uint32_t kRtQsaSeenWords    = kRtQsaMaxPagesMask / 32u; // 5120 u32 = 20 KiB
-constexpr uint32_t kRtQsaStackCap     = 4096u;   // 16 KiB LIFO DFS stack (handles 100% of 655K tree!)
-constexpr uint32_t kRtQsaChunkCap     = 2048u;   // 512 carry + 48*32=1536 new = 2048 exact
-constexpr uint32_t kRtQsaWordChunk    = 48u;     // <= 1536 set bits per streaming chunk
+constexpr uint32_t kRtQsaStackCap     = 2048u;   // 8 KiB LIFO DFS stack (batch<=128 -> <=1408 max)
+constexpr uint32_t kRtQsaDfsBatch     = 128u;    // guarantees <= 1,408 stack peak on 655K 8-ary tree
+constexpr uint32_t kRtQsaChunkCap     = 3584u;   // 512 carry + 96*32=3072 new = 3584 exact (62.6 KiB LDS!)
+constexpr uint32_t kRtQsaWordChunk    = 96u;     // <= 3072 set bits per streaming chunk
 constexpr uint32_t kRtQsaSinkPages    = 16u;     // always keep first 64 tokens
 constexpr uint32_t kRtQsaLocalWindow  = 64u;     // always keep recent 256 tokens
 
@@ -74,7 +79,6 @@ __device__ __forceinline__ float halfwave16_reduce_sum(float v) {
     return v;
 }
 
-// Dot 8 packed BF16 values (`uint4`) against 8 unpacked f32 values.
 __device__ __forceinline__ float dot8_bf16_u4_f32(
     const uint4 qv,
     float k0, float k1, float k2, float k3,
@@ -106,7 +110,7 @@ __device__ __forceinline__ uint32_t rt_qsa_block_excl_scan_256(
     uint32_t& total
 ) {
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t wave = threadIdx.x >> 5; // 0..7
+    const uint32_t wave = threadIdx.x >> 5;
     const uint32_t inc = rt_qsa_wave_prefix_u32(v, lane);
     if (lane == 31u) s_ws[wave] = inc;
     __syncthreads();
@@ -189,104 +193,24 @@ __device__ __forceinline__ void rt_qsa_find_digit_1024_256t(
     __syncthreads();
 }
 
-} // namespace
-
-// Grid: (tok_per_seq, C, 1), Block: 256 (16 half-waves of 16 lanes).
-extern "C" __global__ __launch_bounds__(256, 1)
-void ferrite_rt_qsa_bvh8_select_top512_v1(
-    const Gfx12BoxNode* __restrict__ bvh,         // [n_nodes] 128B GFX12 BVH8 tree
-    const uint32_t* __restrict__ leaf_to_page,    // [n_indexed_pages] leaf_idx -> logical page
-    const float* __restrict__ proj3_f32,          // [3, 128] unit-sphere 3D subspace basis
-    const uint16_t* __restrict__ q_bf16,          // [C * tok_per_seq, 4, 128]
-    const uint16_t* __restrict__ blk_k_bf16,      // [pool_pages, 128]
-    const uint32_t* __restrict__ positions,       // [C * tok_per_seq]
-    const uint32_t* __restrict__ page_table,      // optional [carved_ns, pt_stride]
-    const StepControlSlot* __restrict__ ctrl,     // optional slot map in ctrl->flags
-    int32_t* __restrict__ selected_pages,         // [C * tok_per_seq, 512]
-    uint32_t* __restrict__ num_sel_pages,         // [C * tok_per_seq]
-    uint32_t* __restrict__ debug_cand_counts,     // optional [C * tok_per_seq]
-    uint32_t pt_stride,
+__device__ __forceinline__ void rt_qsa_project_and_traverse_tree(
+    uint32_t tid,
+    uint32_t hw_id,
+    uint32_t h_lane,
+    const uint4 s_q[4][16],
+    const Gfx12BoxNode* __restrict__ bvh,
+    const uint32_t* __restrict__ leaf_to_page,
+    const float* __restrict__ proj3_f32,
     uint32_t n_indexed_pages,
-    uint32_t tok_per_seq
+    uint32_t n_complete,
+    float s_rays[5][3],
+    uint32_t* s_stack,
+    uint32_t& s_top,
+    uint32_t* s_seen_dst
 ) {
-    const uint32_t tid = threadIdx.x;
-    const uint32_t hw_id = tid >> 4;  // 0..15 half-waves
-    const uint32_t h_lane = tid & 15u;// 0..15 (owns 8 BF16 dims)
-    const uint32_t batch_idx = __builtin_amdgcn_readfirstlane(ferrite_block_y());
-    const uint32_t tok_local = blockIdx.x;
-    if (tok_per_seq == 0u || tok_local >= tok_per_seq
-        || q_bf16 == nullptr || blk_k_bf16 == nullptr || positions == nullptr
-        || selected_pages == nullptr || num_sel_pages == nullptr) {
+    if (n_indexed_pages == 0u || bvh == nullptr || leaf_to_page == nullptr || proj3_f32 == nullptr) {
         return;
     }
-
-    const uint64_t tok = static_cast<uint64_t>(batch_idx) * tok_per_seq + tok_local;
-    const uint32_t pos = __builtin_amdgcn_readfirstlane(positions[tok]);
-    const uint32_t total_pages = (pos >> 2) + 1u;
-    const uint32_t n_complete_raw = (pos + 1u) >> 2;
-    const uint32_t n_complete = (n_complete_raw < kRtQsaMaxPagesMask)
-        ? n_complete_raw
-        : kRtQsaMaxPagesMask;
-    int32_t* dst = selected_pages + tok * kRtQsaBudget;
-
-    if (total_pages <= kRtQsaBudget) {
-        for (uint32_t p = tid; p < total_pages; p += 256u) {
-            dst[p] = static_cast<int32_t>(p);
-        }
-        if (tid == 0u) {
-            num_sel_pages[tok] = total_pages;
-            if (debug_cand_counts != nullptr) debug_cand_counts[tok] = n_complete;
-        }
-        return;
-    }
-
-    const bool has_tail = ((pos & 3u) != 3u);
-    const uint32_t keep = has_tail ? (kRtQsaBudget - 1u) : kRtQsaBudget;
-    const uint32_t slot = (page_table != nullptr)
-        ? __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, batch_idx))
-        : 0u;
-    const uint32_t* __restrict__ pt = (page_table != nullptr)
-        ? (page_table + static_cast<uint64_t>(slot) * pt_stride)
-        : nullptr;
-
-    // Phase-reused static LDS (~49.2 KiB <= 64 KiB CU limit, 0 spills, ZERO truncation).
-    // `s_seen` stays dedicated across phases so streaming chunked scoring handles arbitrary
-    // candidate counts up to `163,840` pages (`655,360` tokens) even at `R = 1.00`.
-    __shared__ alignas(16) uint4 s_q[4][16];      //  1 KiB: 4 heads x 128 BF16
-    __shared__ float    s_rays[5][3];             // ray 0 = merged q_sum; rays 1..4 = per-head
-    __shared__ uint32_t s_seen[kRtQsaSeenWords];  // 20 KiB: persistent deduplicated hit bitmap
-    __shared__ uint32_t s_ws[16];
-    __shared__ uint32_t s_top;
-    __shared__ uint32_t s_need;
-    __shared__ uint32_t s_digit;
-    __shared__ union {
-        struct {
-            uint32_t stack[kRtQsaStackCap];       // 16 KiB LIFO DFS stack (<= 28 KiB union)
-        } bvh;
-        struct {
-            uint32_t cands[kRtQsaChunkCap];       //  8 KiB (0..n_carry + new chunk <= 2048)
-            uint32_t keys[kRtQsaChunkCap];        //  8 KiB
-            uint32_t hist[2048];                  //  8 KiB
-            uint32_t top_cands[kRtQsaBudget];     //  2 KiB
-            uint32_t top_keys[kRtQsaBudget];      //  2 KiB
-        } sel;
-    } u_lds;
-
-    // Step 1: Load 4 BF16 query heads into 1 KiB LDS (`tid < 64` = 64 x 16B = 1 KiB).
-    if (tid < 64u) {
-        const uint32_t h = tid >> 4;
-        const uint32_t c = tid & 15u;
-        s_q[h][c] = *reinterpret_cast<const uint4*>(
-            q_bf16 + tok * 512u + h * 128u + c * 8u);
-    }
-    const uint32_t n_words = (n_complete + 31u) >> 5;
-    for (uint32_t w = tid; w < n_words; w += 256u) {
-        s_seen[w] = 0u;
-    }
-    __syncthreads();
-
-    // Project all 4 heads + merged sum `q0+q1+q2+q3` onto the 3-D unit sphere
-    // in parallel across half-waves 0..4 (8 dims per lane).
     if (hw_id < 5u) {
         float a[8];
         if (hw_id == 0u) {
@@ -341,29 +265,14 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
             s_rays[hw_id][2] = rz * inv;
         }
     }
-
-    // Retain attention sinks (0..16) and local sliding window (64 pages).
-    if (tid < kRtQsaSinkPages && tid < n_complete) {
-        atomicOr(&s_seen[tid >> 5], 1u << (tid & 31u));
-    }
-    if (tid < kRtQsaLocalWindow) {
-        const uint32_t loc_base = (n_complete > kRtQsaLocalWindow) ? (n_complete - kRtQsaLocalWindow) : 0u;
-        const uint32_t p = loc_base + tid;
-        if (p < n_complete) {
-            atomicOr(&s_seen[p >> 5], 1u << (p & 31u));
-        }
-    }
     __syncthreads();
 
-    // Step 2: Adaptive Hardware BVH8 Traversal.
-    // Always cast merged Ray 0 (`q_sum`); cast additional head rays 1..4 only
-    // when a head genuinely diverges (> ~30 deg, cos < 0.86) from all prior rays.
     const uint64_t bvh_base = rt_qsa_ptr_to_bvh_base(bvh);
     const u32x4 desc = rt_qsa_bvh8_desc();
     const f32x3 dir = {1.0f, 1e-6f, 1e-6f};
     const float t_max = 1e-5f;
 
-    uint32_t cast_mask = 1u; // bit 0 = ray 0 always cast
+    uint32_t cast_mask = 1u;
     for (uint32_t r = 1u; r < 5u; ++r) {
         const float ox = s_rays[r][0], oy = s_rays[r][1], oz = s_rays[r][2];
         bool covered = false;
@@ -378,13 +287,11 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         if (!covered) cast_mask |= (1u << r);
     }
 
-    // Step 2: Parallel LIFO DFS Hardware BVH8 Traversal (bounded O(depth*batch) stack ->
-    // zero frontier overflow even at R=1.00 across 163,840 pages / 655K tokens!).
-    for (uint32_t r = 0u; r < 5u && n_indexed_pages > 0u && bvh != nullptr && leaf_to_page != nullptr; ++r) {
+    for (uint32_t r = 0u; r < 5u; ++r) {
         if (((cast_mask >> r) & 1u) == 0u) continue;
         const f32x3 orig = {s_rays[r][0], s_rays[r][1], s_rays[r][2]};
         if (tid == 0u) {
-            u_lds.bvh.stack[0] = 5u;
+            s_stack[0] = 5u;
             s_top = 1u;
         }
         __syncthreads();
@@ -392,10 +299,10 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         while (true) {
             const uint32_t top = s_top;
             if (top == 0u) break;
-            const uint32_t batch = (top < 256u) ? top : 256u;
+            const uint32_t batch = (top < kRtQsaDfsBatch) ? top : kRtQsaDfsBatch;
             const uint32_t base = top - batch;
             const uint32_t my_node = (tid < batch)
-                ? u_lds.bvh.stack[base + tid]
+                ? s_stack[base + tid]
                 : 0xFFFFFFFFu;
             __syncthreads();
             if (tid == 0u) s_top = base;
@@ -421,7 +328,7 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
                         if (leaf_idx < n_indexed_pages) {
                             const uint32_t page_id = leaf_to_page[leaf_idx];
                             if (page_id < n_complete) {
-                                atomicOr(&s_seen[page_id >> 5], 1u << (page_id & 31u));
+                                atomicOr(&s_seen_dst[page_id >> 5], 1u << (page_id & 31u));
                             }
                         }
                     }
@@ -430,7 +337,7 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
                     const uint32_t pos_s = atomicAdd(&s_top, n_int);
                     for (uint32_t k = 0u; k < n_int; ++k) {
                         if (pos_s + k < kRtQsaStackCap) {
-                            u_lds.bvh.stack[pos_s + k] = int_nodes[k];
+                            s_stack[pos_s + k] = int_nodes[k];
                         }
                     }
                 }
@@ -442,8 +349,143 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
             __syncthreads();
         }
     }
+}
 
-    // Step 3: Count exact total deduplicated causal candidates across `s_seen`.
+} // namespace
+
+// Grid: (tok_per_seq, C, 1), Block: 256 (16 half-waves of 16 lanes).
+// Optional 6-D dual-orthogonal mode: pass non-null `bvh_b`, `leaf_to_page_b`, `proj3_b_f32`
+// (orthogonal PCA dims 3..5) to intersect `Tree A ∩ Tree B` with zero extra LDS bytes.
+extern "C" __global__ __launch_bounds__(256, 1)
+void ferrite_rt_qsa_bvh8_select_top512_v1(
+    const Gfx12BoxNode* __restrict__ bvh,         // [n_nodes_a] 128B GFX12 BVH8 tree A (PCA 0..2)
+    const uint32_t* __restrict__ leaf_to_page,    // [n_indexed_pages] leaf_idx -> logical page (A)
+    const float* __restrict__ proj3_f32,          // [3, 128] unit-sphere 3D subspace basis (A)
+    const uint16_t* __restrict__ q_bf16,          // [C * tok_per_seq, 4, 128]
+    const uint16_t* __restrict__ blk_k_bf16,      // [pool_pages, 128]
+    const uint32_t* __restrict__ positions,       // [C * tok_per_seq]
+    const uint32_t* __restrict__ page_table,      // optional [carved_ns, pt_stride]
+    const StepControlSlot* __restrict__ ctrl,     // optional slot map in ctrl->flags
+    int32_t* __restrict__ selected_pages,         // [C * tok_per_seq, 512]
+    uint32_t* __restrict__ num_sel_pages,         // [C * tok_per_seq]
+    uint32_t* __restrict__ debug_cand_counts,     // optional [C * tok_per_seq]
+    uint32_t pt_stride,
+    uint32_t n_indexed_pages,
+    uint32_t tok_per_seq,
+    const Gfx12BoxNode* __restrict__ bvh_b,       // optional [n_nodes_b] tree B (PCA 3..5)
+    const uint32_t* __restrict__ leaf_to_page_b,  // optional [n_indexed_pages] (B)
+    const float* __restrict__ proj3_b_f32         // optional [3, 128] subspace basis (B)
+) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t hw_id = tid >> 4;
+    const uint32_t h_lane = tid & 15u;
+    const uint32_t batch_idx = __builtin_amdgcn_readfirstlane(ferrite_block_y());
+    const uint32_t tok_local = blockIdx.x;
+    if (tok_per_seq == 0u || tok_local >= tok_per_seq
+        || q_bf16 == nullptr || blk_k_bf16 == nullptr || positions == nullptr
+        || selected_pages == nullptr || num_sel_pages == nullptr) {
+        return;
+    }
+
+    const uint64_t tok = static_cast<uint64_t>(batch_idx) * tok_per_seq + tok_local;
+    const uint32_t pos = __builtin_amdgcn_readfirstlane(positions[tok]);
+    const uint32_t total_pages = (pos >> 2) + 1u;
+    const uint32_t n_complete_raw = (pos + 1u) >> 2;
+    const uint32_t n_complete = (n_complete_raw < kRtQsaMaxPagesMask)
+        ? n_complete_raw
+        : kRtQsaMaxPagesMask;
+    int32_t* dst = selected_pages + tok * kRtQsaBudget;
+
+    if (total_pages <= kRtQsaBudget) {
+        for (uint32_t p = tid; p < total_pages; p += 256u) {
+            dst[p] = static_cast<int32_t>(p);
+        }
+        if (tid == 0u) {
+            num_sel_pages[tok] = total_pages;
+            if (debug_cand_counts != nullptr) debug_cand_counts[tok] = n_complete;
+        }
+        return;
+    }
+
+    const bool has_tail = ((pos & 3u) != 3u);
+    const uint32_t keep = has_tail ? (kRtQsaBudget - 1u) : kRtQsaBudget;
+    const uint32_t slot = (page_table != nullptr && ctrl != nullptr)
+        ? __builtin_amdgcn_readfirstlane(ferrite_ctrl_slot_id(ctrl, batch_idx))
+        : batch_idx;
+    const uint32_t* __restrict__ pt = (page_table != nullptr)
+        ? (page_table + static_cast<uint64_t>(slot) * pt_stride)
+        : nullptr;
+
+    // Phase-reused static LDS (~62.6 KiB <= 64 KiB CU limit, 0 spills, ZERO truncation).
+    // `u_lds.bvh` (28 KiB) aliases `u_lds.sel` (40 KiB) across strict phase barriers.
+    __shared__ alignas(16) uint4 s_q[4][16];      //  1 KiB: 4 heads x 128 BF16
+    __shared__ float    s_rays[5][3];             // ray 0 = merged q_sum; rays 1..4 = per-head
+    __shared__ uint32_t s_seen[kRtQsaSeenWords];  // 20 KiB: persistent deduplicated hit bitmap
+    __shared__ uint32_t s_ws[16];
+    __shared__ uint32_t s_top;
+    __shared__ uint32_t s_need;
+    __shared__ uint32_t s_digit;
+    __shared__ union {
+        struct {
+            uint32_t stack[kRtQsaStackCap];       //  8 KiB LIFO DFS stack
+            uint32_t seen_b[kRtQsaSeenWords];     // 20 KiB Tree-B bitmap (6-D intersection!)
+        } bvh;
+        struct {
+            uint32_t cands[kRtQsaChunkCap];       // 14 KiB (0..n_carry + new chunk <= 3584)
+            uint32_t keys[kRtQsaChunkCap];        // 14 KiB
+            uint32_t hist[2048];                  //  8 KiB
+            uint32_t top_cands[kRtQsaBudget];     //  2 KiB
+            uint32_t top_keys[kRtQsaBudget];      //  2 KiB
+        } sel;
+    } u_lds;
+
+    if (tid < 64u) {
+        const uint32_t h = tid >> 4;
+        const uint32_t c = tid & 15u;
+        s_q[h][c] = *reinterpret_cast<const uint4*>(
+            q_bf16 + tok * 512u + h * 128u + c * 8u);
+    }
+    const uint32_t n_words = (n_complete + 31u) >> 5;
+    for (uint32_t w = tid; w < n_words; w += 256u) {
+        s_seen[w] = 0u;
+    }
+    __syncthreads();
+
+    // Step 2A: Traverse primary 3-D Hardware BVH8 (PCA dims 0..2) into `s_seen`.
+    rt_qsa_project_and_traverse_tree(
+        tid, hw_id, h_lane, s_q, bvh, leaf_to_page, proj3_f32,
+        n_indexed_pages, n_complete, s_rays, u_lds.bvh.stack, s_top, s_seen);
+
+    // Step 2B (optional 6-D Dual-Orthogonal Mode): traverse orthogonal Tree B (PCA dims 3..5)
+    // into `u_lds.bvh.seen_b` and intersect `s_seen &= seen_b` before adding sinks/local window.
+    if (bvh_b != nullptr && leaf_to_page_b != nullptr && proj3_b_f32 != nullptr && n_indexed_pages > 0u) {
+        for (uint32_t w = tid; w < n_words; w += 256u) {
+            u_lds.bvh.seen_b[w] = 0u;
+        }
+        __syncthreads();
+        rt_qsa_project_and_traverse_tree(
+            tid, hw_id, h_lane, s_q, bvh_b, leaf_to_page_b, proj3_b_f32,
+            n_indexed_pages, n_complete, s_rays, u_lds.bvh.stack, s_top, u_lds.bvh.seen_b);
+        for (uint32_t w = tid; w < n_words; w += 256u) {
+            s_seen[w] &= u_lds.bvh.seen_b[w];
+        }
+        __syncthreads();
+    }
+
+    // Always retain attention sinks (0..16) and local sliding window (64 pages).
+    if (tid < kRtQsaSinkPages && tid < n_complete) {
+        atomicOr(&s_seen[tid >> 5], 1u << (tid & 31u));
+    }
+    if (tid < kRtQsaLocalWindow) {
+        const uint32_t loc_base = (n_complete > kRtQsaLocalWindow) ? (n_complete - kRtQsaLocalWindow) : 0u;
+        const uint32_t p = loc_base + tid;
+        if (p < n_complete) {
+            atomicOr(&s_seen[p >> 5], 1u << (p & 31u));
+        }
+    }
+    __syncthreads();
+
+    // Step 3: Exact deduplicated hit count across `s_seen`.
     const uint32_t wpt = (n_words + 255u) >> 8;
     const uint32_t w_lo = tid * wpt;
     const uint32_t w_hi = min(w_lo + wpt, n_words);
@@ -457,7 +499,6 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         debug_cand_counts[tok] = tot_cand;
     }
 
-    // Fast path: if all BVH hits already fit within `keep`, emit directly in ascending order.
     if (tot_cand <= keep) {
         for (uint32_t w = w_lo; w < w_hi; ++w) {
             uint32_t mask = s_seen[w];
@@ -478,9 +519,8 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         return;
     }
 
-    // Steps 4 & 5: Streaming Chunked 16-Halfwave BF16 ReLU-Sum Scoring + Exact
-    // 3-Pass In-LDS Radix Top-`keep` Merge (ZERO candidate truncation at any `R`
-    // and any context up to 655K tokens, preserving strictly ascending page order!).
+    // Steps 4 & 5: Unified single-body scoring + 3-pass in-LDS radix Top-`keep`
+    // (one code body keeps VGPRs low; 256-word zero-superblock skip accelerates 640K).
     const uint4 q0_u4 = s_q[0][h_lane];
     const uint4 q1_u4 = s_q[1][h_lane];
     const uint4 q2_u4 = s_q[2][h_lane];
@@ -523,24 +563,97 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
             blk_k_bf16 + static_cast<uint64_t>(phys_blk) * kRtQsaHeadDim + h_lane * 8u);
     };
 
-    auto score_range = [&](uint32_t ci_start, uint32_t ci_end) {
-        uint32_t ci = ci_start + hw_id;
-        for (; ci + 16u < ci_end; ci += 32u) {
-            bool v0 = true, v1 = true;
-            const uint4 kv0 = fetch_k(ci, v0);
-            const uint4 kv1 = fetch_k(ci + 16u, v1);
-            score_one(ci, kv0, v0);
-            score_one(ci + 16u, kv1, v1);
-        }
-        if (ci < ci_end) {
-            bool v0 = true;
-            const uint4 kv0 = fetch_k(ci, v0);
-            score_one(ci, kv0, v0);
+    uint32_t n_carry = 0u;
+    uint32_t n_buf = 0u;
+    uint32_t w_base = 0u;
+    if (tot_cand <= kRtQsaChunkCap) {
+        uint32_t c_pos = fast_out_pos;
+        for (uint32_t w = w_lo; w < w_hi; ++w) {
+            uint32_t mask = s_seen[w];
+            while (mask != 0u) {
+                const uint32_t bit = static_cast<uint32_t>(__ffs(mask) - 1);
+                mask &= (mask - 1u);
+                u_lds.sel.cands[c_pos++] = (w << 5) | bit;
+            }
         }
         __syncthreads();
-    };
+        n_buf = tot_cand;
+        w_base = n_words;
+    }
 
-    auto radix_select_top_keep = [&](uint32_t n_cand, bool write_to_dst) -> uint32_t {
+    uint32_t final_out_n = 0u;
+    while (true) {
+        while (w_base < n_words) {
+            // Skip 256-word (8,192-page) empty swaths in one block scan.
+            if ((w_base & 255u) == 0u && (w_base + 256u) <= n_words) {
+                uint32_t sb_nz = 0u;
+                rt_qsa_block_excl_scan_256((s_seen[w_base + tid] != 0u) ? 1u : 0u, s_ws, sb_nz);
+                if (sb_nz == 0u) {
+                    w_base += 256u;
+                    continue;
+                }
+            }
+            const uint32_t w_end = min(w_base + kRtQsaWordChunk, n_words);
+            const uint32_t w_cnt = w_end - w_base;
+            const uint32_t w_word = (tid < w_cnt) ? s_seen[w_base + tid] : 0u;
+            uint32_t chunk_new = 0u;
+            uint32_t c_pos = rt_qsa_block_excl_scan_256(__popc(w_word), s_ws, chunk_new);
+            if (chunk_new == 0u) {
+                w_base = w_end;
+                continue;
+            }
+            if (n_buf + chunk_new > kRtQsaChunkCap) {
+                break;
+            }
+            if (tid < w_cnt) {
+                uint32_t mask = w_word;
+                const uint32_t page_base = (w_base + tid) << 5;
+                while (mask != 0u) {
+                    const uint32_t bit = static_cast<uint32_t>(__ffs(mask) - 1);
+                    mask &= (mask - 1u);
+                    u_lds.sel.cands[n_buf + c_pos] = page_base | bit;
+                    ++c_pos;
+                }
+            }
+            __syncthreads();
+            n_buf += chunk_new;
+            w_base = w_end;
+        }
+
+        const bool is_final = (w_base >= n_words);
+
+        // Score ONLY newly added candidates `[n_carry .. n_buf)`.
+        if (n_buf > n_carry) {
+            uint32_t ci = n_carry + hw_id;
+            for (; ci + 16u < n_buf; ci += 32u) {
+                bool v0 = true, v1 = true;
+                const uint4 kv0 = fetch_k(ci, v0);
+                const uint4 kv1 = fetch_k(ci + 16u, v1);
+                score_one(ci, kv0, v0);
+                score_one(ci + 16u, kv1, v1);
+            }
+            if (ci < n_buf) {
+                bool v0 = true;
+                const uint4 kv0 = fetch_k(ci, v0);
+                score_one(ci, kv0, v0);
+            }
+            __syncthreads();
+        }
+
+        if (n_buf <= keep) {
+            if (is_final) {
+                for (uint32_t i = tid; i < n_buf; i += 256u) {
+                    dst[i] = static_cast<int32_t>(u_lds.sel.cands[i]);
+                }
+                __syncthreads();
+                final_out_n = n_buf;
+                break;
+            }
+            n_carry = n_buf;
+            continue;
+        }
+
+        // Exact 3-pass (11/10/10-bit) in-LDS radix Top-`keep` selection over `0..n_buf`.
         #pragma unroll
         for (uint32_t k = 0u; k < 8u; ++k) {
             u_lds.sel.hist[tid + k * 256u] = 0u;
@@ -548,7 +661,7 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         if (tid == 0u) s_need = keep;
         __syncthreads();
 
-        for (uint32_t i = tid; i < n_cand; i += 256u) {
+        for (uint32_t i = tid; i < n_buf; i += 256u) {
             atomicAdd(&u_lds.sel.hist[u_lds.sel.keys[i] >> 20], 1u);
         }
         __syncthreads();
@@ -561,7 +674,7 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         }
         __syncthreads();
 
-        for (uint32_t i = tid; i < n_cand; i += 256u) {
+        for (uint32_t i = tid; i < n_buf; i += 256u) {
             const uint32_t key = u_lds.sel.keys[i];
             if ((key >> 20) == d1) {
                 atomicAdd(&u_lds.sel.hist[(key >> 10) & 1023u], 1u);
@@ -578,7 +691,7 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
         }
         __syncthreads();
 
-        for (uint32_t i = tid; i < n_cand; i += 256u) {
+        for (uint32_t i = tid; i < n_buf; i += 256u) {
             const uint32_t key = u_lds.sel.keys[i];
             if ((key >> 10) == pfx12) {
                 atomicAdd(&u_lds.sel.hist[key & 1023u], 1u);
@@ -591,9 +704,9 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
 
         uint32_t out_base = 0u;
         uint32_t eq_emitted = 0u;
-        for (uint32_t base = 0u; base < n_cand; base += 256u) {
+        for (uint32_t base = 0u; base < n_buf; base += 256u) {
             const uint32_t idx = base + tid;
-            const bool in_b = (idx < n_cand);
+            const bool in_b = (idx < n_buf);
             const uint32_t key = in_b ? u_lds.sel.keys[idx] : 0u;
             const bool is_gt = in_b && (key > thresh);
             const bool is_eq = in_b && (key == thresh);
@@ -605,7 +718,7 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
             uint32_t take_chunk = 0u;
             const uint32_t out_rank = rt_qsa_block_excl_scan_256(take ? 1u : 0u, s_ws, take_chunk);
             if (take && (out_base + out_rank < keep)) {
-                if (write_to_dst) {
+                if (is_final) {
                     dst[out_base + out_rank] = static_cast<int32_t>(u_lds.sel.cands[idx]);
                 } else {
                     u_lds.sel.top_cands[out_base + out_rank] = u_lds.sel.cands[idx];
@@ -616,83 +729,23 @@ void ferrite_rt_qsa_bvh8_select_top512_v1(
             eq_emitted += eq_chunk;
         }
         __syncthreads();
-        return (out_base < keep) ? out_base : keep;
-    };
 
-    uint32_t n_carry = 0u;
-    uint32_t n_buf = 0u;
-    if (tot_cand <= kRtQsaChunkCap) {
-        // Fast single-pass extraction: fits in 2048-entry LDS buffer with 1 score + 1 radix pass!
-        uint32_t c_pos = fast_out_pos;
-        for (uint32_t w = w_lo; w < w_hi; ++w) {
-            uint32_t mask = s_seen[w];
-            while (mask != 0u) {
-                const uint32_t bit = static_cast<uint32_t>(__ffs(mask) - 1);
-                mask &= (mask - 1u);
-                u_lds.sel.cands[c_pos++] = (w << 5) | bit;
-            }
+        const uint32_t kept = (out_base < keep) ? out_base : keep;
+        if (is_final) {
+            final_out_n = kept;
+            break;
+        }
+        for (uint32_t i = tid; i < kept; i += 256u) {
+            u_lds.sel.cands[i] = u_lds.sel.top_cands[i];
+            u_lds.sel.keys[i] = u_lds.sel.top_keys[i];
         }
         __syncthreads();
-        n_buf = tot_cand;
-    } else {
-        // Buffered streaming path (`tot_cand > 2048`, up to 163,840 pages):
-        // accumulates across 48-word slices and ONLY runs score + radix when the 2048 buffer fills!
-        for (uint32_t w_base = 0u; w_base < n_words; w_base += kRtQsaWordChunk) {
-            const uint32_t w_end = min(w_base + kRtQsaWordChunk, n_words);
-            const uint32_t w_cnt = w_end - w_base; // <= 48 words -> <= 1536 set bits
-            const uint32_t w_word = (tid < w_cnt) ? s_seen[w_base + tid] : 0u;
-            const uint32_t my_cnt = __popc(w_word);
-            uint32_t chunk_new = 0u;
-            uint32_t c_pos = rt_qsa_block_excl_scan_256(my_cnt, s_ws, chunk_new);
-            if (chunk_new == 0u) {
-                continue;
-            }
-            if (n_buf + chunk_new > kRtQsaChunkCap) {
-                if (n_buf > n_carry) {
-                    score_range(n_carry, n_buf);
-                }
-                if (n_buf > keep) {
-                    const uint32_t kept = radix_select_top_keep(n_buf, false);
-                    for (uint32_t i = tid; i < kept; i += 256u) {
-                        u_lds.sel.cands[i] = u_lds.sel.top_cands[i];
-                        u_lds.sel.keys[i] = u_lds.sel.top_keys[i];
-                    }
-                    __syncthreads();
-                    n_carry = kept;
-                    n_buf = kept;
-                } else {
-                    n_carry = n_buf;
-                }
-            }
-            if (tid < w_cnt) {
-                uint32_t mask = w_word;
-                const uint32_t page_base = (w_base + tid) << 5;
-                while (mask != 0u) {
-                    const uint32_t bit = static_cast<uint32_t>(__ffs(mask) - 1);
-                    mask &= (mask - 1u);
-                    u_lds.sel.cands[n_buf + c_pos] = page_base | bit;
-                    ++c_pos;
-                }
-            }
-            __syncthreads();
-            n_buf += chunk_new;
-        }
+        n_carry = kept;
+        n_buf = kept;
     }
 
-    if (n_buf > n_carry) {
-        score_range(n_carry, n_buf);
-    }
-    uint32_t out_n = 0u;
-    if (n_buf <= keep) {
-        for (uint32_t i = tid; i < n_buf; i += 256u) {
-            dst[i] = static_cast<int32_t>(u_lds.sel.cands[i]);
-        }
-        __syncthreads();
-        out_n = n_buf;
-    } else {
-        out_n = radix_select_top_keep(n_buf, true);
-    }
     if (tid == 0u) {
+        uint32_t out_n = final_out_n;
         if (has_tail && out_n < kRtQsaBudget) {
             dst[out_n++] = static_cast<int32_t>(pos >> 2);
         }

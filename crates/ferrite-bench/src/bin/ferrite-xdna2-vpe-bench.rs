@@ -1,10 +1,10 @@
 //! Live Module #5 BEFORE-vs-AFTER Benchmark & Zero-Copy Verification Gate:
-//!   - Part A: Direct `/dev/accel/accel0` (`amdxdna 0.10.0`) XDNA 2 AIE2P Telemetry +
-//!             3-Way Zero-Copy `PRIME DMA-BUF` Fabric (`XDNA 2 <-> 8060S <-> R9700`) +
-//!             16 MiB Handoff BEFORE (staging copy) vs AFTER (`SYNC_BO`, 0 B copied).
-//!   - Part B: Live `VPE 6.1` (`ring vpe`) Hardware 4K NV12 ROI -> `768x768` RGBA
-//!             Vision Front-End + Zero-Copy `DRM_PRIME_2` Export Directly Into
-//!             `XDNA 2` NPU AND `R9700` GPUVM (with `0.0%` 8060S shader steal!).
+//! - Part A: Direct `/dev/accel/accel0` (`amdxdna 0.10.0`) XDNA 2 AIE2P Telemetry +
+//!   3-Way Zero-Copy `PRIME DMA-BUF` Fabric (`XDNA 2 <-> 8060S <-> R9700`) +
+//!   16 MiB Handoff BEFORE (staging copy) vs AFTER (`SYNC_BO`, 0 B copied).
+//! - Part B: Live `VPE 6.1` (`ring vpe`) Hardware 4K NV12 ROI -> `768x768` RGBA
+//!   Vision Front-End + Zero-Copy `DRM_PRIME_2` Export Directly Into
+//!   `XDNA 2` NPU AND `R9700` GPUVM (with `0.0%` 8060S shader steal!).
 
 use std::process::ExitCode;
 use std::time::Instant;
@@ -29,6 +29,7 @@ fn process_cpu_ms() -> f64 {
     (ts.tv_sec as f64) * 1e3 + (ts.tv_nsec as f64) * 1e-6
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cpu_crop_scale_nv12_to_rgba(
     y_plane: &[u8],
     uv_plane: &[u8],
@@ -123,9 +124,10 @@ fn run() -> Result<(), String> {
             .map_err(|e| format!("alloc_shmem_bo: {e}"))?;
         {
             let slice = bo.as_mut_slice();
-            for (i, ch) in slice.chunks_exact_mut(4).enumerate() {
+            let (chunks, _) = slice.as_chunks_mut::<4>();
+            for (i, ch) in chunks.iter_mut().enumerate() {
                 let v = (i as u32).wrapping_mul(2654435761) ^ 0xA1E2_BEEF;
-                ch.copy_from_slice(&v.to_le_bytes());
+                *ch = v.to_le_bytes();
             }
         }
         let dmabuf = xdna

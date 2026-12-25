@@ -58,6 +58,7 @@ fn read_gfx1201_free_vram_bytes() -> Option<u64> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_gpu_expert(
     stream: &HipStreamGuard,
     k_gu: &HipFunction,
@@ -104,6 +105,7 @@ fn launch_gpu_expert(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_ship_dim(
     stream: &HipStreamGuard,
     k_ship: &HipFunction,
@@ -137,6 +139,7 @@ fn launch_ship(
     launch_ship_dim(stream, k_ship, d_x_i8, mb_addr, seq, expert_idx, mode, HYBRID_MOE_H as u32)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_wait_fold_dim(
     stream: &HipStreamGuard,
     k_wait: &HipFunction,
@@ -211,11 +214,12 @@ fn run() -> Result<(), String> {
     // Allocate 288 MiB cold expert pool in host LPDDR5X (zero GPU VRAM!)
     let mut cold_pool = vec![0u8; N_COLD_EXPERTS * HYBRID_EXPERT_BYTES];
     let mut rng = 0x2026_1225_0003_C01Du64;
-    for chunk in cold_pool.chunks_exact_mut(8) {
+    let (chunks, _) = cold_pool.as_chunks_mut::<8>();
+    for chunk in chunks {
         rng ^= rng << 13;
         rng ^= rng >> 7;
         rng ^= rng << 17;
-        chunk.copy_from_slice(&rng.to_le_bytes());
+        *chunk = rng.to_le_bytes();
     }
 
     // Allocate pinned 12 MiB staging buffer for realistic PCIe 4.0 x4 BEFORE transfer
@@ -480,7 +484,7 @@ fn run() -> Result<(), String> {
 
     println!("\n=== Live R9700 <-> Zen 5 Hybrid MoE BEFORE vs AFTER (12 MiB Cold Expert, 614x Less PCIe) ===");
     println!("  Pure Cold LPDDR5X (288 MiB pool) : BEFORE {before_cold_us:7.1} us -> AFTER {after_cold_us:6.1} us ({:.2}x FASTER, last_cpu={last_cpu_us:.1} us)", before_cold_us / after_cold_us);
-    println!("  Warm CCD0 L3-Tier (12 MiB expert): BEFORE {before_cold_us:7.1} us -> AFTER {after_warm_us:6.1} us ({:.2}x FASTER)", before_cold_us / after_warm_us);
+    println!("  Warm Dual-CCD 64MiB L3 (12 MiB)  : BEFORE {before_cold_us:7.1} us -> AFTER {after_warm_us:6.1} us ({:.2}x FASTER)", before_cold_us / after_warm_us);
     println!("  4 Hot GDDR6 Alone (R9700 floor)  : {hot4_only_us:7.1} us");
     println!("  Concurrent Hybrid (4 Hot || Cold): BEFORE {before_hybrid_us:7.1} us -> AFTER {after_hybrid_us:6.1} us ({:.2}x FASTER, 100% GPU overlap!)", before_hybrid_us / after_hybrid_us);
     println!("\nALL MODULE #3 GATES PASSED (ZERO-SPILL HSACO + BIT-EXACT PARITY + LIVE R9700<->ZEN5 HYBRID BENCH).");

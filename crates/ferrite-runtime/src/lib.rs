@@ -206,7 +206,8 @@ pub use lora_safetensors::{SafetensorsFile, SafetensorsTensor, StDtype, StError}
 pub mod rt_qsa_bvh8;
 pub use rt_qsa_bvh8::{
     DEFAULT_RT_QSA_BOX_RADIUS, Gfx12BoxChild, Gfx12BoxNode, RT_QSA_BVH8_SELECT_KERNEL,
-    RtQsaBvh8Index, rt_qsa_bvh8_enabled_from_env, rt_qsa_bvh8_radius_from_env,
+    RtQsaBvh8Index, rt_qsa_bvh8_6d_enabled_from_env, rt_qsa_bvh8_enabled_from_env,
+    rt_qsa_bvh8_radius_from_env,
 };
 
 // Module #4A: Native RDNA 4 2:4 structured-sparse SWMMAC FP8 & INT4 GEMM.

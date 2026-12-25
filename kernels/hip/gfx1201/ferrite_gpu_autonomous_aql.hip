@@ -157,10 +157,15 @@ void ferrite_aql_moe_router_cpu_v1(
     uint32_t early_exit_layers
 ) {
     const uint32_t tid = __builtin_amdgcn_workitem_id_x();
-    if (num_active_experts == 0u || num_active_experts > 32u) return;
+    if (num_active_experts == 0u || num_active_experts > 32u
+        || host_plan_out == nullptr || host_meta_out == nullptr
+        || gddr_expert_out == nullptr || initial_seed_ptr == nullptr) {
+        return;
+    }
     const uint64_t prev_mix = (layer == 0u)
         ? initial_seed_ptr[0]
-        : (gddr_expert_out[(layer - 1u) * 32u + 0u] ^ gddr_expert_out[(layer - 1u) * 32u + 31u]);
+        : (gddr_expert_out[(layer - 1u) * 32u + 0u]
+            ^ gddr_expert_out[(layer - 1u) * 32u + (num_active_experts - 1u)]);
 
     if (tid == 0u) {
         host_meta_out[0] = (layer >= early_exit_layers) ? 1ULL : 0ULL;
@@ -198,7 +203,11 @@ void ferrite_aql_moe_router_autonomous_v1(
     uint32_t early_exit_layers
 ) {
     const uint32_t tid = __builtin_amdgcn_workitem_id_x();
-    if (num_active_experts == 0u || num_active_experts > 32u) return;
+    if (num_active_experts == 0u || num_active_experts > 32u
+        || write_dispatch_id_ptr == nullptr || doorbell_mmio_ptr == nullptr
+        || gddr_expert_out == nullptr || initial_seed_ptr == nullptr) {
+        return;
+    }
     if (layer >= max_layers || layer >= early_exit_layers) {
         if (tid == 0u) {
             const uint64_t slot = __scoped_atomic_load_n(
@@ -215,7 +224,8 @@ void ferrite_aql_moe_router_autonomous_v1(
     }
     const uint64_t prev_mix = (layer == 0u)
         ? initial_seed_ptr[0]
-        : (gddr_expert_out[(layer - 1u) * 32u + 0u] ^ gddr_expert_out[(layer - 1u) * 32u + 31u]);
+        : (gddr_expert_out[(layer - 1u) * 32u + 0u]
+            ^ gddr_expert_out[(layer - 1u) * 32u + (num_active_experts - 1u)]);
 
     uint64_t base_idx = 0ULL;
     if (tid == 0u) {

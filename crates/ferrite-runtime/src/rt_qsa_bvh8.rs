@@ -20,6 +20,15 @@ pub fn rt_qsa_bvh8_enabled_from_env() -> bool {
         .unwrap_or(false)
 }
 
+/// Returns `true` when `FERRITE_RT_QSA_BVH8_6D=1` is set to enable the 6-D
+/// Dual-Orthogonal Hardware BVH8 ensemble (`Tree A [PCA 0..2] ∩ Tree B [PCA 3..5]`,
+/// zero extra LDS bytes, tighter pruning on high-rank 128-D keys).
+pub fn rt_qsa_bvh8_6d_enabled_from_env() -> bool {
+    std::env::var("FERRITE_RT_QSA_BVH8_6D")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
 /// Resolve the unit-sphere box radius from `FERRITE_RT_QSA_BVH8_RADIUS`
 /// (clamped to `[0.05, 1.0]`, defaulting to `DEFAULT_RT_QSA_BOX_RADIUS` = `0.20`).
 pub fn rt_qsa_bvh8_radius_from_env() -> f32 {
@@ -173,16 +182,31 @@ impl RtQsaBvh8Index {
     /// Estimate the top-3 orthonormal principal directions of a `[n_pages, 128]`
     /// BF16 block-key table via fast strided power iteration with Gram-Schmidt.
     pub fn fit_proj3_from_bf16(blk_k_bf16: &[u16], n_pages: usize) -> [f32; 3 * 128] {
-        let mut basis = [0.0f32; 3 * 128];
+        let (p_a, _) = Self::fit_proj6_from_bf16(blk_k_bf16, n_pages);
+        p_a
+    }
+
+    /// Estimate the top-6 orthonormal principal directions of a `[n_pages, 128]`
+    /// BF16 block-key table via fast strided power iteration with Gram-Schmidt,
+    /// split into two orthogonal 3-D hardware BVH8 subspaces (`[0..3]` and `[3..6]`).
+    pub fn fit_proj6_from_bf16(
+        blk_k_bf16: &[u16],
+        n_pages: usize,
+    ) -> ([f32; 3 * 128], [f32; 3 * 128]) {
+        let mut basis = [0.0f32; 6 * 128];
         if n_pages == 0 || blk_k_bf16.len() < n_pages * 128 {
-            basis[0] = 1.0;
-            basis[129] = 1.0;
-            basis[258] = 1.0;
-            return basis;
+            for c in 0..6 {
+                basis[c * 128 + c] = 1.0;
+            }
+            let mut a = [0.0f32; 3 * 128];
+            let mut b = [0.0f32; 3 * 128];
+            a.copy_from_slice(&basis[..3 * 128]);
+            b.copy_from_slice(&basis[3 * 128..]);
+            return (a, b);
         }
         // Sample up to 4096 evenly spaced keys so fitting stays sub-millisecond.
         let stride = (n_pages / 4096).max(1);
-        for comp in 0..3 {
+        for comp in 0..6 {
             let mut v = [0.0f32; 128];
             for (d, slot) in v.iter_mut().enumerate() {
                 *slot = (((d * 37 + comp * 19 + 5) % 97) as f32) - 48.0;
@@ -203,7 +227,7 @@ impl RtQsaBvh8Index {
                     }
                     p += stride;
                 }
-                // Deflate against previous components.
+                // Deflate against all previous orthonormal components.
                 for prev in 0..comp {
                     let pb = &basis[prev * 128..(prev + 1) * 128];
                     let proj: f32 = (0..128).map(|d| next[d] * pb[d]).sum();
@@ -218,7 +242,11 @@ impl RtQsaBvh8Index {
             }
             basis[comp * 128..(comp + 1) * 128].copy_from_slice(&v);
         }
-        basis
+        let mut a = [0.0f32; 3 * 128];
+        let mut b = [0.0f32; 3 * 128];
+        a.copy_from_slice(&basis[..3 * 128]);
+        b.copy_from_slice(&basis[3 * 128..]);
+        (a, b)
     }
 
     /// Build a BFS-contiguous RDNA 4 hardware BVH8 index over `[n_pages, 128]`
@@ -527,5 +555,31 @@ mod tests {
             seen[pid as usize] = true;
         }
         assert!(seen.into_iter().all(|s| s));
+    }
+
+    #[test]
+    fn property_fit_proj6_returns_six_orthonormal_unit_vectors() {
+        let n_pages = 512usize;
+        let mut rng = 0x6D00_1225_ABCDu64;
+        let mut blk_k = vec![0u16; n_pages * 128];
+        for v in &mut blk_k {
+            rng = rng.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let f = (((rng >> 40) as f32) / ((1u64 << 24) as f32)) * 2.0 - 1.0;
+            *v = f32_to_bf16(f);
+        }
+        let (pa, pb) = RtQsaBvh8Index::fit_proj6_from_bf16(&blk_k, n_pages);
+        let mut all = [[0.0f32; 128]; 6];
+        for i in 0..3 {
+            all[i].copy_from_slice(&pa[i * 128..(i + 1) * 128]);
+            all[i + 3].copy_from_slice(&pb[i * 128..(i + 1) * 128]);
+        }
+        for i in 0..6 {
+            let n2: f32 = all[i].iter().map(|x| x * x).sum();
+            assert!((n2 - 1.0).abs() < 1e-4, "basis {i} not unit: norm2={n2}");
+            for j in (i + 1)..6 {
+                let dot: f32 = all[i].iter().zip(&all[j]).map(|(a, b)| a * b).sum();
+                assert!(dot.abs() < 1e-4, "basis {i} & {j} not orthogonal: dot={dot}");
+            }
+        }
     }
 }

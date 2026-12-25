@@ -1,56 +1,70 @@
 #include "ferrite_common.h"
 
-// Module #4A: Native RDNA 4 (gfx1201) 2:4 Structured-Sparse SWMMAC GEMM Kernels
+// Module #4A: Native RDNA 4 (gfx1201) MALL/L2-Swizzled 2:4 Structured-Sparse SWMMAC GEMM
 // for Hyper-Tree 16..128-Token Verification and Wide Prefill Projections.
 //
-// Two zero-spill, zero-LDS, 100%-coalesced fragment-order kernels drop-in compatible
-// with `ferrite_wmma_fp8_gemm_64cu`'s `[n_dim, T_pad]` feature-major f32 output and
-// per-128-K group activation scaling:
+// Four zero-spill, zero-LDS, 100%-coalesced fragment-order kernels:
+//   - Block = 128 threads (4 Wave32 warps), <= 94 VGPRs (full RDNA 4 wave occupancy).
+//   - Each wave computes 2 feature tiles (32 output rows) x 16 tokens for 2x X reuse.
+//   - MALL/L2 Weight-Stationary Workgroup Swizzle: consecutive workgroups process all
+//     `t_tiles` of the SAME feature-tile pair (`tt = lin % t_tiles, ft_wg = lin / t_tiles`)
+//     so compressed weights load once from GDDR6 and hit R9700's 64 MiB MALL/L2 across T!
+//   - Grid = (ceil(n_dim / 128), ceil(n_tokens / 16), 1).
 //
-// 1. `ferrite_swmmac_24_fp8_gemm_64cu`:
-//    - Uses `__builtin_amdgcn_swmmac_f32_16x16x32_fp8_fp8_w32` (630 TFLOPS peak class,
-//      2x the K-depth and 2x the compute rate of dense 16x16x16 FP8 WMMA).
-//    - Weight VRAM: `w_comp [n_tiles, k/32, 256 B]` + `w_idx [n_tiles, k/32, 64 B]`
-//      = 320 B per 16x32 tile (1.60x smaller than dense FP8, 3.20x smaller than BF16).
-//    - Only 4 SWMMAC steps per 128-K scale group (vs 8 dense WMMA steps) and 0 LDS barriers.
+// 1. `ferrite_swmmac_24_fp8_gemm_64cu`:      feature-major `[n_dim, T_pad]` f32, E4M3 act.
+// 2. `ferrite_swmmac_24_iu4_gemm_64cu`:      feature-major `[n_dim, T_pad]` f32, packed i4 act.
+// 3. `ferrite_swmmac_24_fp8_gemm_bf16_64cu`: row-major `[T, n_dim]` BF16, exact-trunk `int8_t` act.
+// 4. `ferrite_swmmac_24_iu4_gemm_bf16_64cu`: row-major `[T, n_dim]` BF16, exact-trunk `int8_t` act.
 //
-// 2. `ferrite_swmmac_24_iu4_gemm_64cu`:
-//    - Uses `__builtin_amdgcn_swmmac_i32_16x16x64_iu4_w32` (1,220 TOPS peak class,
-//      4x the K-depth and 4x the compute rate of dense 16x16x16 FP8 WMMA).
-//    - Weight VRAM: `w_comp [n_tiles, k/64, 256 B]` + `w_idx [n_tiles, k/64, 128 B]`
-//      = 384 B per 16x64 tile (2.67x smaller than dense FP8, 5.33x smaller than BF16).
-//    - Only 2 SWMMAC steps per 128-K scale group and 0 LDS barriers.
-//
-// Verified gfx1201 SWMMAC lane map (r = lane & 15, half = lane >> 4):
-//   - A (compressed weights, 2 VGPRs / 8 B per lane): row `r`, K-half `half`.
-//   - B (dense activations, 4 VGPRs / 16 B per lane): token `r`, K-half `half`.
-//   - idx (2:4 metadata): row `r`, K-half `half` (16-bit duplicated to u32 for FP8;
-//     full 32-bit for INT4 covering 16 x 2-bit indices across K-half = 32).
-//   - C/D (8 VGPRs per lane): slot `j` (0..7) = D[feature = ft*16 + half*8 + j, token = tt*16 + r].
-//
-// Grid layout:
-//   - Block = 128 threads (4 Wave32 warps).
-//   - Each wave computes 2 feature tiles (32 output rows) x 16 tokens for 2x X register reuse.
-//   - Each workgroup owns 8 feature tiles (128 output rows) x 16 tokens ->
-//     grid = (ceil(n_dim / 128), ceil(n_tokens / 16), 1).
-//
-// Zero-spill compliance (ADR 0003): no stack arrays, strictly named ext_vector_type
-// registers, 0 B LDS, 0 B private segment.
+// Zero-spill compliance (ADR 0003): 0 B private segment, 0 B LDS, 0 spills.
 
 typedef int   ferrite_sw_a2v  __attribute__((ext_vector_type(2)));
 typedef int   ferrite_sw_b4v  __attribute__((ext_vector_type(4)));
 typedef float ferrite_sw_f8v  __attribute__((ext_vector_type(8)));
 typedef int   ferrite_sw_i8v  __attribute__((ext_vector_type(8)));
 
-// ---- 1. 2:4 Structured-Sparse FP8 SWMMAC Projection (K=32/step, 128-K group scale) --------
-//
-// Fragment-order planes:
-//   w_comp   [n_tiles, k_steps_32, 32, 8 B]  (256 B per tile-step; lane l loads 8 B at offset l*8)
-//   w_idx    [n_tiles, k_steps_32, 32] u16   (64 B per tile-step; lane l loads u16 at offset l)
-//   x_fp8    [T, k_dim] u8                   (dense OCP E4M3 activations, row-major)
-//   x_scales [T, k_dim / 128] f32            (per-128-K activation group scales)
-//   w_scales [n_tiles] f32                   (per-16-row feature-tile weight scales)
-//   out      [n_dim, T_pad] f32              (feature-major, identical to ferrite_wmma_fp8_gemm_64cu)
+__device__ __forceinline__ uint4 pack_f8v_to_bf16x8(ferrite_sw_f8v v) {
+    uint4 p;
+    p.x = static_cast<uint32_t>(ferrite_f32_to_bf16(v[0]))
+        | (static_cast<uint32_t>(ferrite_f32_to_bf16(v[1])) << 16);
+    p.y = static_cast<uint32_t>(ferrite_f32_to_bf16(v[2]))
+        | (static_cast<uint32_t>(ferrite_f32_to_bf16(v[3])) << 16);
+    p.z = static_cast<uint32_t>(ferrite_f32_to_bf16(v[4]))
+        | (static_cast<uint32_t>(ferrite_f32_to_bf16(v[5])) << 16);
+    p.w = static_cast<uint32_t>(ferrite_f32_to_bf16(v[6]))
+        | (static_cast<uint32_t>(ferrite_f32_to_bf16(v[7])) << 16);
+    return p;
+}
+
+__device__ __forceinline__ int ferrite_pack_i8x4_to_e4m3x4(uint32_t w) {
+    const float v0 = static_cast<float>(static_cast<int8_t>(w & 0xFFu));
+    const float v1 = static_cast<float>(static_cast<int8_t>((w >> 8) & 0xFFu));
+    const float v2 = static_cast<float>(static_cast<int8_t>((w >> 16) & 0xFFu));
+    const float v3 = static_cast<float>(static_cast<int8_t>((w >> 24) & 0xFFu));
+    const uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(v0, v1, 0u, false) & 0xFFFFu;
+    const uint32_t hi = __builtin_amdgcn_cvt_pk_fp8_f32(v2, v3, 0u, false) & 0xFFFFu;
+    return static_cast<int>(lo | (hi << 16));
+}
+
+__device__ __forceinline__ uint32_t ferrite_quant_i8_to_i4_nibble(int8_t v) {
+    const float scaled = static_cast<float>(v) * (7.0f / 127.0f);
+    const int q = max(-7, min(7, static_cast<int>(rintf(scaled))));
+    return static_cast<uint32_t>(q) & 0xFu;
+}
+
+__device__ __forceinline__ int ferrite_pack_i8x8_to_i4x8(uint32_t w0, uint32_t w1) {
+    uint32_t p = ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>(w0 & 0xFFu));
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w0 >> 8) & 0xFFu)) << 4;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w0 >> 16) & 0xFFu)) << 8;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w0 >> 24) & 0xFFu)) << 12;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>(w1 & 0xFFu)) << 16;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w1 >> 8) & 0xFFu)) << 20;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w1 >> 16) & 0xFFu)) << 24;
+    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w1 >> 24) & 0xFFu)) << 28;
+    return static_cast<int>(p);
+}
+
+// ---- 1. MALL-Swizzled 2:4 Structured-Sparse FP8 SWMMAC Projection (feature-major f32) ----
 extern "C" __global__ __launch_bounds__(128)
 void ferrite_swmmac_24_fp8_gemm_64cu(
     const uint8_t*  __restrict__ w_comp,
@@ -64,20 +78,27 @@ void ferrite_swmmac_24_fp8_gemm_64cu(
     uint32_t n_dim
 ) {
     const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t wave = threadIdx.x >> 5;   // 0..3
-    const uint32_t r    = lane & 15u;         // token within 16-token tile
-    const uint32_t half = lane >> 4;          // 0 or 1
+    const uint32_t wave = threadIdx.x >> 5;
+    const uint32_t r    = lane & 15u;
+    const uint32_t half = lane >> 4;
 
     const uint32_t n_tiles    = n_dim >> 4;
     const uint32_t k_steps_32 = k_dim >> 5;
-    const uint32_t k_groups   = k_dim >> 7;   // k_dim / 128
+    const uint32_t k_groups   = k_dim >> 7;
     const uint32_t t_tiles    = (n_tokens + 15u) >> 4;
     const uint32_t tpad       = t_tiles * 16u;
-
-    const uint32_t ft0 = (blockIdx.x * 4u + wave) * 2u;
-    const uint32_t ft1 = ft0 + 1u;
-    const uint32_t tt  = blockIdx.y;
-    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u || ft0 >= n_tiles || tt >= t_tiles) return;
+    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u
+        || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u
+        || w_comp == nullptr || w_idx == nullptr || x_fp8 == nullptr
+        || x_scales == nullptr || w_scales == nullptr || out == nullptr) {
+        return;
+    }
+    const uint32_t lin   = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t tt    = lin % t_tiles;
+    const uint32_t ft_wg = lin / t_tiles;
+    const uint32_t ft0   = (ft_wg * 4u + wave) * 2u;
+    const uint32_t ft1   = ft0 + 1u;
+    if (ft0 >= n_tiles || tt >= t_tiles) return;
 
     const bool has_ft1 = (ft1 < n_tiles);
     const uint32_t tok = min(tt * 16u + r, n_tokens - 1u);
@@ -100,7 +121,6 @@ void ferrite_swmmac_24_fp8_gemm_64cu(
     ferrite_sw_f8v out0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     ferrite_sw_f8v out1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    // 128-K group loop: 4 SWMMAC K=32 steps per group, then 1 fused scale fold.
     for (uint32_t kg = 0; kg < k_groups; ++kg) {
         const uint32_t ks_base = kg << 2;
         ferrite_sw_f8v raw0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -144,7 +164,6 @@ void ferrite_swmmac_24_fp8_gemm_64cu(
         }
     }
 
-    // Epilogue: feature-major [n_dim, T_pad], exact match with ferrite_wmma_fp8_gemm_64cu.
     const uint32_t out_col = tt * 16u + r;
     float* ob0 = out + (static_cast<uint64_t>(ft0) * 16u + half * 8u) * tpad + out_col;
     #pragma unroll
@@ -160,15 +179,7 @@ void ferrite_swmmac_24_fp8_gemm_64cu(
     }
 }
 
-// ---- 2. 2:4 Structured-Sparse INT4 SWMMAC Projection (K=64/step, 128-K group scale) -------
-//
-// Fragment-order planes:
-//   w_comp   [n_tiles, k_steps_64, 32, 8 B]  (256 B per tile-step; 16 signed int4s per lane)
-//   w_idx    [n_tiles, k_steps_64, 32] u32   (128 B per tile-step; 16 x 2-bit indices per lane)
-//   x_i4     [T, k_dim / 2] u8               (dense packed signed int4 activations, 2 values/byte)
-//   x_scales [T, k_dim / 128] f32            (per-128-K activation group scales)
-//   w_scales [n_tiles] f32                   (per-16-row feature-tile weight scales)
-//   out      [n_dim, T_pad] f32              (feature-major, identical to ferrite_wmma_fp8_gemm_64cu)
+// ---- 2. MALL-Swizzled 2:4 Structured-Sparse INT4 SWMMAC Projection (feature-major f32) ---
 extern "C" __global__ __launch_bounds__(128)
 void ferrite_swmmac_24_iu4_gemm_64cu(
     const uint8_t*  __restrict__ w_comp,
@@ -188,15 +199,23 @@ void ferrite_swmmac_24_iu4_gemm_64cu(
 
     const uint32_t n_tiles    = n_dim >> 4;
     const uint32_t k_steps_64 = k_dim >> 6;
-    const uint32_t k_groups   = k_dim >> 7;   // k_dim / 128
-    const uint32_t x_stride   = k_dim >> 1;   // K/2 bytes per token
+    const uint32_t k_groups   = k_dim >> 7;
+    const uint32_t x_stride   = k_dim >> 1;
     const uint32_t t_tiles    = (n_tokens + 15u) >> 4;
     const uint32_t tpad       = t_tiles * 16u;
+    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u
+        || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u
+        || w_comp == nullptr || w_idx == nullptr || x_i4 == nullptr
+        || x_scales == nullptr || w_scales == nullptr || out == nullptr) {
+        return;
+    }
 
-    const uint32_t ft0 = (blockIdx.x * 4u + wave) * 2u;
-    const uint32_t ft1 = ft0 + 1u;
-    const uint32_t tt  = blockIdx.y;
-    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u || ft0 >= n_tiles || tt >= t_tiles) return;
+    const uint32_t lin   = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t tt    = lin % t_tiles;
+    const uint32_t ft_wg = lin / t_tiles;
+    const uint32_t ft0   = (ft_wg * 4u + wave) * 2u;
+    const uint32_t ft1   = ft0 + 1u;
+    if (ft0 >= n_tiles || tt >= t_tiles) return;
 
     const bool has_ft1 = (ft1 < n_tiles);
     const uint32_t tok = min(tt * 16u + r, n_tokens - 1u);
@@ -219,7 +238,6 @@ void ferrite_swmmac_24_iu4_gemm_64cu(
     ferrite_sw_f8v out0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     ferrite_sw_f8v out1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
 
-    // 128-K group loop: ONLY 2 SWMMAC K=64 steps per group, then 1 fused scale fold!
     for (uint32_t kg = 0; kg < k_groups; ++kg) {
         const uint32_t ks_base = kg << 1;
         ferrite_sw_i8v raw0 = {0, 0, 0, 0, 0, 0, 0, 0};
@@ -276,32 +294,7 @@ void ferrite_swmmac_24_iu4_gemm_64cu(
     }
 }
 
-__device__ __forceinline__ uint4 pack_f8v_to_bf16x8(ferrite_sw_f8v v) {
-    uint4 p;
-    p.x = static_cast<uint32_t>(ferrite_f32_to_bf16(v[0]))
-        | (static_cast<uint32_t>(ferrite_f32_to_bf16(v[1])) << 16);
-    p.y = static_cast<uint32_t>(ferrite_f32_to_bf16(v[2]))
-        | (static_cast<uint32_t>(ferrite_f32_to_bf16(v[3])) << 16);
-    p.z = static_cast<uint32_t>(ferrite_f32_to_bf16(v[4]))
-        | (static_cast<uint32_t>(ferrite_f32_to_bf16(v[5])) << 16);
-    p.w = static_cast<uint32_t>(ferrite_f32_to_bf16(v[6]))
-        | (static_cast<uint32_t>(ferrite_f32_to_bf16(v[7])) << 16);
-    return p;
-}
-
-__device__ __forceinline__ int ferrite_pack_i8x4_to_e4m3x4(uint32_t w) {
-    const float v0 = static_cast<float>(static_cast<int8_t>(w & 0xFFu));
-    const float v1 = static_cast<float>(static_cast<int8_t>((w >> 8) & 0xFFu));
-    const float v2 = static_cast<float>(static_cast<int8_t>((w >> 16) & 0xFFu));
-    const float v3 = static_cast<float>(static_cast<int8_t>((w >> 24) & 0xFFu));
-    const uint32_t lo = __builtin_amdgcn_cvt_pk_fp8_f32(v0, v1, 0u, false) & 0xFFFFu;
-    const uint32_t hi = __builtin_amdgcn_cvt_pk_fp8_f32(v2, v3, 0u, false) & 0xFFFFu;
-    return static_cast<int>(lo | (hi << 16));
-}
-
-// ---- 3. Row-Major BF16 `[T, n_dim]` Drop-In Exact-Trunk 2:4 Sparse FP8 SWMMAC -------------
-// Writes directly into `exact.qkv_bf16` (`[T, n_dim]` BF16, 1 coalesced 16-B store per tile)
-// with strict `out_col < n_tokens` guard for `ExactGdnInProj` (`ssm_inz`) & `ExactQsaQgProj` (`attn_qg`).
+// ---- 3. MALL-Swizzled Row-Major BF16 `[T, n_dim]` Drop-In Exact-Trunk FP8 SWMMAC ---------
 extern "C" __global__ __launch_bounds__(128)
 void ferrite_swmmac_24_fp8_gemm_bf16_64cu(
     const uint8_t*  __restrict__ w_comp,
@@ -323,11 +316,19 @@ void ferrite_swmmac_24_fp8_gemm_bf16_64cu(
     const uint32_t k_steps_32 = k_dim >> 5;
     const uint32_t k_groups   = k_dim >> 7;
     const uint32_t t_tiles    = (n_tokens + 15u) >> 4;
+    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u
+        || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u
+        || w_comp == nullptr || w_idx == nullptr || x_i8 == nullptr
+        || x_scales == nullptr || w_scales == nullptr || out_bf16 == nullptr) {
+        return;
+    }
 
-    const uint32_t ft0 = (blockIdx.x * 4u + wave) * 2u;
-    const uint32_t ft1 = ft0 + 1u;
-    const uint32_t tt  = blockIdx.y;
-    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u || ft0 >= n_tiles || tt >= t_tiles) return;
+    const uint32_t lin   = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t tt    = lin % t_tiles;
+    const uint32_t ft_wg = lin / t_tiles;
+    const uint32_t ft0   = (ft_wg * 4u + wave) * 2u;
+    const uint32_t ft1   = ft0 + 1u;
+    if (ft0 >= n_tiles || tt >= t_tiles) return;
 
     const bool has_ft1 = (ft1 < n_tiles);
     const uint32_t out_col = tt * 16u + r;
@@ -346,7 +347,7 @@ void ferrite_swmmac_24_fp8_gemm_bf16_64cu(
         : ip0;
 
     const int8_t* xp = x_i8 + static_cast<uint64_t>(tok) * k_dim + half * 16u;
-    const float* xsp  = x_scales + static_cast<uint64_t>(tok) * k_groups;
+    const float* xsp = x_scales + static_cast<uint64_t>(tok) * k_groups;
 
     ferrite_sw_f8v out0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     ferrite_sw_f8v out1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
@@ -403,25 +404,7 @@ void ferrite_swmmac_24_fp8_gemm_bf16_64cu(
     }
 }
 
-// ---- 4. Row-Major BF16 `[T, n_dim]` Drop-In Exact-Trunk 2:4 Sparse INT4 SWMMAC ------------
-__device__ __forceinline__ uint32_t ferrite_quant_i8_to_i4_nibble(int8_t v) {
-    const float scaled = static_cast<float>(v) * (7.0f / 127.0f);
-    const int q = max(-7, min(7, static_cast<int>(rintf(scaled))));
-    return static_cast<uint32_t>(q) & 0xFu;
-}
-
-__device__ __forceinline__ int ferrite_pack_i8x8_to_i4x8(uint32_t w0, uint32_t w1) {
-    uint32_t p = ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>(w0 & 0xFFu));
-    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w0 >> 8) & 0xFFu)) << 4;
-    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w0 >> 16) & 0xFFu)) << 8;
-    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w0 >> 24) & 0xFFu)) << 12;
-    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>(w1 & 0xFFu)) << 16;
-    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w1 >> 8) & 0xFFu)) << 20;
-    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w1 >> 16) & 0xFFu)) << 24;
-    p |= ferrite_quant_i8_to_i4_nibble(static_cast<int8_t>((w1 >> 24) & 0xFFu)) << 28;
-    return static_cast<int>(p);
-}
-
+// ---- 4. MALL-Swizzled Row-Major BF16 `[T, n_dim]` Drop-In Exact-Trunk INT4 SWMMAC --------
 extern "C" __global__ __launch_bounds__(128)
 void ferrite_swmmac_24_iu4_gemm_bf16_64cu(
     const uint8_t*  __restrict__ w_comp,
@@ -443,11 +426,19 @@ void ferrite_swmmac_24_iu4_gemm_bf16_64cu(
     const uint32_t k_steps_64 = k_dim >> 6;
     const uint32_t k_groups   = k_dim >> 7;
     const uint32_t t_tiles    = (n_tokens + 15u) >> 4;
+    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u
+        || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u
+        || w_comp == nullptr || w_idx == nullptr || x_i8 == nullptr
+        || x_scales == nullptr || w_scales == nullptr || out_bf16 == nullptr) {
+        return;
+    }
 
-    const uint32_t ft0 = (blockIdx.x * 4u + wave) * 2u;
-    const uint32_t ft1 = ft0 + 1u;
-    const uint32_t tt  = blockIdx.y;
-    if (n_tokens == 0u || k_dim == 0u || n_dim == 0u || (k_dim & 127u) != 0u || (n_dim & 15u) != 0u || ft0 >= n_tiles || tt >= t_tiles) return;
+    const uint32_t lin   = blockIdx.y * gridDim.x + blockIdx.x;
+    const uint32_t tt    = lin % t_tiles;
+    const uint32_t ft_wg = lin / t_tiles;
+    const uint32_t ft0   = (ft_wg * 4u + wave) * 2u;
+    const uint32_t ft1   = ft0 + 1u;
+    if (ft0 >= n_tiles || tt >= t_tiles) return;
 
     const bool has_ft1 = (ft1 < n_tiles);
     const uint32_t out_col = tt * 16u + r;
@@ -466,7 +457,7 @@ void ferrite_swmmac_24_iu4_gemm_bf16_64cu(
         : ip0;
 
     const int8_t* xp = x_i8 + static_cast<uint64_t>(tok) * k_dim + half * 32u;
-    const float* xsp  = x_scales + static_cast<uint64_t>(tok) * k_groups;
+    const float* xsp = x_scales + static_cast<uint64_t>(tok) * k_groups;
 
     ferrite_sw_f8v out0 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     ferrite_sw_f8v out1 = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};

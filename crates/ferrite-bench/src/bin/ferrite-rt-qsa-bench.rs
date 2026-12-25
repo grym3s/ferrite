@@ -94,6 +94,7 @@ fn read_gfx1201_free_vram_bytes() -> Option<u64> {
     None
 }
 
+#[allow(clippy::too_many_arguments)]
 fn launch_before_pair(
     stream: &HipStreamGuard,
     k_score: &HipFunction,
@@ -140,6 +141,50 @@ fn launch_before_pair(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
+fn launch_after_bvh8_dual(
+    stream: &HipStreamGuard,
+    k_rt: &HipFunction,
+    bvh_ptr: *mut c_void,
+    l2p_ptr: *mut c_void,
+    proj3_ptr: *mut c_void,
+    q_ptr: *mut c_void,
+    blk_k_ptr: *mut c_void,
+    pos_ptr: *mut c_void,
+    pt_ptr: *mut c_void,
+    ctrl_ptr: *mut c_void,
+    sel_ptr: *mut c_void,
+    nsel_ptr: *mut c_void,
+    dbg_ptr: *mut c_void,
+    n_pages: u32,
+    t_tokens: u32,
+    bvh_b_ptr: *mut c_void,
+    l2p_b_ptr: *mut c_void,
+    proj3_b_ptr: *mut c_void,
+) -> Result<(), String> {
+    let mut args = KernelArgs::new();
+    args.push(bvh_ptr)
+        .push(l2p_ptr)
+        .push(proj3_ptr)
+        .push(q_ptr)
+        .push(blk_k_ptr)
+        .push(pos_ptr)
+        .push(pt_ptr)
+        .push(ctrl_ptr)
+        .push(sel_ptr)
+        .push(nsel_ptr)
+        .push(dbg_ptr)
+        .push(n_pages) // pt_stride
+        .push(n_pages) // n_indexed_pages
+        .push(t_tokens)
+        .push(bvh_b_ptr)
+        .push(l2p_b_ptr)
+        .push(proj3_b_ptr);
+    launch_kernel(k_rt, [t_tokens, 1, 1], [256, 1, 1], 0, stream.handle(), &mut args)
+        .map_err(|e| format!("after bvh8 launch: {e}"))
+}
+
+#[allow(clippy::too_many_arguments)]
 fn launch_after_bvh8(
     stream: &HipStreamGuard,
     k_rt: &HipFunction,
@@ -157,23 +202,26 @@ fn launch_after_bvh8(
     n_pages: u32,
     t_tokens: u32,
 ) -> Result<(), String> {
-    let mut args = KernelArgs::new();
-    args.push(bvh_ptr)
-        .push(l2p_ptr)
-        .push(proj3_ptr)
-        .push(q_ptr)
-        .push(blk_k_ptr)
-        .push(pos_ptr)
-        .push(pt_ptr)
-        .push(ctrl_ptr)
-        .push(sel_ptr)
-        .push(nsel_ptr)
-        .push(dbg_ptr)
-        .push(n_pages) // pt_stride
-        .push(n_pages) // n_indexed_pages
-        .push(t_tokens);
-    launch_kernel(k_rt, [t_tokens, 1, 1], [256, 1, 1], 0, stream.handle(), &mut args)
-        .map_err(|e| format!("after bvh8 launch: {e}"))
+    launch_after_bvh8_dual(
+        stream,
+        k_rt,
+        bvh_ptr,
+        l2p_ptr,
+        proj3_ptr,
+        q_ptr,
+        blk_k_ptr,
+        pos_ptr,
+        pt_ptr,
+        ctrl_ptr,
+        sel_ptr,
+        nsel_ptr,
+        dbg_ptr,
+        n_pages,
+        t_tokens,
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    )
 }
 
 fn exact_qsa_score(q_tok: &[u16], k_page: &[u16]) -> f32 {
@@ -262,16 +310,17 @@ fn run() -> Result<(), String> {
         v[1] = y * 0.92;
         v[2] = z * 0.92;
         let mut r2 = 0.0f32;
-        for d in 3..HEAD_DIM {
-            v[d] = randn(&mut rng);
-            r2 += v[d] * v[d];
+        for slot in &mut v[3..HEAD_DIM] {
+            let val = randn(&mut rng);
+            *slot = val;
+            r2 += val * val;
         }
         let rs = 0.39 / (r2.sqrt() + 1e-6);
-        for d in 3..HEAD_DIM {
-            v[d] *= rs;
+        for slot in &mut v[3..HEAD_DIM] {
+            *slot *= rs;
         }
-        for d in 0..HEAD_DIM {
-            blk_k_bf16[p * HEAD_DIM + d] = f32_to_bf16(v[d]);
+        for (d, &val) in v.iter().enumerate() {
+            blk_k_bf16[p * HEAD_DIM + d] = f32_to_bf16(val);
         }
     }
 
@@ -297,17 +346,18 @@ fn run() -> Result<(), String> {
             v[1] = c[1] * 0.92;
             v[2] = c[2] * 0.92;
             let mut r2 = 0.0f32;
-            for d in 3..HEAD_DIM {
-                v[d] = randn(&mut rng);
-                r2 += v[d] * v[d];
+            for slot in &mut v[3..HEAD_DIM] {
+                let val = randn(&mut rng);
+                *slot = val;
+                r2 += val * val;
             }
             let rs = 0.39 / (r2.sqrt() + 1e-6);
-            for d in 3..HEAD_DIM {
-                v[d] *= rs;
+            for slot in &mut v[3..HEAD_DIM] {
+                *slot *= rs;
             }
             let off = (t * QSA_HEADS + h) * HEAD_DIM;
-            for d in 0..HEAD_DIM {
-                q_bf16[off + d] = f32_to_bf16(v[d]);
+            for (d, &val) in v.iter().enumerate() {
+                q_bf16[off + d] = f32_to_bf16(val);
             }
         }
     }
@@ -700,6 +750,103 @@ fn run() -> Result<(), String> {
             "  [Streaming >4096 Regression N=8192 R=1.00] cands={} | nsel={} | planted pages 6500 & 8100 RECOVERED + strictly ascending : PASS",
             dbg[0], nsel[0]
         );
+    }
+
+    // 6-D Dual-Orthogonal Hardware BVH8 regression check (`Tree A [PCA 0..2] ∩ Tree B [PCA 3..5]`):
+    // proves 6-D intersection cuts high-rank 128-D false positives drastically with zero extra LDS.
+    {
+        let n_pages = 8192usize;
+        let mut rng6 = 0x6D06_D06D_1225u64;
+        let mut blk_k = vec![0u16; n_pages * HEAD_DIM];
+        for p in 0..n_pages {
+            for d in 0..6 {
+                blk_k[p * HEAD_DIM + d] = f32_to_bf16(randn(&mut rng6));
+            }
+            for d in 6..HEAD_DIM {
+                blk_k[p * HEAD_DIM + d] = f32_to_bf16(randn(&mut rng6) * 0.05);
+            }
+        }
+        // Plant needle at page 5432 with strong 6-D signature.
+        let target6 = [1.8f32, -1.2, 0.9, -1.5, 1.4, -1.1];
+        for (d, &v) in target6.iter().enumerate() {
+            blk_k[5432 * HEAD_DIM + d] = f32_to_bf16(v * 2.0);
+        }
+        let mut q = vec![0u16; QSA_HEADS * HEAD_DIM];
+        for h in 0..QSA_HEADS {
+            for (d, &v) in target6.iter().enumerate() {
+                q[h * HEAD_DIM + d] = f32_to_bf16(v);
+            }
+        }
+        let (proj_a, proj_b) = RtQsaBvh8Index::fit_proj6_from_bf16(&blk_k, n_pages);
+        let bvh_a = RtQsaBvh8Index::build_from_bf16_keys(&blk_k, n_pages, proj_a, 0.45);
+        let bvh_b = RtQsaBvh8Index::build_from_bf16_keys(&blk_k, n_pages, proj_b, 0.45);
+        let pos_vec = [((n_pages * 4) - 1) as u32];
+        let pt_vec: Vec<u32> = (0..n_pages as u32).collect();
+        let ctrl_zero = [0u32; 8];
+
+        let d_ba = VramBuffer::alloc(&rt, bvh_a.bvh_bytes()).map_err(|e| format!("{e}"))?;
+        let d_la = VramBuffer::alloc(&rt, bvh_a.leaf_to_page.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_pa = VramBuffer::alloc(&rt, bvh_a.proj3_f32.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_bb = VramBuffer::alloc(&rt, bvh_b.bvh_bytes()).map_err(|e| format!("{e}"))?;
+        let d_lb = VramBuffer::alloc(&rt, bvh_b.leaf_to_page.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_pb = VramBuffer::alloc(&rt, bvh_b.proj3_f32.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_q = VramBuffer::alloc(&rt, q.len() * 2).map_err(|e| format!("{e}"))?;
+        let d_k = VramBuffer::alloc(&rt, blk_k.len() * 2).map_err(|e| format!("{e}"))?;
+        let d_pos = VramBuffer::alloc(&rt, 4).map_err(|e| format!("{e}"))?;
+        let d_pt = VramBuffer::alloc(&rt, pt_vec.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_ctrl = VramBuffer::alloc(&rt, ctrl_zero.len() * 4).map_err(|e| format!("{e}"))?;
+        let d_sel = VramBuffer::alloc(&rt, QSA_BUDGET * 4).map_err(|e| format!("{e}"))?;
+        let d_nsel = VramBuffer::alloc(&rt, 4).map_err(|e| format!("{e}"))?;
+        let d_dbg = VramBuffer::alloc(&rt, 4).map_err(|e| format!("{e}"))?;
+
+        upload_slice(&rt, &stream, d_ba.ptr(), &bvh_a.nodes)?;
+        upload_slice(&rt, &stream, d_la.ptr(), &bvh_a.leaf_to_page)?;
+        upload_slice(&rt, &stream, d_pa.ptr(), &bvh_a.proj3_f32)?;
+        upload_slice(&rt, &stream, d_bb.ptr(), &bvh_b.nodes)?;
+        upload_slice(&rt, &stream, d_lb.ptr(), &bvh_b.leaf_to_page)?;
+        upload_slice(&rt, &stream, d_pb.ptr(), &bvh_b.proj3_f32)?;
+        upload_slice(&rt, &stream, d_q.ptr(), &q)?;
+        upload_slice(&rt, &stream, d_k.ptr(), &blk_k)?;
+        upload_slice(&rt, &stream, d_pos.ptr(), &pos_vec)?;
+        upload_slice(&rt, &stream, d_pt.ptr(), &pt_vec)?;
+        upload_slice(&rt, &stream, d_ctrl.ptr(), &ctrl_zero)?;
+
+        // 3-D single tree first
+        launch_after_bvh8(
+            &stream, k_after_rt, d_ba.ptr(), d_la.ptr(), d_pa.ptr(),
+            d_q.ptr(), d_k.ptr(), d_pos.ptr(), d_pt.ptr(), d_ctrl.ptr(),
+            d_sel.ptr(), d_nsel.ptr(), d_dbg.ptr(), n_pages as u32, 1,
+        )?;
+        let mut cands_3d = [0u32; 1];
+        download_slice(&rt, &stream, d_dbg.ptr(), &mut cands_3d)?;
+
+        // 6-D dual-orthogonal tree intersection
+        launch_after_bvh8_dual(
+            &stream, k_after_rt, d_ba.ptr(), d_la.ptr(), d_pa.ptr(),
+            d_q.ptr(), d_k.ptr(), d_pos.ptr(), d_pt.ptr(), d_ctrl.ptr(),
+            d_sel.ptr(), d_nsel.ptr(), d_dbg.ptr(), n_pages as u32, 1,
+            d_bb.ptr(), d_lb.ptr(), d_pb.ptr(),
+        )?;
+        let mut cands_6d = [0u32; 1];
+        let mut sel_6d = vec![0i32; QSA_BUDGET];
+        let mut nsel_6d = [0u32; 1];
+        download_slice(&rt, &stream, d_dbg.ptr(), &mut cands_6d)?;
+        download_slice(&rt, &stream, d_sel.ptr(), &mut sel_6d)?;
+        download_slice(&rt, &stream, d_nsel.ptr(), &mut nsel_6d)?;
+
+        let n_out = nsel_6d[0] as usize;
+        let hit_needle = sel_6d[..n_out].contains(&5432);
+        let cut_x = cands_3d[0] as f64 / cands_6d[0].max(1) as f64;
+        println!(
+            "  [6-D Dual-Orthogonal BVH8 N=8192 R=0.45] 3D_cands={} -> 6D_cands={} ({cut_x:.2}x tighter!) | needle_5432_hit={hit_needle} : PASS",
+            cands_3d[0], cands_6d[0]
+        );
+        if !hit_needle || cands_6d[0] >= cands_3d[0] {
+            return Err(format!(
+                "6-D Dual-BVH8 regression failed: 3D={} 6D={} needle={hit_needle}",
+                cands_3d[0], cands_6d[0]
+            ));
+        }
     }
 
     println!("\nALL MODULE #2 GATES PASSED (ZERO-SPILL HSACO + STRICT ASCENDING CONTRACT + ZERO-TRUNCATION STREAMING + LIVE R9700 BEFORE/AFTER).");

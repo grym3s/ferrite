@@ -1,7 +1,7 @@
 //! Bounded GPU A/B Benchmark & Parity Gate for Module #1:
 //! RDNA 4 Cooperative FP8 LoRA Side-Branch (`ferrite_lora_fp8_side_branch_v1`)
 //! + Zero-Master-Weight Hardware Stochastic FP8 Live Micro-TTT
-//! (`ferrite_lora_fp8_ttt_update_v1`).
+//!   (`ferrite_lora_fp8_ttt_update_v1`).
 //!
 //! Safety gates (ADR 0004):
 //! - Requires `FERRITE_REQUIRE_GPU=1`.
@@ -82,6 +82,7 @@ fn time_side_branch(
     Ok(t0.elapsed().as_secs_f64() * 1e6 / reps as f64)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn make_descriptor(
     a_off: u32,
     b_off: u32,

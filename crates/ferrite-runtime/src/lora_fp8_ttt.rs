@@ -242,4 +242,22 @@ mod tests {
         assert_eq!(fp32_bytes, fp8_bytes * 4);
         assert!(fp8_bytes < 16 * 1024 * 1024);
     }
+
+    #[test]
+    fn property_e4m3_codec_exhaustive_256_codes_and_special_values() {
+        // Exhaustively check all 256 byte patterns: finite codes roundtrip identically!
+        for b in 0u8..=255u8 {
+            let dec = e4m3_to_f32(b);
+            if (b & 0x7F) == 0x7F {
+                assert!(dec.is_nan(), "0x{b:02x} must decode to NaN");
+            } else {
+                assert!(dec.is_finite() && dec.abs() <= FP8_E4M3_MAX);
+                let re = f32_to_e4m3_rtn(dec);
+                assert_eq!(re, b, "non-idempotent E4M3 roundtrip for 0x{b:02x} (dec={dec})");
+            }
+        }
+        assert_eq!(f32_to_e4m3_rtn(f32::NAN), 0x7F);
+        assert_eq!(f32_to_e4m3_rtn(f32::INFINITY), 0x7E);
+        assert_eq!(f32_to_e4m3_rtn(f32::NEG_INFINITY), 0xFE);
+    }
 }
