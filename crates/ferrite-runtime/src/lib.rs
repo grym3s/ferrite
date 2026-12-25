@@ -212,10 +212,11 @@ pub use rt_qsa_bvh8::{
 // Module #4A: Native RDNA 4 2:4 structured-sparse SWMMAC FP8 & INT4 GEMM.
 pub mod swmmac_24;
 pub use swmmac_24::{
-    PackedSwmmac24Fp8Weights, PackedSwmmac24Iu4Weights, SWMMAC_24_FP8_GEMM_KERNEL,
-    SWMMAC_24_IU4_GEMM_KERNEL, Swmmac24Mode, pack_dense_fp8_frag_order,
-    pack_dense_i4_activations, prune_and_pack_24_fp8, prune_and_pack_24_iu4,
-    reference_gemm_fp8_128k, reference_gemm_iu4_128k, swmmac_24_mode_from_env,
+    PackedSwmmac24Fp8Weights, PackedSwmmac24Iu4Weights, SWMMAC_24_FP8_GEMM_BF16_KERNEL,
+    SWMMAC_24_FP8_GEMM_KERNEL, SWMMAC_24_IU4_GEMM_BF16_KERNEL, SWMMAC_24_IU4_GEMM_KERNEL,
+    Swmmac24Mode, pack_dense_fp8_frag_order, pack_dense_i4_activations, prune_and_pack_24_fp8,
+    prune_and_pack_24_iu4, reference_gemm_fp8_128k, reference_gemm_iu4_128k,
+    swmmac_24_mode_from_env,
 };
 
 // Module #3: Zero-PCIe-wall activation-shipped hybrid R9700 <-> Zen 5 MoE.
@@ -234,4 +235,11 @@ pub use gpu_autonomous_aql::{
     AQL_MOE_EXPERT_WORKER_KERNEL, AQL_MOE_ROUTER_AUTONOMOUS_KERNEL, AQL_MOE_ROUTER_CPU_KERNEL,
     AqlExpertPlan, AqlExpertWorkerArgs, AqlMoeRouterAutoArgs, AqlMoeRouterCpuArgs,
     gpu_aql_self_enqueue_enabled_from_env,
+};
+
+// Live backend RAII states wiring all 5 novel AMD silicon modules into Gfx1201LiveBackend.
+pub mod novel_silicon_state;
+pub use novel_silicon_state::{
+    GpuAutonomousAqlDeviceState, HybridMoeZen5DeviceState, RtQsaBvh8DeviceLayer,
+    Swmmac24DeviceLayer, Swmmac24ProjKind, Xdna2HippocampusDeviceState,
 };

@@ -2311,6 +2311,226 @@ impl Drop for OwnedAqlTapeDispatcher {
     }
 }
 
+/// Owned RAII `hsa_amd_memory_pool_allocate` slab with fail-stop teardown.
+pub struct OwnedHsaPoolSlab {
+    rt: Arc<HsaRuntime>,
+    ptr: *mut c_void,
+    size: usize,
+    faulted: Arc<AtomicBool>,
+}
+
+unsafe impl Send for OwnedHsaPoolSlab {}
+
+impl OwnedHsaPoolSlab {
+    pub fn allocate(
+        rt: Arc<HsaRuntime>,
+        pool: HsaMemoryPool,
+        align: usize,
+        size: usize,
+        faulted: Arc<AtomicBool>,
+    ) -> Result<Self, HalError> {
+        let align = align.max(1).next_power_of_two();
+        let bytes = align_up(size, align).max(align);
+        let ptr = rt.pool_allocate(pool, bytes)?;
+        unsafe { std::ptr::write_bytes(ptr, 0, bytes) };
+        Ok(Self {
+            rt,
+            ptr,
+            size: bytes,
+            faulted,
+        })
+    }
+
+    pub fn ptr(&self) -> *mut c_void {
+        self.ptr
+    }
+
+    pub fn size(&self) -> usize {
+        self.size
+    }
+}
+
+impl Drop for OwnedHsaPoolSlab {
+    fn drop(&mut self) {
+        if self.faulted.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = self.rt.pool_free(self.ptr);
+    }
+}
+
+/// Owned multi-producer (`HSA_QUEUE_TYPE_MULTI`) HSA queue for Module #4B
+/// autonomous GPU hardware-doorbell self-enqueue (`FERRITE_GPU_AQL_SELF_ENQUEUE=1`).
+pub struct OwnedGpuAutonomousQueue {
+    rt: Arc<HsaRuntime>,
+    queue: *mut HsaQueue,
+    done_signal: HsaSignal,
+    endpoints: HsaGpuDoorbellEndpoints,
+    faulted: Arc<AtomicBool>,
+}
+
+unsafe impl Send for OwnedGpuAutonomousQueue {}
+
+impl OwnedGpuAutonomousQueue {
+    /// Create a multi-producer queue, extract its `amd_queue_v2_t` / `amd_signal_t`
+    /// hardware doorbell endpoints, and fail closed unless `validate_for_gpu_self_enqueue()` passes.
+    pub fn new(
+        rt: Arc<HsaRuntime>,
+        agent: HsaAgent,
+        capacity: u32,
+        faulted: Arc<AtomicBool>,
+    ) -> Result<Self, HalError> {
+        if !capacity.is_power_of_two() || capacity < 64 {
+            return Err(HalError::InvalidInput {
+                op: "OwnedGpuAutonomousQueue::new",
+                msg: format!("capacity {capacity} must be a power of two >= 64"),
+            });
+        }
+        let mut queue: *mut HsaQueue = std::ptr::null_mut();
+        let code = unsafe {
+            (rt.f_queue_create)(
+                agent,
+                capacity,
+                HSA_QUEUE_TYPE_MULTI,
+                Some(queue_error_cb),
+                std::ptr::null_mut(),
+                0,
+                0,
+                &mut queue,
+            )
+        };
+        rt.hsa("hsa_queue_create(MULTI)", code)?;
+
+        let mut done_signal = HsaSignal::default();
+        let code = unsafe { (rt.f_signal_create)(0, 0, std::ptr::null(), &mut done_signal) };
+        if let Err(e) = rt.hsa("hsa_signal_create", code) {
+            let _ = unsafe { (rt.f_queue_destroy)(queue) };
+            return Err(e);
+        }
+
+        let endpoints = unsafe {
+            let amd_q = queue.cast::<AmdQueueV2Prefix>();
+            let amd_sig = (*queue).doorbell_signal.handle as *const AmdSignalPrefix;
+            HsaGpuDoorbellEndpoints {
+                ring_base_addr: (*queue).base_address as u64,
+                ring_mask: (*queue).size.saturating_sub(1),
+                write_dispatch_id_ptr: std::ptr::addr_of!((*amd_q).write_dispatch_id) as u64,
+                hardware_doorbell_ptr: (*amd_sig).hardware_doorbell_ptr as u64,
+                doorbell_kind: (*amd_sig).kind,
+            }
+        };
+        if let Err(e) = endpoints.validate_for_gpu_self_enqueue() {
+            let _ = unsafe { (rt.f_signal_destroy)(done_signal) };
+            let _ = unsafe { (rt.f_queue_destroy)(queue) };
+            return Err(e);
+        }
+
+        Ok(Self {
+            rt,
+            queue,
+            done_signal,
+            endpoints,
+            faulted,
+        })
+    }
+
+    pub fn endpoints(&self) -> HsaGpuDoorbellEndpoints {
+        self.endpoints
+    }
+
+    pub fn done_signal(&self) -> HsaSignal {
+        self.done_signal
+    }
+
+    pub fn load_write_index(&self) -> u64 {
+        unsafe { (self.rt.f_queue_load_write_index_relaxed)(self.queue) }
+    }
+
+    pub fn load_read_index(&self) -> u64 {
+        unsafe { (self.rt.f_queue_load_read_index_scacquire)(self.queue) }
+    }
+
+    /// Submit one 1D seed kernel packet (e.g. Layer-0 autonomous router) and wait
+    /// up to `timeout_ms` for the GPU-emitted final `BARRIER_AND(done_signal)` to complete.
+    pub fn submit_seed_and_wait(
+        &mut self,
+        wg_x: u16,
+        grid_x: u32,
+        kernel_object: u64,
+        kernarg_address: u64,
+        timeout_ms: u64,
+    ) -> Result<(), HalError> {
+        if self.faulted.load(Ordering::Acquire) {
+            return Err(HalError::Hip {
+                op: "OwnedGpuAutonomousQueue::submit_seed_and_wait (faulted)",
+                code: -1,
+            });
+        }
+        unsafe { (self.rt.f_signal_store_screlease)(self.done_signal, 0) };
+        let idx = unsafe { (self.rt.f_queue_add_write_index_relaxed)(self.queue, 1) };
+        let mask = self.endpoints.ring_mask as u64;
+        let slot = idx & mask;
+        let pkt = unsafe {
+            (*self.queue)
+                .base_address
+                .cast::<u8>()
+                .add((slot * 64) as usize)
+                .cast::<HsaKernelDispatchPacket>()
+        };
+        const FULL_HDR_KERNEL_1D_SYS: u32 =
+            (HSA_PACKET_TYPE_KERNEL_DISPATCH as u32)
+                | (HSA_PACKET_HEADER_BARRIER as u32)
+                | ((HSA_FENCE_SCOPE_SYSTEM as u32) << 9)
+                | ((HSA_FENCE_SCOPE_SYSTEM as u32) << 11)
+                | (1u32 << 16);
+        unsafe {
+            (*pkt).workgroup_size_x = wg_x;
+            (*pkt).workgroup_size_y = 1;
+            (*pkt).workgroup_size_z = 1;
+            (*pkt).reserved0 = 0;
+            (*pkt).grid_size_x = grid_x;
+            (*pkt).grid_size_y = 1;
+            (*pkt).grid_size_z = 1;
+            (*pkt).private_segment_size = 0;
+            (*pkt).group_segment_size = 0;
+            (*pkt).kernel_object = kernel_object;
+            (*pkt).kernarg_address = kernarg_address;
+            (*pkt).reserved2 = 0;
+            (*pkt).completion_signal = 0;
+            std::sync::atomic::fence(Ordering::Release);
+            (*pkt.cast::<AtomicU32>()).store(FULL_HDR_KERNEL_1D_SYS, Ordering::Release);
+        }
+        let doorbell = unsafe { (*self.queue).doorbell_signal };
+        self.rt.signal_store_relaxed(doorbell, idx as i64);
+
+        let t0 = std::time::Instant::now();
+        let limit = std::time::Duration::from_millis(timeout_ms);
+        loop {
+            let obs = self.rt.signal_wait_ne(self.done_signal, 0, 2_000_000);
+            if obs != 0 {
+                return Ok(());
+            }
+            if t0.elapsed() > limit {
+                self.faulted.store(true, Ordering::Release);
+                return Err(HalError::Hip {
+                    op: "OwnedGpuAutonomousQueue::submit_seed_and_wait (timeout)",
+                    code: -1,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for OwnedGpuAutonomousQueue {
+    fn drop(&mut self) {
+        if self.faulted.load(Ordering::Acquire) {
+            return;
+        }
+        let _ = unsafe { (self.rt.f_signal_destroy)(self.done_signal) };
+        let _ = unsafe { (self.rt.f_queue_destroy)(self.queue) };
+    }
+}
+
 // ---------------------------------------------------------------------------
 // AQL ring writer (HSA exact publish order).
 // ---------------------------------------------------------------------------

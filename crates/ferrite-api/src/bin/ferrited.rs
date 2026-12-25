@@ -1217,7 +1217,10 @@ fn usage() -> String {
          default {DEFAULT_SERVE_MAX_PROMPT_TOKENS} = 640K), \
          FERRITE_SUFFIX_DRAFT=1, FERRITE_DRAFT_POLICY=1, FERRITE_DF_DRAFT_VOCAB=1, \
          FERRITE_ADAPTIVE_DRAFT=1, FERRITE_ADAPTIVE_HOLD=<1..64>, \
-         FERRITE_ADAPTIVE_MIN_K=<1..7> (default {ADAPT_MIN_K}); live serve keeps \
+         FERRITE_ADAPTIVE_MIN_K=<1..7> (default {ADAPT_MIN_K}), \
+         FERRITE_LORA_FP8=1, FERRITE_RT_QSA_BVH8=1, FERRITE_SWMMAC_24=fp8|int4, \
+         FERRITE_HYBRID_MOE_ZEN5=1, FERRITE_GPU_AQL_SELF_ENQUEUE=1, \
+         FERRITE_XDNA2_HIPPOCAMPUS=1, FERRITE_VPE61_VISION=1; live serve keeps \
          32 host-RAM prefix checkpoint slots, FERRITE_PREFIX_KV_RAM_GIB default \
          {DEFAULT_PREFIX_KV_RAM_GIB})\n\
          \x20 --prompt <text>     one-shot generation, then exit (with --dry-run or --live-gpu)\n\
@@ -1737,6 +1740,47 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
             "ferrited serve: LoRA adapter active ({mode}): {}",
             lora_path.display()
         );
+    }
+    // Opt-in AMD silicon acceleration modules (0 B overhead when flags are off).
+    if backend.rt_qsa_bvh8_enabled() {
+        eprintln!(
+            "ferrited serve: Module #2 RT-QSA hardware BVH8 enabled (R={:.2}, auto-syncs on long prefill >= 8192 tokens)",
+            backend.rt_qsa_bvh8_radius()
+        );
+    }
+    if backend.swmmac_24_mode().is_enabled() {
+        eprintln!(
+            "ferrited serve: Module #4A 2:4 sparse SWMMAC mode={:?} enabled",
+            backend.swmmac_24_mode()
+        );
+    }
+    if backend.hybrid_moe_zen5_enabled() {
+        eprintln!("ferrited serve: Module #3 hybrid R9700 <-> Zen 5 cold-MoE bridge opted in");
+    }
+    if backend.gpu_aql_self_enqueue_enabled() {
+        match backend.init_gpu_aql_autonomous() {
+            Ok(ep) => eprintln!(
+                "ferrited serve: Module #4B autonomous GPU AQL doorbell ready (ring=0x{:x}, doorbell=0x{:x}, kind={})",
+                ep.ring_base_addr, ep.hardware_doorbell_ptr, ep.doorbell_kind
+            ),
+            Err(e) => eprintln!("ferrited serve: Module #4B autonomous GPU AQL skipped (non-fatal): {e}"),
+        }
+    }
+    if backend.xdna2_hippocampus_enabled() {
+        match backend.init_xdna2_hippocampus() {
+            Ok(tel) => eprintln!(
+                "ferrited serve: Module #5A XDNA 2 Hippocampus NPU ready (fw {}.{}.{}.{}, {} AIE2P cores, {} TOPS)",
+                tel.fw_version.0, tel.fw_version.1, tel.fw_version.2, tel.fw_version.3,
+                tel.core_tiles, tel.max_tops
+            ),
+            Err(e) => eprintln!("ferrited serve: Module #5A XDNA 2 NPU skipped on this node (non-fatal): {e}"),
+        }
+    }
+    if backend.vpe61_vision_enabled() {
+        match backend.init_vpe61_vision(3840, 2160, 768, 768) {
+            Ok(vendor) => eprintln!("ferrited serve: Module #5B VPE 6.1 vision engine ready ({vendor})"),
+            Err(e) => eprintln!("ferrited serve: Module #5B VPE 6.1 vision skipped (non-fatal): {e}"),
+        }
     }
     let pool_pages = backend.qsa_pool_pages();
     // Paged QSA serve mode runs i8 paged kernels (`i4r` is rejected fail-closed
@@ -3789,6 +3833,15 @@ fn step_prefill_chunk(
                 slot,
                 msg: format!("kv_pool set_committed_len final: {e}"),
             })?;
+        // Module #2 (`FERRITE_RT_QSA_BVH8=1`): rebuild device hardware BVH8 trees
+        // automatically after long prefills (>= 8192 tokens = >= 2048 KV pages).
+        if st.backend.rt_qsa_bvh8_enabled() && hi >= 8192 {
+            let n_pages = hi / 4;
+            let radius = st.backend.rt_qsa_bvh8_radius();
+            if let Err(e) = st.backend.sync_rt_qsa_bvh8_from_device(slot, n_pages, radius) {
+                eprintln!("ferrited serve: RT-QSA BVH8 sync skipped (non-fatal): {e}");
+            }
+        }
         let df_window_start = prompt_len.saturating_sub(DF_WINDOW);
         let pending_final_ingest = if should_ingest_prefill_chunk(hi, prompt_len, DF_WINDOW) {
             let skip = df_window_start.saturating_sub(start);

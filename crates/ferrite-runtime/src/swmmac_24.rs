@@ -14,10 +14,14 @@
 
 use crate::lora_fp8_ttt::{e4m3_to_f32, f32_to_e4m3_rtn};
 
-/// HSACO entry point for the 2:4 sparse FP8 SWMMAC projection kernel.
+/// HSACO entry point for the 2:4 sparse FP8 SWMMAC projection kernel (feature-major f32).
 pub const SWMMAC_24_FP8_GEMM_KERNEL: &str = "ferrite_swmmac_24_fp8_gemm_64cu";
-/// HSACO entry point for the 2:4 sparse INT4 SWMMAC projection kernel.
+/// HSACO entry point for the 2:4 sparse INT4 SWMMAC projection kernel (feature-major f32).
 pub const SWMMAC_24_IU4_GEMM_KERNEL: &str = "ferrite_swmmac_24_iu4_gemm_64cu";
+/// HSACO entry point for the exact-trunk row-major `[T, n_dim]` BF16 2:4 sparse FP8 SWMMAC kernel.
+pub const SWMMAC_24_FP8_GEMM_BF16_KERNEL: &str = "ferrite_swmmac_24_fp8_gemm_bf16_64cu";
+/// HSACO entry point for the exact-trunk row-major `[T, n_dim]` BF16 2:4 sparse INT4 SWMMAC kernel.
+pub const SWMMAC_24_IU4_GEMM_BF16_KERNEL: &str = "ferrite_swmmac_24_iu4_gemm_bf16_64cu";
 
 /// Runtime opt-in mode controlled by `FERRITE_SWMMAC_24`.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

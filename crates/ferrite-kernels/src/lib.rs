@@ -662,6 +662,8 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
         expected_kernels: &[
             "ferrite_swmmac_24_fp8_gemm_64cu",
             "ferrite_swmmac_24_iu4_gemm_64cu",
+            "ferrite_swmmac_24_fp8_gemm_bf16_64cu",
+            "ferrite_swmmac_24_iu4_gemm_bf16_64cu",
         ],
     },
     // Module #3: Zero-PCIe-wall activation-shipped hybrid R9700 <-> Zen 5 MoE bridge

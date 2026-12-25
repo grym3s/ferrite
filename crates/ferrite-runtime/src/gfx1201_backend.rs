@@ -94,8 +94,9 @@ use ferrite_hal::hip_ffi::{
     launch_kernel, select_gfx1201_device,
 };
 use ferrite_hal::hsa_aql::{
-    AqlCompiledStep, AqlRingWriter, Doorbell, HsaAgent, HsaKernelDescriptor, HsaMemoryPool,
-    HsaRuntime, OwnedAqlPassTape, OwnedAqlTapeDispatcher, OwnedHsaExecutable, VramArena,
+    AqlCompiledStep, AqlRingWriter, Doorbell, HsaAgent, HsaGpuDoorbellEndpoints,
+    HsaKernelDescriptor, HsaMemoryPool, HsaRuntime, OwnedAqlPassTape, OwnedAqlTapeDispatcher,
+    OwnedHsaExecutable, VramArena,
 };
 use ferrite_hal::kernel_args::KernelArgs;
 use ferrite_kernels::GFX1201_BUNDLES;
@@ -119,17 +120,29 @@ use crate::layer_bindings::{
 };
 use crate::lora::LoraError;
 use crate::lora_fp8_ttt::{
-    LORA_FP8_SIDE_BRANCH_KERNEL, RotatedFp8SideBranch, lora_fp8_enabled_from_env,
-    lora_ttt_headroom_from_env,
+    LORA_FP8_SIDE_BRANCH_KERNEL, LORA_FP8_TTT_UPDATE_KERNEL, RotatedFp8SideBranch,
+    lora_fp8_enabled_from_env, lora_ttt_headroom_from_env,
 };
 use crate::lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
 use ferrite_hal::xdna2_vpe_fabric::{
+    VaRect, Vpe61VisionEngine, VpeExportedPrime, Xdna2Telemetry, find_render_node_by_pci_id,
     vpe61_vision_enabled_from_env, xdna2_hippocampus_enabled_from_env,
 };
 use crate::gpu_autonomous_aql::gpu_aql_self_enqueue_enabled_from_env;
-use crate::hybrid_moe_zen5::hybrid_moe_zen5_enabled_from_env;
-use crate::rt_qsa_bvh8::rt_qsa_bvh8_enabled_from_env;
-use crate::swmmac_24::{Swmmac24Mode, swmmac_24_mode_from_env};
+use crate::hybrid_moe_zen5::{
+    HYBRID_MOE_SHIP_ACT_KERNEL, HYBRID_MOE_WAIT_FOLD_KERNEL, hybrid_moe_zen5_enabled_from_env,
+};
+use crate::novel_silicon_state::{
+    GpuAutonomousAqlDeviceState, HybridMoeZen5DeviceState, RtQsaBvh8DeviceLayer,
+    Swmmac24DeviceLayer, Swmmac24ProjKind, Xdna2HippocampusDeviceState, alloc_vram_guarded,
+};
+use crate::rt_qsa_bvh8::{
+    RT_QSA_BVH8_SELECT_KERNEL, rt_qsa_bvh8_enabled_from_env, rt_qsa_bvh8_radius_from_env,
+};
+use crate::swmmac_24::{
+    SWMMAC_24_FP8_GEMM_BF16_KERNEL, SWMMAC_24_IU4_GEMM_BF16_KERNEL, Swmmac24Mode,
+    swmmac_24_mode_from_env,
+};
 use std::path::Path;
 #[cfg(test)]
 use crate::layer_bindings::EXACT_QSA_MAX_PAGES;
@@ -1245,6 +1258,8 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_wmma_fp8_gemm_64cu"
         | "ferrite_swmmac_24_fp8_gemm_64cu"
         | "ferrite_swmmac_24_iu4_gemm_64cu"
+        | "ferrite_swmmac_24_fp8_gemm_bf16_64cu"
+        | "ferrite_swmmac_24_iu4_gemm_bf16_64cu"
         | "ferrite_wmma_moe_trellis_u4_i8"
         | "ferrite_wmma_moe_w4nl_down_i8"
         | "ferrite_wmma_moe_trellis_grouped_m16"
@@ -2289,7 +2304,9 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w97_attn_qsa_pair_splitkv_i8_paged"
         | "ferrite_w97_attn_qsa_exact_gqa8_wmma_i8_paged"
         | "ferrite_swmmac_24_fp8_gemm_64cu"
-        | "ferrite_swmmac_24_iu4_gemm_64cu" => 128,
+        | "ferrite_swmmac_24_iu4_gemm_64cu"
+        | "ferrite_swmmac_24_fp8_gemm_bf16_64cu"
+        | "ferrite_swmmac_24_iu4_gemm_bf16_64cu" => 128,
         // Block 512: the Wave 40A fused HC down+up read (grid (T, 49),
         // sixteen Wave32 warps like ferrite_hc_up_mix_quant_i8).
         "ferrite_hc_down_up_fused_fp8_i8" => 512,
@@ -5996,6 +6013,18 @@ pub struct Gfx1201LiveBackend {
     /// enables zero-copy PRIME DMA-BUF XDNA 2 NPU & VPE 6.1 vision front-end.
     xdna2_hippocampus: bool,
     vpe61_vision: bool,
+    /// Module #2 device-resident hardware BVH8 layers (empty = 0 B when off).
+    rt_qsa_bvh8_layers: Vec<Option<RtQsaBvh8DeviceLayer>>,
+    /// Module #4A device-resident 2:4 sparse SWMMAC projection weights (empty = 0 B when off).
+    swmmac_24_layers: HashMap<(usize, Swmmac24ProjKind), Swmmac24DeviceLayer>,
+    /// Module #3 coherent R9700 <-> Zen 5 cold-MoE runtime (`None` = 0 B when off).
+    hybrid_moe_runtime: Option<HybridMoeZen5DeviceState>,
+    /// Module #4B autonomous GPU hardware-doorbell AQL runtime (`None` = 0 B when off).
+    gpu_aql_autonomous: Option<GpuAutonomousAqlDeviceState>,
+    /// Module #5A direct XDNA 2 Hippocampus NPU runtime (`None` = 0 B when off).
+    xdna2_runtime: Option<Xdna2HippocampusDeviceState>,
+    /// Module #5B direct VPE 6.1 vision engine (`None` = 0 B when off).
+    vpe61_runtime: Option<Vpe61VisionEngine>,
     /// Wave 32A: the speculative rollback snapshot planes (`Some` after
     /// [`enable_dflash2_spec`](Self::enable_dflash2_spec): the exact trunk
     /// then runs the tap-gather + state-snapshot spec tape). `spec_buf`
@@ -6359,6 +6388,12 @@ impl Gfx1201LiveBackend {
             gpu_aql_self_enqueue: gpu_aql_self_enqueue_enabled_from_env(),
             xdna2_hippocampus: xdna2_hippocampus_enabled_from_env(),
             vpe61_vision: vpe61_vision_enabled_from_env(),
+            rt_qsa_bvh8_layers: Vec::new(),
+            swmmac_24_layers: HashMap::new(),
+            hybrid_moe_runtime: None,
+            gpu_aql_autonomous: None,
+            xdna2_runtime: None,
+            vpe61_runtime: None,
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -6667,6 +6702,12 @@ impl Gfx1201LiveBackend {
             gpu_aql_self_enqueue: gpu_aql_self_enqueue_enabled_from_env(),
             xdna2_hippocampus: xdna2_hippocampus_enabled_from_env(),
             vpe61_vision: vpe61_vision_enabled_from_env(),
+            rt_qsa_bvh8_layers: Vec::new(),
+            swmmac_24_layers: HashMap::new(),
+            hybrid_moe_runtime: None,
+            gpu_aql_autonomous: None,
+            xdna2_runtime: None,
+            vpe61_runtime: None,
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -11228,6 +11269,12 @@ impl Gfx1201LiveBackend {
             gpu_aql_self_enqueue: gpu_aql_self_enqueue_enabled_from_env(),
             xdna2_hippocampus: xdna2_hippocampus_enabled_from_env(),
             vpe61_vision: vpe61_vision_enabled_from_env(),
+            rt_qsa_bvh8_layers: Vec::new(),
+            swmmac_24_layers: HashMap::new(),
+            hybrid_moe_runtime: None,
+            gpu_aql_autonomous: None,
+            xdna2_runtime: None,
+            vpe61_runtime: None,
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -12185,7 +12232,48 @@ impl Gfx1201LiveBackend {
                             Ok(())
                         };
 
-                        if self.paged_qsa_mode && c >= 2 {
+                        let bvh8_layer = if self.rt_qsa_bvh8
+                            && c == 1
+                            && (t_tokens == 1
+                                || t_tokens >= 32
+                                || std::env::var("FERRITE_RT_QSA_BVH8_ALL_T").as_deref() == Ok("1"))
+                        {
+                            self.rt_qsa_bvh8_layers
+                                .get(qsa_idx as usize)
+                                .and_then(|o| o.as_ref())
+                                .filter(|b| b.n_indexed_pages > 0)
+                        } else {
+                            None
+                        };
+                        if let Some(bvh) = bvh8_layer {
+                            let mut a_bvh = KernelArgs::new();
+                            a_bvh.push(bvh.bvh_ptr());
+                            a_bvh.push(bvh.l2p_ptr());
+                            a_bvh.push(bvh.proj3_ptr());
+                            a_bvh.push(q_out_dev);
+                            a_bvh.push(blk_k_dev);
+                            a_bvh.push(pos_dev);
+                            a_bvh.push(if self.paged_qsa_mode { pt_dev } else { 0u64 });
+                            a_bvh.push(ctx.control_dev);
+                            a_bvh.push(sel_dev);
+                            a_bvh.push(nsel_dev);
+                            a_bvh.push(0u64); // debug_cand_counts = nullptr
+                            a_bvh.push(pt_stride);
+                            a_bvh.push(bvh.n_indexed_pages);
+                            a_bvh.push(t_tokens as u32);
+                            emit_one(
+                                target,
+                                launch_stream,
+                                RT_QSA_BVH8_SELECT_KERNEL,
+                                PlanPhase::ExactQsaAttn,
+                                step.layer,
+                                [t_tokens as c_uint, 1, 1],
+                                [256, 1, 1],
+                                0,
+                                a_bvh,
+                            )?;
+                            launches += 1;
+                        } else if self.paged_qsa_mode && c >= 2 {
                             let max_rows_in_scores =
                                 exact.qsa_idx_scores_f32.byte_len / (score_stride as usize * 4);
                             if t_tokens > max_rows_in_scores {
@@ -12655,6 +12743,59 @@ impl Gfx1201LiveBackend {
             } else {
                 base_kernel
             };
+            // Module #4A (`FERRITE_SWMMAC_24=fp8|int4`): when 2:4 compressed trunk weights
+            // are installed for this `(layer, proj)` and `t_tokens >= 16`, bypass dense
+            // trellis decode / dense GEMM and dispatch native RDNA 4 `v_swmmac` directly.
+            if self.swmmac_24_mode.is_enabled()
+                && t_tokens >= 16
+                && matches!(step.phase, PlanPhase::ExactGdnInProj | PlanPhase::ExactQsaQgProj)
+            {
+                if let Some(layer_idx) = step.layer {
+                    let kind = if step.phase == PlanPhase::ExactGdnInProj {
+                        Swmmac24ProjKind::SsmInz
+                    } else {
+                        Swmmac24ProjKind::AttnQg
+                    };
+                    if let Some(sw) = self
+                        .swmmac_24_layers
+                        .get(&(layer_idx, kind))
+                        .filter(|s| s.mode == self.swmmac_24_mode)
+                    {
+                        if step.kernel == "ferrite_w83_trellis_u5_decode_i8" {
+                            continue;
+                        }
+                        let sw_kernel = match sw.mode {
+                            Swmmac24Mode::Fp8 => SWMMAC_24_FP8_GEMM_BF16_KERNEL,
+                            Swmmac24Mode::Int4 => SWMMAC_24_IU4_GEMM_BF16_KERNEL,
+                            Swmmac24Mode::Off => unreachable!(),
+                        };
+                        let mut a_sw = KernelArgs::new();
+                        a_sw.push(sw.w_comp_ptr());
+                        a_sw.push(sw.w_idx_ptr());
+                        a_sw.push(ctx.arena_base + exact.norm_i8.byte_offset as u64);
+                        a_sw.push(ctx.arena_base + exact.norm_scales.byte_offset as u64);
+                        a_sw.push(sw.w_scales_ptr());
+                        a_sw.push(ctx.arena_base + exact.qkv_bf16.byte_offset as u64);
+                        a_sw.push(t_tokens as u32);
+                        a_sw.push(sw.k_dim);
+                        a_sw.push(sw.n_dim);
+                        emit_one(
+                            target,
+                            launch_stream,
+                            sw_kernel,
+                            step.phase,
+                            step.layer,
+                            [sw.n_dim.div_ceil(128), (t_tokens as u32).div_ceil(16), 1],
+                            [128, 1, 1],
+                            0,
+                            a_sw,
+                        )?;
+                        launches += 1;
+                        continue;
+                    }
+                }
+            }
+
             let mut step_eff = step.clone();
             step_eff.kernel = kernel;
             let ctx_seq = ctx;
@@ -12687,6 +12828,55 @@ impl Gfx1201LiveBackend {
                 args,
             )?;
             launches += 1;
+
+            // Module #3 (`FERRITE_HYBRID_MOE_ZEN5=1`): when a cold LPDDR5X expert route
+            // is armed on `hybrid_moe_runtime`, ship the 4 KiB activation to Zen 5 AVX-512
+            // and fold the 16 KiB `MOVDIR64B` output into `moe_accum_f32` alongside hot MoE.
+            if self.hybrid_moe_zen5
+                && step.phase == PlanPhase::ExactMoeDown
+                && t_tokens == 1
+                && let Some(hm) = self.hybrid_moe_runtime.as_ref()
+                && let Some(cold_exp) = hm.cold_route_expert
+            {
+                let seq = hm.next_seq();
+                let mut a_ship = KernelArgs::new();
+                a_ship.push(ctx.arena_base + exact.norm_i8.byte_offset as u64);
+                a_ship.push(hm.mailbox_dev_ptr());
+                a_ship.push(seq);
+                a_ship.push(cold_exp);
+                a_ship.push(1u32);
+                emit_one(
+                    target,
+                    launch_stream,
+                    HYBRID_MOE_SHIP_ACT_KERNEL,
+                    PlanPhase::ExactMoeDown,
+                    step.layer,
+                    [1, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    a_ship,
+                )?;
+                launches += 1;
+
+                let mut a_fold = KernelArgs::new();
+                a_fold.push(hm.mailbox_dev_ptr());
+                a_fold.push(ctx.arena_base + exact.moe_combined_f32.byte_offset as u64);
+                a_fold.push(seq);
+                a_fold.push(1u32);
+                a_fold.push(hm.timed_out_dev_ptr());
+                emit_one(
+                    target,
+                    launch_stream,
+                    HYBRID_MOE_WAIT_FOLD_KERNEL,
+                    PlanPhase::ExactMoeDown,
+                    step.layer,
+                    [1, 1, 1],
+                    [256, 1, 1],
+                    0,
+                    a_fold,
+                )?;
+                launches += 1;
+            }
             if step.phase == PlanPhase::ExactLmHead
                 && step.kernel == "ferrite_lm_head_i8p_screen"
             {
@@ -14330,17 +14520,24 @@ impl Gfx1201LiveBackend {
             && self.tap_ready_event.is_some()
             && self.ingest_done_event.is_some();
         let cacheable_width = is_cacheable_trunk_width(&key);
+        let dynamic_hybrid_route = self.hybrid_moe_zen5
+            && self
+                .hybrid_moe_runtime
+                .as_ref()
+                .is_some_and(|hm| hm.cold_route_expert.is_some());
         let use_aql = self.aql_tape_enabled
             && !self.aql_init_failed
             && !cpu_seam
             && cacheable_width
             && (1..=128).contains(&batch_tokens)
-            && !self.lora_active();
+            && !self.lora_active()
+            && !dynamic_hybrid_route;
         let hip_graph_eligible = self.exact_hip_graph
             && !cpu_seam
             && cacheable_width
             && (batch_tokens < 256 || self.wide_hip_graph)
-            && !self.lora_active();
+            && !self.lora_active()
+            && !dynamic_hybrid_route;
 
         // 1-lookup steady-state fast paths (bypass exact_graph_seen lookup/update).
         let mut dispatched = false;
@@ -15184,10 +15381,442 @@ impl Gfx1201LiveBackend {
             return Ok(());
         }
         self.lora_fp8 = enabled;
+        self.invalidate_exact_caches();
         if self.lora_active() {
             self.upload_lora_adapter()?;
         }
         Ok(())
+    }
+
+    /// Module #1 Live Online Micro-TTT (`ferrite_lora_fp8_ttt_update_v1`):
+    /// updates the active FP8 LoRA module `slot` IN-PLACE in VRAM using RDNA 4
+    /// hardware stochastic rounding (`v_cvt_sr_fp8_f32`) with ZERO FP32 master
+    /// weights, syncs the updated FP8 bytes back into `self.lora_cache[slot]`,
+    /// and returns the scalar MSE loss before the update.
+    pub fn step_lora_fp8_micro_ttt(
+        &mut self,
+        slot: usize,
+        x_rot_f32: &[f32],
+        target_delta_rot_f32: &[f32],
+        lr: f32,
+        step_seed: u32,
+        use_sr: bool,
+    ) -> Result<f32, EngineError> {
+        if !self.lora_fp8 {
+            return Err(EngineError::Backend(
+                "step_lora_fp8_micro_ttt requires FERRITE_LORA_FP8=1 (FP8 LoRA mode)".into(),
+            ));
+        }
+        let scratch = self
+            .scratch
+            .as_ref()
+            .ok_or_else(|| EngineError::Backend("step_lora_fp8_micro_ttt needs scratch".into()))?;
+        let side_base = self.arena.slice_device_ptr(&scratch.lora_side_branch);
+        if side_base == 0 || slot >= self.lora_cache.len() {
+            return Err(EngineError::Backend(format!(
+                "step_lora_fp8_micro_ttt invalid slot {slot} (cached={})",
+                self.lora_cache.len()
+            )));
+        }
+        let desc_off = slot * (LORA_DESC_SLOT_BYTES / 4);
+        let in_f = self.lora_desc_region[desc_off + 8] as usize;
+        let out_f = self.lora_desc_region[desc_off + 9] as usize;
+        if x_rot_f32.len() < in_f || target_delta_rot_f32.len() < out_f {
+            return Err(EngineError::Backend(format!(
+                "step_lora_fp8_micro_ttt shape mismatch: x={} (need {in_f}), target={} (need {out_f})",
+                x_rot_f32.len(),
+                target_delta_rot_f32.len()
+            )));
+        }
+
+        let (a_len, b_len) = match &self.lora_cache[slot].weights {
+            LoraWeightsPayload::Fp8 { a_rot, b_rot, .. } => {
+                self.rt.memcpy_htod_async(
+                    (side_base + LORA_A_REGION_OFF as u64) as *mut std::ffi::c_void,
+                    a_rot.as_ptr().cast(),
+                    a_rot.len(),
+                    self.stream.handle(),
+                )?;
+                self.rt.memcpy_htod_async(
+                    (side_base + LORA_B_REGION_OFF as u64) as *mut std::ffi::c_void,
+                    b_rot.as_ptr().cast(),
+                    b_rot.len(),
+                    self.stream.handle(),
+                )?;
+                (a_rot.len(), b_rot.len())
+            }
+            LoraWeightsPayload::F32 { .. } => {
+                return Err(EngineError::Backend(
+                    "slot weights are F32; call set_lora_fp8(true) first".into(),
+                ));
+            }
+        };
+        self.rt.memcpy_htod_async(
+            (side_base + LORA_X_REGION_OFF as u64) as *mut std::ffi::c_void,
+            x_rot_f32.as_ptr().cast(),
+            in_f * 4,
+            self.stream.handle(),
+        )?;
+
+        let d_target = alloc_vram_guarded(&self.rt, out_f * 4)?;
+        let d_loss = alloc_vram_guarded(&self.rt, 4)?;
+        self.rt.memcpy_htod_async(
+            d_target.ptr(),
+            target_delta_rot_f32.as_ptr().cast(),
+            out_f * 4,
+            self.stream.handle(),
+        )?;
+
+        let k = self
+            .kernels
+            .kernel(LORA_FP8_TTT_UPDATE_KERNEL)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let mut args = KernelArgs::new();
+        args.push(side_base + (slot * LORA_DESC_SLOT_BYTES) as u64);
+        args.push(side_base);
+        args.push(d_target.ptr() as u64);
+        args.push(d_loss.ptr() as u64);
+        args.push(lr);
+        args.push(step_seed);
+        args.push(u32::from(use_sr));
+        launch_kernel(k, [1, 1, 1], [256, 1, 1], 0, self.stream.handle(), &mut args)?;
+
+        let mut loss = 0.0f32;
+        self.rt.memcpy_dtoh_async(
+            std::ptr::addr_of_mut!(loss).cast(),
+            d_loss.ptr(),
+            4,
+            self.stream.handle(),
+        )?;
+        let mut new_a = vec![0u8; a_len];
+        let mut new_b = vec![0u8; b_len];
+        self.rt.memcpy_dtoh_async(
+            new_a.as_mut_ptr().cast(),
+            (side_base + LORA_A_REGION_OFF as u64) as *const std::ffi::c_void,
+            a_len,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_dtoh_async(
+            new_b.as_mut_ptr().cast(),
+            (side_base + LORA_B_REGION_OFF as u64) as *const std::ffi::c_void,
+            b_len,
+            self.stream.handle(),
+        )?;
+        self.stream.synchronize().map_err(EngineError::Hal)?;
+
+        if let LoraWeightsPayload::Fp8 { a_rot, b_rot, .. } = &mut self.lora_cache[slot].weights {
+            *a_rot = new_a;
+            *b_rot = new_b;
+        }
+        Ok(loss)
+    }
+
+    // -------------------------------------------------------------------------
+    // Modules #2, #3, #4A, #4B, #5 — Live Opt-In Runtime Control Surface
+    // -------------------------------------------------------------------------
+
+    /// Module #2: toggle direct-HIP hardware BVH8 RT-QSA indexing (clears cached graphs).
+    pub fn set_rt_qsa_bvh8(&mut self, enabled: bool) {
+        if self.rt_qsa_bvh8 != enabled {
+            self.rt_qsa_bvh8 = enabled;
+            self.invalidate_exact_caches();
+        }
+    }
+
+    /// Module #2: count of QSA layers with a built device-resident BVH8 index.
+    pub fn rt_qsa_bvh8_ready_layers(&self) -> usize {
+        self.rt_qsa_bvh8_layers.iter().filter(|l| l.is_some()).count()
+    }
+
+    /// Module #2: build and upload a hardware BVH8 tree for one QSA layer (`0..10`)
+    /// from host BF16 block keys (`[n_pages, 128] u16`) and invalidate cached graphs.
+    pub fn rebuild_rt_qsa_bvh8_layer(
+        &mut self,
+        qsa_layer_idx: usize,
+        blk_k_bf16: &[u16],
+        n_pages: usize,
+        box_radius: f32,
+    ) -> Result<(), EngineError> {
+        let layer = RtQsaBvh8DeviceLayer::build_and_upload(
+            &self.rt,
+            &self.stream,
+            blk_k_bf16,
+            n_pages,
+            box_radius,
+        )?;
+        if self.rt_qsa_bvh8_layers.len() <= qsa_layer_idx {
+            self.rt_qsa_bvh8_layers.resize_with(qsa_layer_idx + 1, || None);
+        }
+        self.rt_qsa_bvh8_layers[qsa_layer_idx] = Some(layer);
+        self.invalidate_exact_caches();
+        Ok(())
+    }
+
+    /// Module #2: download live device block keys from `exact_scratch.qsa_idx_blk_k_all`
+    /// for all QSA layers of `seq_slot` and rebuild hardware BVH8 trees on-device.
+    pub fn sync_rt_qsa_bvh8_from_device(
+        &mut self,
+        seq_slot: usize,
+        n_pages: usize,
+        box_radius: f32,
+    ) -> Result<usize, EngineError> {
+        if !self.rt_qsa_bvh8 || n_pages == 0 {
+            return Ok(0);
+        }
+        let exact = self
+            .exact_scratch
+            .as_ref()
+            .ok_or_else(|| EngineError::Backend("sync_rt_qsa_bvh8_from_device needs exact scratch".into()))?;
+        let n_qsa_layers = self.cfg_snapshot.n_layers / 4;
+        let carved_ns = exact.n_seqs.max(1) as u64;
+        let max_pages = exact.qsa_pages.max(1);
+        let copy_pages = n_pages.min(max_pages);
+        let base_all = self.arena.slice_device_ptr(&exact.qsa_idx_blk_k_all);
+        let mut host_k = vec![0u16; copy_pages * 128];
+        let mut rebuilt = 0usize;
+
+        for qsa_idx in 0..n_qsa_layers {
+            let src = if self.paged_qsa_mode {
+                base_all + (qsa_idx as u64) * (max_pages as u64) * (128 * 2)
+            } else {
+                let slot_idx = (qsa_idx as u64) * carved_ns + (seq_slot as u64);
+                base_all + slot_idx * (max_pages as u64) * (128 * 2)
+            };
+            self.rt.memcpy_dtoh_async(
+                host_k.as_mut_ptr().cast(),
+                src as *const std::ffi::c_void,
+                copy_pages * 128 * 2,
+                self.stream.handle(),
+            )?;
+            self.stream.synchronize().map_err(EngineError::Hal)?;
+            let layer = RtQsaBvh8DeviceLayer::build_and_upload(
+                &self.rt,
+                &self.stream,
+                &host_k,
+                copy_pages,
+                box_radius,
+            )?;
+            if self.rt_qsa_bvh8_layers.len() <= qsa_idx {
+                self.rt_qsa_bvh8_layers.resize_with(qsa_idx + 1, || None);
+            }
+            self.rt_qsa_bvh8_layers[qsa_idx] = Some(layer);
+            rebuilt += 1;
+        }
+        self.invalidate_exact_caches();
+        Ok(rebuilt)
+    }
+
+    /// Module #2: configured box radius from `FERRITE_RT_QSA_BVH8_RADIUS` (default `0.20`).
+    pub fn rt_qsa_bvh8_radius(&self) -> f32 {
+        rt_qsa_bvh8_radius_from_env()
+    }
+
+    /// Module #4A: override 2:4 sparse SWMMAC mode (`Off`, `Fp8`, `Int4`).
+    pub fn set_swmmac_24_mode(&mut self, mode: Swmmac24Mode) {
+        if self.swmmac_24_mode != mode {
+            self.swmmac_24_mode = mode;
+            self.invalidate_exact_caches();
+        }
+    }
+
+    /// Module #4A: prune & pack one trunk projection (`ssm_inz` or `attn_qg`) to 2:4
+    /// structured-sparse FP8 (`1.60x` smaller) or INT4 (`2.67x` smaller) and upload to VRAM.
+    pub fn install_swmmac_24_projection(
+        &mut self,
+        layer: usize,
+        kind: Swmmac24ProjKind,
+        weights_f32: &[f32],
+        n_dim: usize,
+        k_dim: usize,
+    ) -> Result<usize, EngineError> {
+        let mode = self.swmmac_24_mode;
+        let dev = Swmmac24DeviceLayer::build_and_upload(
+            &self.rt,
+            &self.stream,
+            mode,
+            weights_f32,
+            n_dim,
+            k_dim,
+        )?;
+        let bytes = dev.total_vram_bytes;
+        self.swmmac_24_layers.insert((layer, kind), dev);
+        self.invalidate_exact_caches();
+        Ok(bytes)
+    }
+
+    /// Module #4A: count of trunk projections installed as 2:4 compressed SWMMAC layers.
+    pub fn swmmac_24_installed_count(&self) -> usize {
+        self.swmmac_24_layers.len()
+    }
+
+    /// Module #3: toggle activation-shipped Zen 5 cold-MoE runtime.
+    pub fn set_hybrid_moe_zen5(&mut self, enabled: bool) {
+        if self.hybrid_moe_zen5 != enabled {
+            self.hybrid_moe_zen5 = enabled;
+            self.invalidate_exact_caches();
+        }
+    }
+
+    /// Module #3: start the 8-core CCD0 Zen 5 AVX-512 cold-expert server and
+    /// coherent PCIe mailbox on this backend.
+    pub fn enable_hybrid_moe_zen5(
+        &mut self,
+        pool_bytes: Vec<u8>,
+        n_experts: usize,
+    ) -> Result<(), EngineError> {
+        let state = HybridMoeZen5DeviceState::start(&self.rt, pool_bytes, n_experts)?;
+        self.hybrid_moe_runtime = Some(state);
+        self.hybrid_moe_zen5 = true;
+        self.invalidate_exact_caches();
+        Ok(())
+    }
+
+    /// Module #3: arm or disarm a cold LPDDR5X expert route inside `ExactMoeDown`.
+    pub fn set_hybrid_moe_cold_route(&mut self, expert_idx: Option<u32>) {
+        if let Some(hm) = self.hybrid_moe_runtime.as_mut() {
+            hm.cold_route_expert = expert_idx;
+            self.invalidate_exact_caches();
+        }
+    }
+
+    pub fn hybrid_moe_zen5_ready(&self) -> bool {
+        self.hybrid_moe_runtime.is_some()
+    }
+
+    /// Module #3: dispatch one live cold 12 MiB MoE expert from R9700 -> Zen 5 AVX-512 -> R9700
+    /// via coherent 4 KiB mailbox + `MOVDIR64B`, failing closed on watchdog timeout.
+    pub fn dispatch_hybrid_moe_cold_expert(
+        &mut self,
+        x_i8_dev: u64,
+        out_f32_dev: u64,
+        expert_idx: u32,
+        accumulate: bool,
+    ) -> Result<(), EngineError> {
+        let hm = self.hybrid_moe_runtime.as_mut().ok_or_else(|| {
+            EngineError::Backend("hybrid_moe_runtime not started; call enable_hybrid_moe_zen5".into())
+        })?;
+        let seq = hm.next_seq();
+        let mb_ptr = hm.mailbox_dev_ptr();
+        let to_ptr = hm.timed_out_dev_ptr();
+
+        let k_ship = self
+            .kernels
+            .kernel(HYBRID_MOE_SHIP_ACT_KERNEL)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+        let k_wait = self
+            .kernels
+            .kernel(HYBRID_MOE_WAIT_FOLD_KERNEL)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+
+        let mut a_ship = KernelArgs::new();
+        a_ship.push(x_i8_dev);
+        a_ship.push(mb_ptr);
+        a_ship.push(seq);
+        a_ship.push(expert_idx);
+        a_ship.push(1u32); // mode 1 = full 12 MiB SwiGLU
+        launch_kernel(k_ship, [1, 1, 1], [256, 1, 1], 0, self.stream.handle(), &mut a_ship)?;
+
+        let mut a_wait = KernelArgs::new();
+        a_wait.push(mb_ptr);
+        a_wait.push(out_f32_dev);
+        a_wait.push(seq);
+        a_wait.push(u32::from(accumulate));
+        a_wait.push(to_ptr);
+        launch_kernel(k_wait, [1, 1, 1], [256, 1, 1], 0, self.stream.handle(), &mut a_wait)?;
+
+        let mut timed_out = 0u32;
+        self.rt.memcpy_dtoh_async(
+            std::ptr::addr_of_mut!(timed_out).cast(),
+            to_ptr as *const std::ffi::c_void,
+            4,
+            self.stream.handle(),
+        )?;
+        self.stream.synchronize().map_err(EngineError::Hal)?;
+        if timed_out != 0 {
+            return Err(EngineError::Backend(
+                "Hybrid MoE Zen 5 watchdog timeout waiting for CPU completion".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Module #4B: initialize the live multi-producer HSA AQL hardware-doorbell queue.
+    pub fn init_gpu_aql_autonomous(&mut self) -> Result<HsaGpuDoorbellEndpoints, EngineError> {
+        let state = GpuAutonomousAqlDeviceState::init()?;
+        let ep = state.endpoints();
+        self.gpu_aql_autonomous = Some(state);
+        self.gpu_aql_self_enqueue = true;
+        Ok(ep)
+    }
+
+    pub fn gpu_aql_autonomous_endpoints(&self) -> Option<HsaGpuDoorbellEndpoints> {
+        self.gpu_aql_autonomous.as_ref().map(|s| s.endpoints())
+    }
+
+    /// Module #4B: execute an autonomous GPU-self-enqueued multi-layer MoE pass
+    /// (`1` CPU submit + `1` sync; CUs emit all dynamic packets & ring CP doorbell).
+    pub fn execute_gpu_aql_autonomous_moe(
+        &mut self,
+        seed: u64,
+        early_exit_layers: u32,
+    ) -> Result<Vec<u64>, EngineError> {
+        let state = self.gpu_aql_autonomous.as_mut().ok_or_else(|| {
+            EngineError::Backend("gpu_aql_autonomous not initialized; call init_gpu_aql_autonomous".into())
+        })?;
+        state.execute_moe_pass(seed, early_exit_layers)
+    }
+
+    /// Module #5A: open `/dev/accel/accel0` XDNA 2 NPU, query telemetry, and verify
+    /// zero-copy `PRIME DMA-BUF` GPUVM bind on R9700 (`0x7551`).
+    pub fn init_xdna2_hippocampus(&mut self) -> Result<Xdna2Telemetry, EngineError> {
+        let state = Xdna2HippocampusDeviceState::open_and_verify()?;
+        let tel = state.telemetry.clone();
+        self.xdna2_runtime = Some(state);
+        self.xdna2_hippocampus = true;
+        Ok(tel)
+    }
+
+    pub fn xdna2_telemetry(&self) -> Option<&Xdna2Telemetry> {
+        self.xdna2_runtime.as_ref().map(|s| &s.telemetry)
+    }
+
+    /// Module #5B: open Strix Halo (`0x1586`) `VPE 6.1` fixed-function vision engine.
+    pub fn init_vpe61_vision(
+        &mut self,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+    ) -> Result<String, EngineError> {
+        let (path, _) = find_render_node_by_pci_id("0x1586").ok_or_else(|| {
+            EngineError::Backend("Strix Halo 8060S (0x1586) render node not found for VPE 6.1".into())
+        })?;
+        let engine = Vpe61VisionEngine::open(&path, src_w, src_h, dst_w, dst_h)
+            .map_err(EngineError::Hal)?;
+        let vendor = engine.vendor().to_owned();
+        self.vpe61_runtime = Some(engine);
+        self.vpe61_vision = true;
+        Ok(vendor)
+    }
+
+    /// Module #5B: run one hardware `VPE 6.1` ROI crop+scale+CSC pass and export
+    /// the live output surface as a zero-copy `DRM_PRIME_2` `DMA-BUF`.
+    pub fn process_vpe61_frame_zero_copy(
+        &self,
+        roi: VaRect,
+    ) -> Result<(u64, VpeExportedPrime), EngineError> {
+        let engine = self.vpe61_runtime.as_ref().ok_or_else(|| {
+            EngineError::Backend("vpe61_runtime not initialized; call init_vpe61_vision".into())
+        })?;
+        engine.process_and_export_prime(roi).map_err(EngineError::Hal)
+    }
+
+    /// Module #5B: populate the VPE 6.1 input surface with a deterministic NV12 test frame.
+    pub fn fill_vpe61_test_nv12(&self) -> Result<(Vec<u8>, Vec<u8>), EngineError> {
+        let engine = self.vpe61_runtime.as_ref().ok_or_else(|| {
+            EngineError::Backend("vpe61_runtime not initialized; call init_vpe61_vision".into())
+        })?;
+        engine.fill_test_nv12().map_err(EngineError::Hal)
     }
 
     /// Device base address of the carved `lora_side_branch` scratch plane (`0` when uncarved).
@@ -16408,13 +17037,12 @@ long fake_get(const char* name) {{
         // + Ferrite v0.3 Tier 2 (+3: ferrite_lora_side_branch_v1,
         //   ferrite_lora_fp8_side_branch_v1, ferrite_lora_fp8_ttt_update_v1)
         // + Module #2 RT-QSA BVH8 (+1: ferrite_rt_qsa_bvh8_select_top512_v1)
-        // + Module #4A 2:4 Sparse SWMMAC (+2: ferrite_swmmac_24_fp8_gemm_64cu,
-        //   ferrite_swmmac_24_iu4_gemm_64cu)
+        // + Module #4A 2:4 Sparse SWMMAC (+4: f32 & row-major bf16 FP8/INT4 GEMM)
         // + Module #3 Hybrid MoE Bridge (+4: ship_act, wait_fold, lut4_gate_up, lut4_down)
         // + Module #4B Autonomous GPU AQL (+3: moe_expert_worker, moe_router_cpu,
         //   moe_router_autonomous).
-        // -> 295 entry points.
-        assert_eq!(names.len(), 295, "the manifest carries 295 entry points");
+        // -> 297 entry points.
+        assert_eq!(names.len(), 297, "the manifest carries 297 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -16423,7 +17051,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 295);
+        assert_eq!(table.len(), 297);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -22093,5 +22721,104 @@ long fake_get(const char* name) {{
         }
         assert!(backend.exact_graph_seen.contains_key(&mk(1)));
         assert!(backend.exact_graph_seen.contains_key(&mk(2)));
+    }
+
+    #[test]
+    fn novel_silicon_modules_wire_cleanly_into_exact_tape_with_zero_idle_overhead() {
+        let _guard = FAKE_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = fake_live();
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        let upload = synthetic_w5_plan();
+        let kernels = LoadedKernelTable::load_from_paths(
+            &rt,
+            &fake_module_specs()
+                .iter()
+                .map(|(p, k)| (*p, k.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut backend = Gfx1201LiveBackend::new_with_bindings_exact_paged_with_lora(
+            rt.clone(),
+            kernels,
+            1024 * 1024 * 1024,
+            &cfg,
+            16,
+            1,
+            256,
+            false,
+            &upload,
+            None,
+        )
+        .expect("fake exact backend must build");
+
+        // 1. Default idle contract: zero device allocations for any novel module.
+        assert_eq!(backend.rt_qsa_bvh8_ready_layers(), 0);
+        assert_eq!(backend.swmmac_24_installed_count(), 0);
+        assert!(!backend.hybrid_moe_zen5_ready());
+        assert!(backend.gpu_aql_autonomous_endpoints().is_none());
+        assert!(backend.xdna2_telemetry().is_none());
+
+        // 2. Module #2 RT-QSA BVH8: when enabled and built for all QSA layers,
+        //    `record_exact_steps_for_aql` dispatches `ferrite_rt_qsa_bvh8_select_top512_v1`
+        //    with exact 14 args in place of `ferrite_w97_qsa_score_pages_paged_bf16_wmma` + select!
+        backend.set_qsa_indexer(true);
+        backend.qsa_score_bucket = 16384;
+        {
+            let exact = backend.exact_scratch.as_mut().unwrap();
+            exact.qsa_pages = 16384;
+            exact.qsa_idx_scores_f32.byte_len = 40 * 1024 * 1024;
+        }
+        let dummy_k = vec![0x3c00u16; 64 * 128];
+        backend.set_rt_qsa_bvh8(true);
+        for q in 0..(cfg.n_layers / 4) {
+            backend
+                .rebuild_rt_qsa_bvh8_layer(q, &dummy_k, 64, 0.20)
+                .expect("rebuild BVH8 layer");
+        }
+        assert_eq!(backend.rt_qsa_bvh8_ready_layers(), cfg.n_layers / 4);
+        let rec_bvh = backend
+            .record_exact_steps_for_aql(1, true, true, false)
+            .expect("record exact steps with RT-QSA BVH8");
+        let bvh_steps: Vec<_> = rec_bvh
+            .iter()
+            .filter(|s| s.kernel == RT_QSA_BVH8_SELECT_KERNEL)
+            .collect();
+        assert_eq!(bvh_steps.len(), cfg.n_layers / 4, "all 10 QSA layers must dispatch BVH8");
+        assert!(bvh_steps.iter().all(|s| s.args.count() == 14 && s.block == [256, 1, 1]));
+        assert!(
+            !rec_bvh
+                .iter()
+                .any(|s| s.kernel == "ferrite_w97_qsa_score_pages_paged_bf16_wmma"),
+            "linear WMMA scorer must be bypassed when BVH8 is active on all layers"
+        );
+
+        // 3. Module #4A 2:4 Sparse SWMMAC: install FP8 & INT4 on layer 0 (`ssm_inz`)
+        //    and layer 3 (`attn_qg`) and verify exact 9-arg tape dispatch at T=16!
+        let tiny_w = vec![0.25f32; 64 * 128];
+        backend.set_swmmac_24_mode(Swmmac24Mode::Fp8);
+        let bytes_fp8 = backend
+            .install_swmmac_24_projection(0, Swmmac24ProjKind::SsmInz, &tiny_w, 64, 128)
+            .expect("install 2:4 FP8 ssm_inz");
+        assert!(bytes_fp8 > 0);
+        let rec_fp8 = backend
+            .record_exact_steps_for_aql(16, true, true, false)
+            .expect("record exact steps with 2:4 FP8 SWMMAC");
+        assert!(
+            rec_fp8.iter().any(|s| s.kernel == SWMMAC_24_FP8_GEMM_BF16_KERNEL && s.layer == Some(0) && s.args.count() == 9),
+            "layer 0 ExactGdnInProj at T=16 must dispatch row-major BF16 2:4 FP8 SWMMAC"
+        );
+
+        backend.set_swmmac_24_mode(Swmmac24Mode::Int4);
+        let bytes_iu4 = backend
+            .install_swmmac_24_projection(3, Swmmac24ProjKind::AttnQg, &tiny_w, 64, 128)
+            .expect("install 2:4 INT4 attn_qg");
+        assert!(bytes_iu4 < bytes_fp8, "INT4 2:4 weights must be smaller than FP8 2:4");
+        let rec_iu4 = backend
+            .record_exact_steps_for_aql(16, true, true, false)
+            .expect("record exact steps with 2:4 INT4 SWMMAC");
+        assert!(
+            rec_iu4.iter().any(|s| s.kernel == SWMMAC_24_IU4_GEMM_BF16_KERNEL && s.layer == Some(3) && s.args.count() == 9),
+            "layer 3 ExactQsaQgProj at T=16 must dispatch row-major BF16 2:4 INT4 SWMMAC"
+        );
     }
 }

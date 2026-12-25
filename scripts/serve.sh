@@ -28,6 +28,16 @@
 #   FERRITE_PREFILL_CHUNK=2048  Prefill chunk width (tokens)
 #   FERRITE_WIDE_HIP_GRAPH=1    Enable HIP graph capture for wide prefill chunks
 #   FERRITE_QSA_SPLITKV4=1      Split-KV QSA attention for long context
+#
+# Opt-in AMD silicon acceleration modules (all default off, 0 B idle overhead):
+#   FERRITE_LORA_PATH=<file>    Optional safetensors LoRA adapter (passed via --lora)
+#   FERRITE_LORA_FP8=1          Module #1: Cooperative Wave32 FP8 LoRA + stochastic Micro-TTT
+#   FERRITE_RT_QSA_BVH8=1       Module #2: Direct-HIP RDNA 4 hardware BVH8 RT-QSA indexer
+#   FERRITE_HYBRID_MOE_ZEN5=1   Module #3: Activation-shipped R9700 <-> Zen 5 cold MoE bridge
+#   FERRITE_SWMMAC_24=fp8|int4  Module #4A: Native RDNA 4 2:4 structured-sparse SWMMAC GEMM
+#   FERRITE_GPU_AQL_SELF_ENQUEUE=1 Module #4B: Autonomous GPU hardware-doorbell HSA AQL
+#   FERRITE_XDNA2_HIPPOCAMPUS=1 Module #5A: Zero-copy PRIME DMA-BUF XDNA 2 NPU fabric
+#   FERRITE_VPE61_VISION=1      Module #5B: Hardware VPE 6.1 zero-copy vision front-end
 
 set -euo pipefail
 
