@@ -630,16 +630,18 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_w88_gdn_wy_scan_c64_v4",
         ],
     },
-    // Ferrite v0.3 Tier 2 — the on-device LoRA side branch: the two-GEMV
-    // apply over the FWHT-128-precomputed A_rot / B_rot planes
-    // (`ferrite_lora_side_branch.hip`, matching `lora_apply.rs`). The
-    // plan tape routes every ACTIVE adapter's mapped phases through it
-    // (`LoraRuntime::extend_plan` -> `PlanPhase::LoraSideBranch`); idle
-    // carries zero steps and pays zero overhead. This bundle adds
-    // EXACTLY 1 kernel (manifest total: 277 -> 278 across 23 bundles).
+    // Ferrite v0.3 Tier 2 — the on-device LoRA side branch (FP32 v1,
+    // cooperative Wave32 FP8 v1, and zero-master-weight stochastic FP8
+    // Micro-TTT update v1 in `ferrite_lora_side_branch.hip`). The plan
+    // tape routes active adapter projections through `PlanPhase::LoraSideBranch`;
+    // idle carries zero steps and pays zero overhead.
     KernelBundleSpec {
         bundle_name: "ferrite_lora_side_branch",
         hsaco_path: option_env!("FERRITE_LORA_SIDE_BRANCH_HSACO"),
-        expected_kernels: &["ferrite_lora_side_branch_v1"],
+        expected_kernels: &[
+            "ferrite_lora_side_branch_v1",
+            "ferrite_lora_fp8_side_branch_v1",
+            "ferrite_lora_fp8_ttt_update_v1",
+        ],
     },
 ];

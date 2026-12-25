@@ -112,10 +112,18 @@ use crate::forward_plan::{
 use crate::layer_bindings::{
     ActivationScratchLayout, ExactScratchLayout, EXACT_HC_LOW_RANK,
     EXACT_QSA_PAGE_SLOTS, EXACT_QSA_SELECTED_STRIDE, GDN_CONV_CHANNELS, GDN_CONV_MAX_SPEC,
-    GDN_STATE_MIN_HEADS, LORA_DESC_SLOT_BYTES, ModelWeightBindings, QSA_NORM_KV_HEADS,
-    QSA_NORM_Q_HEADS, QSA_NORM_TASKS, QSA_ROPE_ROWS, compute_device_layout,
-    qsa_fill_selected_pages, qsa_page_mapping, qsa_pages_from_env, rope_cos_at, rope_sin_at,
+    GDN_STATE_MIN_HEADS, LORA_A_BYTES, LORA_B_BYTES, LORA_DESC_BYTES, LORA_DESC_SLOT_BYTES,
+    LORA_MAX_IN, ModelWeightBindings, QSA_NORM_KV_HEADS, QSA_NORM_Q_HEADS, QSA_NORM_TASKS,
+    QSA_ROPE_ROWS, compute_device_layout, lora_enabled_from_env, qsa_fill_selected_pages,
+    qsa_page_mapping, qsa_pages_from_env, rope_cos_at, rope_sin_at,
 };
+use crate::lora::LoraError;
+use crate::lora_fp8_ttt::{
+    LORA_FP8_SIDE_BRANCH_KERNEL, RotatedFp8SideBranch, lora_fp8_enabled_from_env,
+    lora_ttt_headroom_from_env,
+};
+use crate::lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
+use std::path::Path;
 #[cfg(test)]
 use crate::layer_bindings::EXACT_QSA_MAX_PAGES;
 use crate::model::Qwen4ModelConfig;
@@ -549,6 +557,10 @@ pub struct ExactStepCtx<'a> {
     /// Wave 75D: persistent single-launch MoE tail active (`ferrite_pk_moe_u4_t8`
     /// wrote `moe_combined_f32` at `top_k = 1`).
     pub pk_moe: bool,
+    /// Ferrite v0.3 Tier 2 (live): the `lora_side_branch` scratch plane's
+    /// device base (`0` when idle / uncarved). A `LoraSideBranch` step reads
+    /// its 16-word descriptor slot at `lora_side_base + lora_slot * 64`.
+    pub lora_side_base: u64,
 }
 
 /// Wave 32A: device addresses of the speculative rollback planes, carved
@@ -1101,10 +1113,12 @@ fn grouped_m16_groups(t_tokens: usize) -> c_uint {
 /// remaining manifest kernel (the Wave32 pair set) is `__launch_bounds__(32)`.
 fn kernel_block_threads(kernel: &str) -> c_uint {
     match kernel {
-        // Ferrite v0.3 Tier 2: the LoRA side branch runs 8 waves (256
-        // threads) — the rank tiling and the output-row stride are
-        // blockDim-dynamic (ferrite_lora_side_branch.hip).
-        "ferrite_lora_side_branch_v1" => 256,
+        // Ferrite v0.3 Tier 2: the LoRA side-branch kernels (FP32 v1,
+        // cooperative Wave32 FP8 v1, and stochastic FP8 Micro-TTT v1) all run
+        // 8 waves (256 threads) per token.
+        "ferrite_lora_side_branch_v1"
+        | "ferrite_lora_fp8_side_branch_v1"
+        | "ferrite_lora_fp8_ttt_update_v1" => 256,
         // Wave 11: the fused router runs 16 waves per token (512 threads;
         // dynamically compatible with 256-thread callers via blockDim.x).
         "ferrite_hc_read_rmsnorm_had_i8" => 512,
@@ -2265,6 +2279,11 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         // Block 256: the Wave 32A exact-tape DFlash2 tap gather (flat copy
         // of T * hidden bf16 elements, same as the Wave 18 lean tape).
         "ferrite_dflash2_tap_gather" => 256,
+        // Ferrite v0.3 Tier 2 (live): FP32, cooperative Wave32 FP8, and
+        // stochastic FP8 Micro-TTT side-branch kernels (256 threads = 8 waves).
+        "ferrite_lora_side_branch_v1"
+        | "ferrite_lora_fp8_side_branch_v1"
+        | "ferrite_lora_fp8_ttt_update_v1" => 256,
         // Block 256: the Wave 30B multiseq companions (the QK-norm/KV
         // store and the PLE conv inject keep their single twins' block).
         "ferrite_qknorm_rope_kv_store_exact_i8_multiseq"
@@ -3040,6 +3059,8 @@ pub(crate) fn exact_dispatch_geometry(
         PlanPhase::DflashTapGather => {
             [((slots as u64 * off.hidden) / 256).max(1) as c_uint, 1, 1]
         }
+        // Ferrite v0.3 Tier 2 (live): one 256-thread workgroup per token.
+        PlanPhase::LoraSideBranch => [slots, 1, 1],
         other => panic!("exact tape: unexpected phase {other:?}"),
     };
     // Wave 30A: the batched dense companions tile tokens 8-per-workgroup-row
@@ -5108,6 +5129,16 @@ pub(crate) fn pack_exact_args(
             args.push(ctx.cfg.hidden_size as u32); // hidden_size
             args.push(t as u32); // n_tokens
         }
+        // Ferrite v0.3 Tier 2 (live): 3-arg ABI (desc, side_base, n_tokens)
+        // shared by both `ferrite_lora_side_branch_v1` (FP32) and
+        // `ferrite_lora_fp8_side_branch_v1` (cooperative Wave32 FP8).
+        PlanPhase::LoraSideBranch => {
+            let slot = step.lora_slot.expect("LoraSideBranch step needs lora_slot");
+            let base = ctx.lora_side_base;
+            args.push(base + (slot * LORA_DESC_SLOT_BYTES) as u64); // desc
+            args.push(base); // side_base
+            args.push(t as u32); // n_tokens
+        }
         other => panic!("exact tape: unhandled phase {other:?} with kernel {}", step.kernel),
     }
     // Wave 30A: every batched companion carries the trailing `t_total`
@@ -5742,6 +5773,42 @@ impl AqlTrunkState {
 /// over the upload plan). With both present, every dispatched
 /// [`KernelStep`] packs per-phase real device pointers into its
 /// [`KernelArgs`] instead of the Slice-A placeholder quad.
+/// Per-module weight payload cached host-side for the active LoRA adapter.
+/// FP8 mode (`FERRITE_LORA_FP8=1`) cuts both VRAM footprint and per-module H2D
+/// traffic by 4x relative to FP32.
+#[derive(Clone, Debug)]
+enum LoraWeightsPayload {
+    F32 {
+        a_rot: Vec<f32>,
+        b_rot: Vec<f32>,
+    },
+    Fp8 {
+        a_rot: Vec<u8>,
+        b_rot: Vec<u8>,
+        #[allow(dead_code)]
+        a_scale: f32,
+        #[allow(dead_code)]
+        b_scale: f32,
+    },
+}
+
+/// One adapter module's uploaded side-branch working set.
+#[derive(Clone, Debug)]
+struct LoraModuleCache {
+    weights: LoraWeightsPayload,
+    /// Projection input plane device address (`norm_i8`).
+    in_off: u64,
+    /// Per-128-block input scale plane device address (`norm_scales`).
+    in_scales_off: u64,
+    /// Input width in f32 elements (`in_features`).
+    in_width: usize,
+}
+
+/// Fixed region byte offsets inside `lora_side_branch` scratch plane.
+const LORA_A_REGION_OFF: usize = LORA_DESC_BYTES;
+const LORA_B_REGION_OFF: usize = LORA_DESC_BYTES + LORA_A_BYTES;
+const LORA_X_REGION_OFF: usize = LORA_DESC_BYTES + LORA_A_BYTES + LORA_B_BYTES;
+
 pub struct Gfx1201LiveBackend {
     rt: Arc<HipRuntime>,
     stream: HipStreamGuard,
@@ -5876,6 +5943,19 @@ pub struct Gfx1201LiveBackend {
     /// before the freeze by [`Gfx1201LiveBackend::new_with_bindings_exact`].
     /// `None` keeps the compact-tape dispatch.
     exact_scratch: Option<ExactScratchLayout>,
+    /// Ferrite v0.3 Tier 2 (live): runtime LoRA adapter state (idle = zero overhead).
+    lora: LoraRuntime,
+    /// Active adapter's per-module cached weights and input plane addresses.
+    lora_cache: Vec<LoraModuleCache>,
+    /// Host copy of the 64 KiB descriptor region, re-uploaded once per step
+    /// ahead of side-branch launches in case weight streaming overlapped it.
+    lora_desc_region: Vec<u32>,
+    /// When `true` (`FERRITE_LORA_FP8=1`), dispatch `ferrite_lora_fp8_side_branch_v1`
+    /// with 4x smaller E4M3FN weights and per-matrix scales in `desc[12..=13]`.
+    lora_fp8: bool,
+    /// Dynamic-range headroom factor reserved when packing FP8 LoRA weights
+    /// (`FERRITE_LORA_TTT_HEADROOM`, default `2.0`).
+    lora_ttt_headroom: f32,
     /// Wave 32A: the speculative rollback snapshot planes (`Some` after
     /// [`enable_dflash2_spec`](Self::enable_dflash2_spec): the exact trunk
     /// then runs the tap-gather + state-snapshot spec tape). `spec_buf`
@@ -6228,6 +6308,11 @@ impl Gfx1201LiveBackend {
             gdn_n_v_heads: pinned_cfg.n_v_heads.max(GDN_STATE_MIN_HEADS) as u32,
             scratch: None,
             exact_scratch: None,
+            lora: LoraRuntime::new(),
+            lora_cache: Vec::new(),
+            lora_desc_region: Vec::new(),
+            lora_fp8: lora_fp8_enabled_from_env(),
+            lora_ttt_headroom: lora_ttt_headroom_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -6525,6 +6610,11 @@ impl Gfx1201LiveBackend {
             gdn_n_v_heads: cfg.n_v_heads.max(GDN_STATE_MIN_HEADS) as u32,
             scratch: Some(scratch),
             exact_scratch: None,
+            lora: LoraRuntime::new(),
+            lora_cache: Vec::new(),
+            lora_desc_region: Vec::new(),
+            lora_fp8: lora_fp8_enabled_from_env(),
+            lora_ttt_headroom: lora_ttt_headroom_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -10761,6 +10851,7 @@ impl Gfx1201LiveBackend {
             n_seqs,
             qsa_pages,
             false,
+            lora_enabled_from_env(),
             plan,
             rad,
         )
@@ -10781,6 +10872,36 @@ impl Gfx1201LiveBackend {
         plan: &WeightUploadPlan,
         rad: Option<&RadContainer>,
     ) -> Result<Self, EngineError> {
+        Self::new_with_bindings_exact_paged_with_lora(
+            rt,
+            kernels,
+            capacity_bytes,
+            cfg,
+            max_t,
+            n_seqs,
+            pool_pages,
+            lora_enabled_from_env(),
+            plan,
+            rad,
+        )
+    }
+
+    /// Build the live exact-trunk paged backend with explicit `with_lora`
+    /// scratch carving (`true` when `--lora` or `FERRITE_ENABLE_LORA=1` is set;
+    /// `false` keeps the idle 0-byte `lora_side_branch` carve).
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_bindings_exact_paged_with_lora(
+        rt: Arc<HipRuntime>,
+        kernels: LoadedKernelTable,
+        capacity_bytes: usize,
+        cfg: &Qwen4ModelConfig,
+        max_t: usize,
+        n_seqs: usize,
+        pool_pages: usize,
+        with_lora: bool,
+        plan: &WeightUploadPlan,
+        rad: Option<&RadContainer>,
+    ) -> Result<Self, EngineError> {
         validate_paged_kv_dtype(ferrite_kv::KvDtype::from_env())?;
         Self::new_with_bindings_exact_inner(
             rt,
@@ -10791,6 +10912,7 @@ impl Gfx1201LiveBackend {
             n_seqs,
             pool_pages,
             true,
+            with_lora,
             plan,
             rad,
         )
@@ -10806,6 +10928,7 @@ impl Gfx1201LiveBackend {
         n_seqs: usize,
         qsa_pages: usize,
         paged_qsa_mode: bool,
+        with_lora: bool,
         plan: &WeightUploadPlan,
         rad: Option<&RadContainer>,
     ) -> Result<Self, EngineError> {
@@ -10845,8 +10968,14 @@ impl Gfx1201LiveBackend {
         let ple_dev = arena.carve_f32(PLE_INJECT_WORDS)?;
         let samples_dev =
             arena.carve_bytes(SAMPLED_TOKEN_CAPACITY * std::mem::size_of::<u32>(), 256)?;
-        let scratch = ActivationScratchLayout::carve(&mut arena, cfg, max_t)
-            .map_err(EngineError::Hal)?;
+        let scratch = ActivationScratchLayout::carve_with_options(
+            &mut arena,
+            cfg,
+            max_t,
+            ferrite_kv::KvDtype::from_env(),
+            with_lora,
+        )
+        .map_err(EngineError::Hal)?;
         let exact_scratch = if paged_qsa_mode {
             ExactScratchLayout::carve_exact_shared_paged(
                 &mut arena, cfg, max_t, n_seqs, qsa_pages,
@@ -11036,6 +11165,11 @@ impl Gfx1201LiveBackend {
             gdn_n_v_heads: cfg.n_v_heads.max(GDN_STATE_MIN_HEADS) as u32,
             scratch: Some(scratch),
             exact_scratch: Some(exact_scratch),
+            lora: LoraRuntime::new(),
+            lora_cache: Vec::new(),
+            lora_desc_region: Vec::new(),
+            lora_fp8: lora_fp8_enabled_from_env(),
+            lora_ttt_headroom: lora_ttt_headroom_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -11336,6 +11470,7 @@ impl Gfx1201LiveBackend {
                 0
             },
             pk_moe: self.pk_moe || self.w92_pk_moe_lowt,
+            lora_side_base: self.lora_side_base(),
         };
         let off = exact_offsets(&self.cfg_snapshot, self.gdn_n_v_heads);
         let tokens = exact_token_indices(plan);
@@ -11408,11 +11543,48 @@ impl Gfx1201LiveBackend {
             }
             Ok(())
         };
+        let mut lora_desc_up = false;
         for step in plan.steps.iter().skip(skip).take(end.saturating_sub(skip)) {
             // Wave 27A: the PLE gather H2D is a host step — the runner
             // queues the CPU gather + the ple_e_bf16 copy ahead of this
             // tape; the tape's five GPU PLE launches dispatch normally.
             if step.phase == PlanPhase::ExactPleGatherH2d {
+                continue;
+            }
+            // Ferrite v0.3 Tier 2 (live): keep recorded AQL tapes fold-free;
+            // on eager dispatch, re-upload the descriptor region once per step,
+            // refill this module's working set (FP8 or FP32), and launch.
+            if step.phase == PlanPhase::LoraSideBranch {
+                if matches!(target, ExactEmitTarget::AqlRecord(_)) {
+                    continue;
+                }
+                let slot = step.lora_slot.expect("LoraSideBranch step needs lora_slot");
+                if !lora_desc_up && !self.lora_desc_region.is_empty() {
+                    self.rt.memcpy_htod_async(
+                        ctx.lora_side_base as *mut std::ffi::c_void,
+                        self.lora_desc_region.as_ptr() as *const std::ffi::c_void,
+                        self.lora_desc_region.len() * 4,
+                        self.stream.handle(),
+                    )?;
+                    lora_desc_up = true;
+                }
+                self.refill_lora_working_set(slot, t_tokens)?;
+                let (grid, block, lds) =
+                    exact_dispatch_geometry(step, t_tokens, self.gdn_n_v_heads, &off, 1);
+                let mut args = KernelArgs::new();
+                pack_exact_args(&mut args, step, &ctx, exact, bindings, &off, 0);
+                emit_one(
+                    target,
+                    self.stream.handle(),
+                    step.kernel,
+                    step.phase,
+                    step.layer,
+                    grid,
+                    block,
+                    lds,
+                    args,
+                )?;
+                launches += 1;
                 continue;
             }
             if fork_avail {
@@ -13542,7 +13714,7 @@ impl Gfx1201LiveBackend {
                 .is_some_and(|e| e.hc_norm_scales_f32.byte_len >= batch_tokens * self.hc_count * 4);
         let lm_head_screened = self.lm_head_screened;
         let w92_opts = self.w92_plan_options();
-        let s0 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+        let mut s0 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
             &self.cfg_snapshot,
             batch_tokens,
             0,
@@ -13558,7 +13730,7 @@ impl Gfx1201LiveBackend {
             lm_head_screened,
             w92_opts,
         );
-        let s1 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+        let mut s1 = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
             &self.cfg_snapshot,
             batch_tokens,
             1,
@@ -13578,7 +13750,72 @@ impl Gfx1201LiveBackend {
             lm_head_screened,
             w92_opts,
         );
+        self.insert_lora_steps(&mut s0);
+        self.insert_lora_steps(&mut s1);
         (s0, s1)
+    }
+
+    /// Insert one LoRA side-branch step (`ferrite_lora_fp8_side_branch_v1` when
+    /// `lora_fp8` is enabled, else `ferrite_lora_side_branch_v1`) right after
+    /// each mapped projection step. Idle -> no-op.
+    fn insert_lora_steps(&self, plan: &mut DecodeGraphPlan) {
+        let Some(adapter) = self.lora.active_adapter() else {
+            return;
+        };
+        if adapter.modules.is_empty() {
+            return;
+        }
+        let kernel = if self.lora_fp8 {
+            LORA_FP8_SIDE_BRANCH_KERNEL
+        } else {
+            LORA_SIDE_BRANCH_KERNEL
+        };
+        let phase_of = |trunk: &str| -> PlanPhase {
+            match trunk {
+                "attn_qg" => PlanPhase::ExactQsaQgProj,
+                "attn_k" => PlanPhase::ExactQsaKProj,
+                "attn_v" => PlanPhase::ExactQsaVProj,
+                "attn_output" => PlanPhase::ExactQsaOutProj,
+                "ssm_inz" => PlanPhase::ExactGdnInProj,
+                "ssm_out" => PlanPhase::ExactGdnOutProj,
+                // Insert after ExactShexpGate so the delta reaches the act GEMM.
+                "ffn_gate_up_shexp" => PlanPhase::ExactShexpGate,
+                "ffn_down_shexp" => PlanPhase::ExactShexpDown,
+                _ => PlanPhase::LoraSideBranch,
+            }
+        };
+        let mut added = 0usize;
+        for (i, m) in adapter.modules.iter().enumerate() {
+            let phase = phase_of(&m.trunk_tensor);
+            if phase == PlanPhase::LoraSideBranch {
+                continue;
+            }
+            let Some(pos) = plan
+                .steps
+                .iter()
+                .rposition(|s| s.phase == phase && s.layer == m.layer)
+            else {
+                continue;
+            };
+            plan.steps.insert(
+                pos + 1,
+                KernelStep {
+                    ordinal: 0,
+                    kernel,
+                    phase: PlanPhase::LoraSideBranch,
+                    layer: m.layer,
+                    lora_slot: Some(i),
+                },
+            );
+            added += 1;
+        }
+        if added == 0 {
+            return;
+        }
+        for (i, s) in plan.steps.iter_mut().enumerate() {
+            s.ordinal = i;
+        }
+        plan.counts.total_launches += added;
     }
 
     /// Wave 89: Pre-capture & instantiate exact spec-verify HIP graphs (and restore
@@ -14039,11 +14276,13 @@ impl Gfx1201LiveBackend {
             && !self.aql_init_failed
             && !cpu_seam
             && cacheable_width
-            && (1..=128).contains(&batch_tokens);
+            && (1..=128).contains(&batch_tokens)
+            && !self.lora_active();
         let hip_graph_eligible = self.exact_hip_graph
             && !cpu_seam
             && cacheable_width
-            && (batch_tokens < 256 || self.wide_hip_graph);
+            && (batch_tokens < 256 || self.wide_hip_graph)
+            && !self.lora_active();
 
         // 1-lookup steady-state fast paths (bypass exact_graph_seen lookup/update).
         let mut dispatched = false;
@@ -14830,6 +15069,319 @@ impl Gfx1201LiveBackend {
         }
         Ok(())
     }
+
+    // -------------------------------------------------------------------------
+    // Ferrite v0.3 Tier 2 (live) — LoRA side-branch upload + FP8 / Micro-TTT path
+    // -------------------------------------------------------------------------
+
+    /// True when a LoRA adapter is active on this backend.
+    pub fn lora_active(&self) -> bool {
+        !self.lora.is_idle()
+    }
+
+    /// True when live LoRA serving routes through cooperative Wave32 FP8
+    /// (`ferrite_lora_fp8_side_branch_v1`, enabled via `FERRITE_LORA_FP8=1`).
+    pub fn lora_fp8_enabled(&self) -> bool {
+        self.lora_fp8
+    }
+
+    /// Override FP8 side-branch mode explicitly (re-uploads if an adapter is active).
+    pub fn set_lora_fp8(&mut self, enabled: bool) -> Result<(), EngineError> {
+        if self.lora_fp8 == enabled {
+            return Ok(());
+        }
+        self.lora_fp8 = enabled;
+        if self.lora_active() {
+            self.upload_lora_adapter()?;
+        }
+        Ok(())
+    }
+
+    /// Device base address of the carved `lora_side_branch` scratch plane (`0` when uncarved).
+    pub fn lora_side_base(&self) -> u64 {
+        self.scratch
+            .as_ref()
+            .filter(|s| s.lora_side_branch.byte_len > 0)
+            .map(|s| self.arena.slice_device_ptr(&s.lora_side_branch))
+            .unwrap_or(0)
+    }
+
+    /// Load, activate, and upload one LoRA adapter without touching base weights.
+    pub fn load_lora_adapter(&mut self, name: &str, path: &Path) -> Result<(), LoraError> {
+        self.lora.load_adapter(name, path)?;
+        self.lora.activate(name)?;
+        self.upload_lora_adapter().map_err(|e| LoraError::Adapter {
+            name: name.to_string(),
+            msg: e.to_string(),
+        })?;
+        Ok(())
+    }
+
+    /// Deactivate the active LoRA adapter and return to the zero-overhead idle path.
+    pub fn deactivate_lora_adapter(&mut self) -> Result<(), EngineError> {
+        self.lora.deactivate();
+        if self.scratch.as_ref().is_some_and(|s| s.lora_side_branch.byte_len >= LORA_DESC_BYTES) {
+            self.upload_lora_adapter()?;
+        } else {
+            self.lora_cache.clear();
+            self.lora_desc_region.clear();
+        }
+        Ok(())
+    }
+
+    fn lora_fold_target(
+        &self,
+        trunk_tensor: &str,
+        exact: &ExactScratchLayout,
+        off: &ExactOffsets,
+    ) -> Option<(VramSlice, u64, bool)> {
+        let hidden = off.hidden;
+        let (slice, pitch, f32) = match trunk_tensor {
+            "attn_qg" | "ssm_inz" => (&exact.qkv_bf16, off.qkv_width, false),
+            "attn_k" => (&exact.qsa_k_bf16, off.kv_out, false),
+            "attn_v" => (&exact.qsa_v_bf16, off.kv_out, false),
+            "attn_output" | "ssm_out" => (&exact.hc_x_bf16, hidden, false),
+            "ffn_gate_up_shexp" => (&exact.shexp_gate_f32, MOE_INTER_DIM_EXACT as u64, true),
+            "ffn_down_shexp" => (&exact.shexp_down_f32, hidden, true),
+            _ => return None,
+        };
+        Some((*slice, pitch, f32))
+    }
+
+    fn upload_lora_adapter(&mut self) -> Result<(), EngineError> {
+        let Some(scratch) = self.scratch.as_ref() else {
+            return Err(EngineError::Backend("lora upload needs scratch".into()));
+        };
+        let Some(exact) = self.exact_scratch.as_ref() else {
+            return Err(EngineError::Backend("lora upload needs exact scratch".into()));
+        };
+        let lora_plane = scratch.lora_side_branch;
+        let min_bytes = LORA_X_REGION_OFF + LORA_MAX_IN * 4;
+        if lora_plane.byte_len < min_bytes {
+            return Err(EngineError::Backend(format!(
+                "lora_side_branch scratch not carved ({} B < {min_bytes} B): pass --lora or set FERRITE_ENABLE_LORA=1",
+                lora_plane.byte_len
+            )));
+        }
+        let side_base = self.arena.slice_device_ptr(&lora_plane);
+        let off = exact_offsets(&self.cfg_snapshot, self.gdn_n_v_heads);
+
+        if self.lora.active_adapter().is_none() {
+            self.lora_cache.clear();
+            let zeros = vec![0u32; LORA_DESC_BYTES / 4];
+            self.lora_desc_region = zeros.clone();
+            self.rt.memcpy_htod_async(
+                side_base as *mut std::ffi::c_void,
+                zeros.as_ptr() as *const std::ffi::c_void,
+                LORA_DESC_BYTES,
+                self.stream.handle(),
+            )?;
+            self.stream.synchronize().map_err(EngineError::Hal)?;
+            return Ok(());
+        }
+
+        let branches = self
+            .lora
+            .rotated_branches()
+            .ok_or_else(|| EngineError::Backend("no rotated branches".into()))?;
+        let adapter = self
+            .lora
+            .active_adapter()
+            .ok_or_else(|| EngineError::Backend("no active adapter".into()))?;
+        let scaling = adapter.scaling;
+        let rank = adapter.rank as u32;
+        let modules = &adapter.modules;
+        if modules.len() != branches.len() {
+            return Err(EngineError::Backend(format!(
+                "lora module/branch count mismatch {} vs {}",
+                modules.len(),
+                branches.len()
+            )));
+        }
+        if modules.len() > crate::layer_bindings::LORA_MAX_STEPS {
+            return Err(EngineError::Backend(format!(
+                "lora adapter has {} modules > LORA_MAX_STEPS ({})",
+                modules.len(),
+                crate::layer_bindings::LORA_MAX_STEPS
+            )));
+        }
+
+        let mut cache: Vec<LoraModuleCache> = Vec::with_capacity(modules.len());
+        let mut desc_region = vec![0u32; LORA_DESC_BYTES / 4];
+        for (i, (m, branch)) in modules.iter().zip(branches.iter()).enumerate() {
+            let (fold_slice, fold_pitch, fold_f32) = self
+                .lora_fold_target(&m.trunk_tensor, exact, &off)
+                .ok_or_else(|| {
+                    EngineError::Backend(format!("lora module {} unmapped", m.target))
+                })?;
+            let in_features = m.a.cols as u32;
+            let out_features = m.b.rows as u32;
+            if in_features as usize > LORA_MAX_IN {
+                return Err(EngineError::Backend(format!(
+                    "lora module {} in {in_features} exceeds LORA_MAX_IN ({LORA_MAX_IN})",
+                    m.target
+                )));
+            }
+            let fold_abs = self.arena.slice_device_ptr(&fold_slice);
+            let col_off: u64 = match m.trunk_tensor.as_str() {
+                "ssm_inz" if m.target.contains("in_proj_z") => off.conv_ch,
+                _ => 0,
+            };
+            // up_proj has no exposed intermediate plane in the fused gate-up GEMM.
+            let inert = m.trunk_tensor == "ffn_gate_up_shexp" && m.target.contains("up_proj");
+            if col_off + out_features as u64 > fold_pitch {
+                return Err(EngineError::Backend(format!(
+                    "lora module {} col_off {col_off} + out {out_features} exceeds fold pitch {fold_pitch}",
+                    m.target
+                )));
+            }
+
+            let (weights, a_scale, b_scale) = if self.lora_fp8 {
+                let fp8 = RotatedFp8SideBranch::from_rotated_f32(branch, self.lora_ttt_headroom);
+                let a_s = fp8.a_scale;
+                let b_s = fp8.b_scale;
+                (
+                    LoraWeightsPayload::Fp8 {
+                        a_rot: fp8.a_rot_fp8,
+                        b_rot: fp8.b_rot_fp8,
+                        a_scale: a_s,
+                        b_scale: b_s,
+                    },
+                    a_s,
+                    b_s,
+                )
+            } else {
+                (
+                    LoraWeightsPayload::F32 {
+                        a_rot: branch.a_rot.data.clone(),
+                        b_rot: branch.b_rot.data.clone(),
+                    },
+                    1.0f32,
+                    1.0f32,
+                )
+            };
+
+            let mut desc = [0u32; 16];
+            if !inert {
+                desc[0] = LORA_A_REGION_OFF as u32;
+                desc[1] = LORA_B_REGION_OFF as u32;
+                desc[2] = LORA_X_REGION_OFF as u32;
+                desc[3] = fold_abs as u32;
+                desc[4] = fold_pitch as u32;
+                desc[5] = fold_f32 as u32;
+                desc[6] = scaling.to_bits();
+                desc[7] = rank;
+                desc[8] = in_features;
+                desc[9] = out_features;
+                desc[10] = (fold_abs >> 32) as u32;
+                desc[11] = col_off as u32;
+                desc[12] = a_scale.to_bits();
+                desc[13] = b_scale.to_bits();
+            }
+            let slot = i * (LORA_DESC_SLOT_BYTES / 4);
+            desc_region[slot..slot + 16].copy_from_slice(&desc);
+            cache.push(LoraModuleCache {
+                weights,
+                in_off: self.arena.slice_device_ptr(&exact.norm_i8),
+                in_scales_off: self.arena.slice_device_ptr(&exact.norm_scales),
+                in_width: m.a.cols,
+            });
+        }
+
+        self.lora_desc_region = desc_region.clone();
+        self.rt.memcpy_htod_async(
+            side_base as *mut std::ffi::c_void,
+            desc_region.as_ptr() as *const std::ffi::c_void,
+            LORA_DESC_BYTES,
+            self.stream.handle(),
+        )?;
+        self.stream.synchronize().map_err(EngineError::Hal)?;
+        self.lora_cache = cache;
+        Ok(())
+    }
+
+    fn refill_lora_working_set(&self, slot: usize, t_tokens: usize) -> Result<(), EngineError> {
+        let cached = self
+            .lora_cache
+            .get(slot)
+            .ok_or_else(|| EngineError::Backend(format!("lora slot {slot} not uploaded")))?;
+        let scratch = self
+            .scratch
+            .as_ref()
+            .ok_or_else(|| EngineError::Backend("lora refill needs scratch".into()))?;
+        let off = exact_offsets(&self.cfg_snapshot, self.gdn_n_v_heads);
+        let side_base = self.arena.slice_device_ptr(&scratch.lora_side_branch);
+        let t = t_tokens.max(1);
+
+        match &cached.weights {
+            LoraWeightsPayload::Fp8 { a_rot, b_rot, .. } => {
+                self.rt.memcpy_htod_async(
+                    (side_base + LORA_A_REGION_OFF as u64) as *mut std::ffi::c_void,
+                    a_rot.as_ptr() as *const std::ffi::c_void,
+                    a_rot.len(),
+                    self.stream.handle(),
+                )?;
+                self.rt.memcpy_htod_async(
+                    (side_base + LORA_B_REGION_OFF as u64) as *mut std::ffi::c_void,
+                    b_rot.as_ptr() as *const std::ffi::c_void,
+                    b_rot.len(),
+                    self.stream.handle(),
+                )?;
+            }
+            LoraWeightsPayload::F32 { a_rot, b_rot } => {
+                self.rt.memcpy_htod_async(
+                    (side_base + LORA_A_REGION_OFF as u64) as *mut std::ffi::c_void,
+                    a_rot.as_ptr() as *const std::ffi::c_void,
+                    a_rot.len() * 4,
+                    self.stream.handle(),
+                )?;
+                self.rt.memcpy_htod_async(
+                    (side_base + LORA_B_REGION_OFF as u64) as *mut std::ffi::c_void,
+                    b_rot.as_ptr() as *const std::ffi::c_void,
+                    b_rot.len() * 4,
+                    self.stream.handle(),
+                )?;
+            }
+        }
+
+        let in_width = cached.in_width.min(off.norm_width as usize);
+        let norm_row = off.norm_width as usize;
+        let n_scales = (norm_row / 128).max(1);
+        let mut in_bytes = vec![0i8; t * norm_row];
+        let mut scales = vec![0f32; t * n_scales];
+        self.rt.memcpy_dtoh_async(
+            in_bytes.as_mut_ptr() as *mut std::ffi::c_void,
+            cached.in_off as *const std::ffi::c_void,
+            t * norm_row,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_dtoh_async(
+            scales.as_mut_ptr() as *mut std::ffi::c_void,
+            cached.in_scales_off as *const std::ffi::c_void,
+            t * n_scales * 4,
+            self.stream.handle(),
+        )?;
+        self.stream.synchronize().map_err(EngineError::Hal)?;
+        let mut x_rot = vec![0f32; t * in_width];
+        for row in 0..t {
+            for b in 0..n_scales {
+                let scale = scales[row * n_scales + b];
+                for k in 0..128 {
+                    let i = b * 128 + k;
+                    if i < in_width {
+                        x_rot[row * in_width + i] = in_bytes[row * norm_row + i] as f32 * scale;
+                    }
+                }
+            }
+        }
+        self.rt.memcpy_htod_async(
+            (side_base + LORA_X_REGION_OFF as u64) as *mut std::ffi::c_void,
+            x_rot.as_ptr() as *const std::ffi::c_void,
+            t * in_width * 4,
+            self.stream.handle(),
+        )?;
+        Ok(())
+    }
 }
 
 impl ExecutionBackend for Gfx1201LiveBackend {
@@ -15565,6 +16117,148 @@ long fake_get(const char* name) {{
     }
 
     #[test]
+    fn fp8_lora_live_upload_selects_fp8_kernel_packs_scales_and_fails_closed_uncarved() {
+        let _guard = FAKE_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let rt = fake_live();
+        let cfg = crate::model::Qwen4ModelConfig::qwen4_35b_a3b();
+        let plan_weights = synthetic_w5_plan();
+
+        // Layer 3 is a QSA layer on Qwen4-35B-A3B (attn_qg -> ExactQsaQgProj).
+        let path = std::env::temp_dir().join("ferrite_lora_fp8_v033_test.safetensors");
+        {
+            let mut s = 17u32;
+            let mut next_vals = |n: usize| -> Vec<f32> {
+                (0..n)
+                    .map(|_| {
+                        s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                        ((s >> 8) as f32) / 8_388_608.0 - 0.5
+                    })
+                    .collect()
+            };
+            let a = next_vals(8 * 128);
+            let b = next_vals(128 * 8);
+            let mut data = Vec::new();
+            data.extend_from_slice(&a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+            data.extend_from_slice(&b.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+            let header = format!(
+                "{{\"model.layers.3.self_attn.q_proj.lora_A.weight\":{{\"dtype\":\"F32\",\"shape\":[8,128],\"data_offsets\":[0,{}]}},\
+                 \"model.layers.3.self_attn.q_proj.lora_B.weight\":{{\"dtype\":\"F32\",\"shape\":[128,8],\"data_offsets\":[{},{}]}},\
+                 \"metadata\":{{\"rank\":\"8\",\"alpha\":\"16\"}}}}",
+                a.len() * 4,
+                a.len() * 4,
+                data.len()
+            );
+            let mut out = Vec::new();
+            out.extend_from_slice(&(header.len() as u64).to_le_bytes());
+            out.extend_from_slice(header.as_bytes());
+            out.extend_from_slice(&data);
+            std::fs::write(&path, out).unwrap();
+        }
+
+        // 1. Uncarved (`with_lora = false`) fails closed on adapter upload.
+        let kernels0 = LoadedKernelTable::load_from_paths(
+            &rt,
+            &fake_module_specs()
+                .iter()
+                .map(|(p, k)| (*p, k.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut backend_idle = Gfx1201LiveBackend::new_with_bindings_exact_paged_with_lora(
+            rt.clone(),
+            kernels0,
+            1024 * 1024 * 1024,
+            &cfg,
+            4,
+            1,
+            16,
+            false,
+            &plan_weights,
+            None,
+        )
+        .unwrap();
+        assert_eq!(backend_idle.lora_side_base(), 0);
+        let err = backend_idle.load_lora_adapter("dpo", &path).unwrap_err();
+        assert!(
+            err.to_string().contains("not carved"),
+            "expected fail-closed uncarved error, got: {err}"
+        );
+        drop(backend_idle);
+
+        // 2. Carved (`with_lora = true`) + FP8 mode selects ferrite_lora_fp8_side_branch_v1,
+        //    packs non-zero E4M3 scales into desc[12..=13], and cuts weight bytes 4x.
+        let rt1 = fake_live();
+        let kernels1 = LoadedKernelTable::load_from_paths(
+            &rt1,
+            &fake_module_specs()
+                .iter()
+                .map(|(p, k)| (*p, k.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut backend = Gfx1201LiveBackend::new_with_bindings_exact_paged_with_lora(
+            rt1,
+            kernels1,
+            1024 * 1024 * 1024,
+            &cfg,
+            4,
+            1,
+            16,
+            true,
+            &plan_weights,
+            None,
+        )
+        .unwrap();
+        backend.set_lora_fp8(true).unwrap();
+        assert!(backend.lora_fp8_enabled());
+        backend.load_lora_adapter("dpo", &path).unwrap();
+        assert!(backend.lora_active());
+        assert_eq!(backend.lora_cache.len(), 1);
+        match &backend.lora_cache[0].weights {
+            LoraWeightsPayload::Fp8 {
+                a_rot,
+                b_rot,
+                a_scale,
+                b_scale,
+            } => {
+                assert_eq!(a_rot.len(), 8 * 128);
+                assert_eq!(b_rot.len(), 128 * 8);
+                assert!(*a_scale > 0.0 && a_scale.is_finite());
+                assert!(*b_scale > 0.0 && b_scale.is_finite());
+                assert_eq!(backend.lora_desc_region[12], a_scale.to_bits());
+                assert_eq!(backend.lora_desc_region[13], b_scale.to_bits());
+            }
+            other => panic!("expected Fp8 payload, got {other:?}"),
+        }
+        let (_s0, s1) = backend.build_exact_stage_plans(1, false, false, true, false);
+        let lora_steps: Vec<_> = s1
+            .steps
+            .iter()
+            .filter(|s| s.phase == PlanPhase::LoraSideBranch)
+            .collect();
+        assert_eq!(lora_steps.len(), 1);
+        assert_eq!(lora_steps[0].kernel, LORA_FP8_SIDE_BRANCH_KERNEL);
+        assert_eq!(lora_steps[0].lora_slot, Some(0));
+
+        // 3. Switch live to FP32 mode and verify kernel swaps cleanly, then deactivate.
+        backend.set_lora_fp8(false).unwrap();
+        let (_s0b, s1b) = backend.build_exact_stage_plans(1, false, false, true, false);
+        let lora_steps_f32: Vec<_> = s1b
+            .steps
+            .iter()
+            .filter(|s| s.phase == PlanPhase::LoraSideBranch)
+            .collect();
+        assert_eq!(lora_steps_f32.len(), 1);
+        assert_eq!(lora_steps_f32[0].kernel, LORA_SIDE_BRANCH_KERNEL);
+
+        backend.deactivate_lora_adapter().unwrap();
+        assert!(!backend.lora_active());
+        let (_s0c, s1c) = backend.build_exact_stage_plans(1, false, false, true, false);
+        assert!(s1c.steps.iter().all(|s| s.phase != PlanPhase::LoraSideBranch));
+        drop(backend);
+    }
+
+    #[test]
     fn all_39_entry_points_load_and_resolve() {
         let _guard = FAKE_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rt = fake_live();
@@ -15618,9 +16312,10 @@ long fake_get(const char* name) {{
         // + Wave 97   (+13: shared dynamic paged QSA KV + compacted-slot PLE continuous batching)
         // + Tier 3A   (+3: i4r exact attention serial / split-KV / multiseq)
         // + Tier 3A completion (+2: i4r exact KV store single / multiseq)
-        // + Ferrite v0.3 Tier 2 (+1: ferrite_lora_side_branch_v1).
-        // -> 283 entry points.
-        assert_eq!(names.len(), 283, "the manifest carries 283 entry points");
+        // + Ferrite v0.3 Tier 2 (+3: ferrite_lora_side_branch_v1,
+        //   ferrite_lora_fp8_side_branch_v1, ferrite_lora_fp8_ttt_update_v1).
+        // -> 285 entry points.
+        assert_eq!(names.len(), 285, "the manifest carries 285 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -15629,7 +16324,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 283);
+        assert_eq!(table.len(), 285);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -15939,6 +16634,7 @@ long fake_get(const char* name) {{
                 kernel: "ferrite_lm_head_i8_argmax_batched",
                 phase: PlanPhase::ExactLmHead,
                 layer: None,
+                lora_slot: None,
             };
             let (grid, block, _) = exact_dispatch_geometry(&step, t, 32, &off_w30a, 1);
             // Wave 39C: the WMMA batched LM head tiles 128 vocab rows per
@@ -15955,6 +16651,7 @@ long fake_get(const char* name) {{
                 kernel: "ferrite_lm_head_i8_argmax",
                 phase: PlanPhase::ExactLmHead,
                 layer: None,
+                lora_slot: None,
             };
             let (grid_twin, _, _) = exact_dispatch_geometry(&twin, t, 32, &off_w30a, 1);
             assert_eq!(grid_twin, [LM_HEAD_N_CHUNKS as c_uint, t as c_uint, 1], "T={t} twin");
@@ -15986,6 +16683,7 @@ long fake_get(const char* name) {{
             kernel: "ferrite_w58_gdn_conv_recurrent_spec",
             phase: PlanPhase::ExactGdnRecurrent,
             layer: Some(0),
+            lora_slot: None,
         };
         let (grid, block, _) = exact_dispatch_geometry(&step, 8, 32, &off, 1);
         assert_eq!(grid, [2, 32, 1], "E = 16 chain geometry");
@@ -16005,6 +16703,7 @@ long fake_get(const char* name) {{
             kernel: "ferrite_w71_gdn_conv_recurrent_norm_gate_had_spec",
             phase: PlanPhase::ExactGdnRecurrent,
             layer: Some(0),
+            lora_slot: None,
         };
         let (grid1, block1, _) = exact_dispatch_geometry(&step, 8, 32, &off, 1);
         assert_eq!(grid1, [32, 1, 1], "C = 1 spec geometry");
@@ -16024,6 +16723,7 @@ long fake_get(const char* name) {{
             kernel: "ferrite_wmma_moe_trellis_u4_i8",
             phase: PlanPhase::MoeGateUp,
             layer: Some(0),
+            lora_slot: None,
         };
         pack_phase_args(
             &mut args, &step, 16, 0x1000, 0x2000, 0x7F00_0000_0000, 0, None, None,
@@ -16080,6 +16780,7 @@ long fake_get(const char* name) {{
             kernel: "ferrite_wmma_moe_w4nl_down_i8",
             phase: PlanPhase::MoeDown,
             layer: Some(0),
+            lora_slot: None,
         };
         let mut args = KernelArgs::new();
         pack_phase_args(
@@ -16097,6 +16798,7 @@ long fake_get(const char* name) {{
             kernel: "ferrite_wmma_fp8_gemm_64cu",
             phase: PlanPhase::HcRead,
             layer: Some(0),
+            lora_slot: None,
         };
         let mut args = KernelArgs::new();
         pack_phase_args(
@@ -16495,6 +17197,7 @@ long fake_get(const char* name) {{
             kernel: "ferrite_wmma_moe_trellis_grouped_m16",
             phase: PlanPhase::MoeGateUp,
             layer: Some(0),
+            lora_slot: None,
         };
         let (ptrs, scalars) = pack_and_read(&gate_up, 16, 0x1000, base, &scratch, &bindings);
         assert_eq!(ptrs.len(), 12, "12 args per ferrite_wmma_moe_grouped.hip");
@@ -16523,6 +17226,7 @@ long fake_get(const char* name) {{
             kernel: "ferrite_wmma_moe_w4nl_down_grouped_m16",
             phase: PlanPhase::MoeDown,
             layer: Some(0),
+            lora_slot: None,
         };
         let (ptrs, scalars) = pack_and_read(&down, 16, 0x1000, base, &scratch, &bindings);
         assert_eq!(ptrs.len(), 12, "12 args per ferrite_wmma_moe_grouped.hip");
@@ -16544,7 +17248,7 @@ long fake_get(const char* name) {{
         assert_eq!((scalars[10], scalars[11]), (2048, 512), "hidden_dim, inter_dim");
 
         // No layer bound: the placeholder quad, never a partial 12-pack.
-        let no_layer = KernelStep { ordinal: 2, kernel: gate_up.kernel, phase: PlanPhase::MoeGateUp, layer: None };
+        let no_layer = KernelStep { ordinal: 2, kernel: gate_up.kernel, phase: PlanPhase::MoeGateUp, layer: None , lora_slot: None };
         let mut args = KernelArgs::new();
         pack_phase_args(&mut args, &no_layer, 16, 0x1000, 0x2000, base, 0, Some(&scratch), Some(&bindings));
         assert_eq!(args.count(), 4);
@@ -16577,6 +17281,7 @@ long fake_get(const char* name) {{
             kernel: "ferrite_gdn_conv1d_silu",
             phase: PlanPhase::GdnRecurrent,
             layer: Some(0),
+            lora_slot: None,
         };
         let (ptrs, scalars) = pack_and_read(&conv, 16, 0x1000, base, &scratch, &bindings);
         assert_eq!(ptrs.len(), 7, "7 args per ferrite_gdn_conv_scan.hip");
@@ -16599,6 +17304,7 @@ long fake_get(const char* name) {{
                 kernel: name,
                 phase: PlanPhase::QsaAttention,
                 layer: Some(0),
+                lora_slot: None,
             };
             let (ptrs, scalars) = pack_and_read(&qknorm, 16, 0x1000, base, &scratch, &bindings);
             assert_eq!(ptrs.len(), 17, "{name}: 17 args per ferrite_qknorm_rope_kv.hip");
@@ -16643,6 +17349,7 @@ long fake_get(const char* name) {{
             kernel: "ferrite_gdn_conv1d_silu",
             phase: PlanPhase::GdnRecurrent,
             layer: None,
+            lora_slot: None,
         };
         let mut args = KernelArgs::new();
         pack_phase_args(&mut args, &conv_on_qsa, 16, 0x1000, 0x2000, base, 0, Some(&scratch), Some(&bindings));
@@ -17669,6 +18376,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_dense_i8_proj_bf16",
                     phase: PlanPhase::GdnInProj,
                     layer: Some(0),
+                    lora_slot: None,
                 },
                 0xB000,
                 0xB400,
@@ -17679,6 +18387,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_dense_i8_proj_bf16",
                     phase: PlanPhase::QsaQkvProj,
                     layer: Some(0),
+                    lora_slot: None,
                 },
                 0xB000,
                 0xB400,
@@ -17689,6 +18398,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_wmma_moe_trellis_grouped_m16",
                     phase: PlanPhase::MoeGateUp,
                     layer: Some(0),
+                    lora_slot: None,
                 },
                 0xD000,
                 0xD400,
@@ -17699,6 +18409,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_wmma_moe_w4nl_down_grouped_m16",
                     phase: PlanPhase::MoeDown,
                     layer: Some(0),
+                    lora_slot: None,
                 },
                 0xE000,
                 0xE400,
@@ -17709,6 +18420,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_shexp_i8_gate_up_silu_had",
                     phase: PlanPhase::SharedExpGateUp,
                     layer: Some(0),
+                    lora_slot: None,
                 },
                 0xE800,
                 0xEC00,
@@ -17719,6 +18431,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_lm_head_i8_argmax",
                     phase: PlanPhase::LmHead,
                     layer: Some(0),
+                    lora_slot: None,
                 },
                 0x1_0000,
                 0x1_0800,
@@ -17976,6 +18689,7 @@ long fake_get(const char* name) {{
                 spec: None,
                 spec_block: 0,
                 pk_moe: false,
+                lora_side_base: 0,
             };
             let off = exact_offsets(&cfg_exact, 32);
             let plan = DecodeGraphPlan::build_exact_trunk(&cfg_exact, t);
@@ -18052,6 +18766,7 @@ long fake_get(const char* name) {{
                 spec: None,
                 spec_block: 0,
                 pk_moe: false,
+                lora_side_base: 0,
             };
             let plan = DecodeGraphPlan::build_exact_trunk(&cfg, t);
             let tokens = exact_token_indices(&plan);
@@ -18249,6 +18964,7 @@ long fake_get(const char* name) {{
                     kernel,
                     phase,
                     layer,
+                    lora_slot: None,
                 };
                 let mut args = KernelArgs::new();
                 pack_exact_args(&mut args, &step, ctx, &exact, &bindings, &off, token_idx);
@@ -18277,6 +18993,7 @@ long fake_get(const char* name) {{
                     spec: None,
                     spec_block: 0,
                     pk_moe: false,
+                    lora_side_base: 0,
                 };
                 // Batched decode leg: replicated launch for seq s.
                 let ctx_decode = ExactStepCtx {
@@ -18291,6 +19008,7 @@ long fake_get(const char* name) {{
                     spec: None,
                     spec_block: 0,
                     pk_moe: false,
+                    lora_side_base: 0,
                 };
                 let mut record = |name: &'static str,
                                   pre: u64,
@@ -18713,6 +19431,7 @@ long fake_get(const char* name) {{
                 spec: None,
                 spec_block: 0,
                 pk_moe,
+                lora_side_base: 0,
             };
             let plan = DecodeGraphPlan::build_exact_trunk_range_with_pk_moe(
                 &cfg,
@@ -18849,6 +19568,7 @@ long fake_get(const char* name) {{
             layer: Some(3),
             phase: PlanPhase::ExactQsaAttn,
             kernel: "ferrite_w79c_attn_qsa_exact_i8_splitkv4",
+            lora_slot: None,
         };
         let (grid, block, lds) = exact_dispatch_geometry(&step, 8, 32, &off, 1);
         assert_eq!(grid, [16, 8, 1]);
@@ -19193,6 +19913,7 @@ long fake_get(const char* name) {{
                 spec: None,
                 spec_block: 0,
                 pk_moe: false,
+                lora_side_base: 0,
             };
             let plan = DecodeGraphPlan::build_exact_trunk_range_with_options(
                 &cfg,
@@ -19424,12 +20145,14 @@ long fake_get(const char* name) {{
             spec: None,
             spec_block: 0,
             pk_moe: false,
+            lora_side_base: 0,
         };
         let kv_step = KernelStep {
             ordinal: 0,
             kernel: "ferrite_qknorm_rope_kv_store_exact_i8",
             phase: PlanPhase::ExactQsaKvOnlyNormStore,
             layer: Some(cfg.n_layers - 1),
+            lora_slot: None,
         };
         let (kv_grid, kv_block, _) = exact_dispatch_geometry(&kv_step, 256, 32, &off, 1);
         assert_eq!(kv_grid, [256, 2, 1]);
@@ -19445,6 +20168,7 @@ long fake_get(const char* name) {{
             kernel: "ferrite_qsa_index_bkey_update_bf16",
             phase: PlanPhase::ExactQsaIdxKeyOnly,
             layer: Some(cfg.n_layers - 1),
+            lora_slot: None,
         };
         let (bk_grid, bk_block, _) = exact_dispatch_geometry(&bkey_step, 256, 32, &off, 1);
         assert_eq!(bk_grid[1..], [1, 1]);
@@ -19866,6 +20590,7 @@ long fake_get(const char* name) {{
             spec: Some(spec),
             spec_block: 0,
             pk_moe: false,
+            lora_side_base: 0,
         };
 
         for k in [
@@ -19889,6 +20614,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_w90_router_scores_e32_bf16",
                     phase: PlanPhase::ExactRouter,
                     layer: Some(0),
+                    lora_slot: None,
                 },
                 [8, 8, 1],
             ),
@@ -19898,6 +20624,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_w90_router_topk8_buildgrp_from_logits",
                     phase: PlanPhase::ExactMoeBuildGroups,
                     layer: Some(0),
+                    lora_slot: None,
                 },
                 [1, 1, 1],
             ),
@@ -19907,6 +20634,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_w90_gdn_conv_recurrent_norm_gate_had_spec_fp16snap",
                     phase: PlanPhase::ExactGdnRecurrent,
                     layer: Some(1),
+                    lora_slot: None,
                 },
                 [32, 1, 1],
             ),
@@ -19916,6 +20644,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_w90_hc_write_bf16_norm_read_fused_64cu",
                     phase: PlanPhase::ExactHcWriteAndGroupedRmsnorm,
                     layer: Some(0),
+                    lora_slot: None,
                 },
                 [64, 1, 1],
             ),
@@ -19925,6 +20654,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_w90_hc_write_f32_norm_read_fused_64cu",
                     phase: PlanPhase::ExactHcWriteF32AndGroupedRmsnorm,
                     layer: Some(2),
+                    lora_slot: None,
                 },
                 [64, 1, 1],
             ),
@@ -19934,6 +20664,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_w90_dense_i8_proj_bf16_wmma_t16",
                     phase: PlanPhase::ExactGdnOutProj,
                     layer: Some(0),
+                    lora_slot: None,
                 },
                 [128, 1, 1],
             ),
@@ -19943,6 +20674,7 @@ long fake_get(const char* name) {{
                     kernel: "ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16",
                     phase: PlanPhase::ExactQsaKProj,
                     layer: Some(3),
+                    lora_slot: None,
                 },
                 [32, 2, 1],
             ),
@@ -20157,6 +20889,7 @@ long fake_get(const char* name) {{
                 spec: None,
                 spec_block: 0,
                 pk_moe: false,
+                lora_side_base: 0,
             };
             let cases = [
                 (
@@ -20165,6 +20898,7 @@ long fake_get(const char* name) {{
                         kernel: "ferrite_w91_shexp_gate_up_silu_wmma_t16",
                         phase: PlanPhase::ExactShexpGateUp,
                         layer: Some(0),
+                        lora_slot: None,
                     },
                     [64, 1, 1],
                     [256, 1, 1],
@@ -20176,6 +20910,7 @@ long fake_get(const char* name) {{
                         kernel: "ferrite_w91_shexp_fwht_down_f32_wmma_t16",
                         phase: PlanPhase::ExactShexpDown,
                         layer: Some(0),
+                        lora_slot: None,
                     },
                     [128, 1, 1],
                     [128, 1, 1],
@@ -20187,6 +20922,7 @@ long fake_get(const char* name) {{
                         kernel: "ferrite_w91_dense_bf16_proj_wmma_t16",
                         phase: PlanPhase::ExactGdnAbProj,
                         layer: Some(0),
+                        lora_slot: None,
                     },
                     [4, 1, 1],
                     [256, 1, 1],
@@ -20198,6 +20934,7 @@ long fake_get(const char* name) {{
                         kernel: "ferrite_w91_router_topk8_wmma_fused_buildgrp",
                         phase: PlanPhase::ExactRouter,
                         layer: Some(0),
+                        lora_slot: None,
                     },
                     [32, 1, 1],
                     [256, 1, 1],
@@ -21039,6 +21776,7 @@ long fake_get(const char* name) {{
             spec: None,
             spec_block: 0,
             pk_moe: false,
+            lora_side_base: 0,
         };
         let pack = |kernel: &'static str| -> Vec<u64> {
             let step = KernelStep {
@@ -21046,6 +21784,7 @@ long fake_get(const char* name) {{
                 kernel,
                 phase: PlanPhase::ExactQsaQkNormRopeKv,
                 layer: Some(3),
+                lora_slot: None,
             };
             let mut args = KernelArgs::new();
             pack_exact_args(&mut args, &step, &ctx, &exact, &bindings, &off, 0);

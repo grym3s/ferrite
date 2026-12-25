@@ -224,11 +224,21 @@ is_socket_ready() {
     fi
 }
 
+FERRITED_ARGS=(
+    --socket "${FERRITE_SOCKET}"
+    --model "${FERRITE_MODEL_PATH}"
+    --live-gpu
+)
+if [[ -n "${FERRITE_LORA_PATH:-}" ]]; then
+    if [[ "${FERRITE_LORA_FP8:-0}" == "1" ]]; then
+        echo "Loading LoRA adapter (FP8 side-branch): ${FERRITE_LORA_PATH}"
+    else
+        echo "Loading LoRA adapter (FP32 side-branch): ${FERRITE_LORA_PATH}"
+    fi
+    FERRITED_ARGS+=(--lora "${FERRITE_LORA_PATH}")
+fi
 echo "Starting ferrited (--live-gpu) on socket ${FERRITE_SOCKET}..."
-"${FERRITED_BIN}" \
-    --socket "${FERRITE_SOCKET}" \
-    --model "${FERRITE_MODEL_PATH}" \
-    --live-gpu &
+"${FERRITED_BIN}" "${FERRITED_ARGS[@]}" &
 FERRITED_PID=$!
 
 WAIT_SECS="${FERRITE_WAIT_SECS:-180}"

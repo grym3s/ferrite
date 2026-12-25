@@ -742,6 +742,7 @@ fn audit_tape_with_options(
         spec: None,
         spec_block: 0,
         pk_moe,
+        lora_side_base: 0,
     };
     let mut violations = Vec::new();
     let mut spans_checked = 0usize;
@@ -4225,6 +4226,7 @@ mod tests {
             kernel: "ferrite_gdn_recurrent_k128_v128",
             phase: PlanPhase::GdnRecurrent,
             layer: Some(0),
+            lora_slot: None,
         };
         let t = 5usize;
         let (grid, _block, _lds) = dispatch_geometry(&step, t, gdn_state_heads(&geo.scratch));

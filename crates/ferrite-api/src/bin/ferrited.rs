@@ -215,6 +215,10 @@ struct Args {
     max_seqs: usize,
     check: bool,
     live_gpu: bool,
+    /// Ferrite v0.3 Tier 2 (live): `--lora <safetensors>` loads and activates
+    /// one LoRA adapter into the serving backend (base weights stay frozen;
+    /// set `FERRITE_LORA_FP8=1` for the cooperative Wave32 FP8 path).
+    lora: Option<PathBuf>,
     prompt: Option<String>,
     max_tokens: usize,
     lean_graph: bool,
@@ -1247,6 +1251,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
     let mut max_seqs = DEFAULT_MAX_SEQS;
     let mut check = false;
     let mut live_gpu = false;
+    let mut lora: Option<PathBuf> = None;
     let mut prompt: Option<String> = None;
     let mut max_tokens = DEFAULT_MAX_TOKENS;
     let mut lean_graph = false;
@@ -1283,6 +1288,11 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
             }
             "--check" => check = true,
             "--live-gpu" => live_gpu = true,
+            "--lora" => {
+                i += 1;
+                let v = argv.get(i).ok_or("--lora needs a path")?;
+                lora = Some(PathBuf::from(v));
+            }
             "--prompt" => {
                 i += 1;
                 let v = argv.get(i).ok_or("--prompt needs text")?;
@@ -1417,6 +1427,7 @@ fn parse_args(argv: &[String]) -> Result<Args, String> {
         max_seqs,
         check,
         live_gpu,
+        lora,
         prompt,
         max_tokens,
         lean_graph,
@@ -1674,12 +1685,20 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         serve_max_seqs()
     };
     let qsa_pages = ferrite_runtime::layer_bindings::qsa_pages_from_env();
+    let with_lora =
+        args.lora.is_some() || ferrite_runtime::layer_bindings::lora_enabled_from_env();
     let scratch_floor = {
         use ferrite_hal::arena::VramArenaPlanner;
         use ferrite_runtime::layer_bindings::{ActivationScratchLayout, ExactScratchLayout};
         let mut planner = VramArenaPlanner::new(usize::MAX);
-        let _layout = ActivationScratchLayout::carve(&mut planner, &cfg, max_t)
-            .map_err(|e| format!("scratch probe: {e}"))?;
+        let _layout = ActivationScratchLayout::carve_with_options(
+            &mut planner,
+            &cfg,
+            max_t,
+            ferrite_kv::KvDtype::from_env(),
+            with_lora,
+        )
+        .map_err(|e| format!("scratch probe: {e}"))?;
         let _exact_layout = ExactScratchLayout::carve_exact_shared_paged(
             &mut planner,
             &cfg,
@@ -1696,7 +1715,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     let weight_reserve = scratch_floor.max(WEIGHT_RESERVE_SLACK);
     let capacity = weight_span as usize + weight_reserve + LIVE_ARENA_SLACK;
     let kernels = LoadedKernelTable::load(&rt).map_err(|e| format!("kernel table: {e}"))?;
-    let mut backend = Gfx1201LiveBackend::new_with_bindings_exact_paged(
+    let mut backend = Gfx1201LiveBackend::new_with_bindings_exact_paged_with_lora(
         rt.clone(),
         kernels,
         capacity,
@@ -1704,10 +1723,21 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         max_t,
         max_seqs,
         qsa_pages,
+        with_lora,
         &plan,
         Some(rad),
     )
     .map_err(|e| format!("live backend: {e}"))?;
+    if let Some(lora_path) = args.lora.as_deref() {
+        backend
+            .load_lora_adapter("served", lora_path)
+            .map_err(|e| format!("lora {}: {e}", lora_path.display()))?;
+        let mode = if backend.lora_fp8_enabled() { "fp8" } else { "f32" };
+        eprintln!(
+            "ferrited serve: LoRA adapter active ({mode}): {}",
+            lora_path.display()
+        );
+    }
     let pool_pages = backend.qsa_pool_pages();
     // Paged QSA serve mode runs i8 paged kernels (`i4r` is rejected fail-closed
     // at startup by `validate_paged_serve_kv_dtype`).

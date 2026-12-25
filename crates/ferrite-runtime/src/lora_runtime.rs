@@ -12,6 +12,8 @@ use std::{collections::BTreeMap, path::Path};
 
 use crate::forward_plan::{DecodeGraphPlan, KernelStep, PlanPhase};
 use crate::lora::{LoraAdapter, LoraError};
+use crate::lora_apply::{RotatedSideBranch, precompute_side_branch};
+use crate::lora_fp8_ttt::RotatedFp8SideBranch;
 
 #[cfg(test)]
 #[path = "lora_runtime_tests.rs"]
@@ -31,6 +33,9 @@ pub const LORA_SIDE_BRANCH_KERNEL: &str = "ferrite_lora_side_branch_v1";
 pub struct LoraRuntime {
     adapters: BTreeMap<String, LoraAdapter>,
     active: Option<String>,
+    /// Cached precomputed side branches (`A_rot`, unrotated `B`) for the active
+    /// adapter; invalidated automatically on hot-swap or deactivate.
+    rotated: Option<(String, Vec<RotatedSideBranch>)>,
 }
 
 impl LoraRuntime {
@@ -75,6 +80,40 @@ impl LoraRuntime {
         self.active.as_deref().and_then(|n| self.adapters.get(n))
     }
 
+    /// Precomputed side branches (`A_rot = A H / 128`, unrotated `B`) for the
+    /// active adapter, cached under the adapter name.
+    pub fn rotated_branches(&mut self) -> Option<Vec<RotatedSideBranch>> {
+        let name = self.active.clone()?;
+        if let Some((cached, branches)) = &self.rotated {
+            if *cached == name {
+                return Some(branches.clone());
+            }
+        }
+        let adapter = self.adapters.get(&name)?;
+        let branches: Vec<RotatedSideBranch> =
+            adapter.modules.iter().map(precompute_side_branch).collect();
+        self.rotated = Some((name, branches.clone()));
+        Some(branches)
+    }
+
+    /// Quantize the active adapter's precomputed side branches to E4M3FN FP8
+    /// (`4x` less VRAM and weight traffic, reserving `ttt_headroom` for live
+    /// stochastic Micro-TTT).
+    pub fn rotated_fp8_branches(&mut self, ttt_headroom: f32) -> Option<Vec<RotatedFp8SideBranch>> {
+        let branches = self.rotated_branches()?;
+        Some(
+            branches
+                .iter()
+                .map(|b| RotatedFp8SideBranch::from_rotated_f32(b, ttt_headroom))
+                .collect(),
+        )
+    }
+
+    /// The active adapter's scaling (`alpha / rank`). `None` when idle.
+    pub fn active_scaling(&self) -> Option<f32> {
+        self.active_adapter().map(|a| a.scaling)
+    }
+
     /// One side-branch kernel step per active module; empty when idle.
     pub fn side_branch_steps(&self) -> Vec<KernelStep> {
         let Some(adapter) = self.active_adapter() else {
@@ -89,6 +128,7 @@ impl LoraRuntime {
                 kernel: LORA_SIDE_BRANCH_KERNEL,
                 phase: PlanPhase::LoraSideBranch,
                 layer: m.layer,
+                lora_slot: Some(i),
             })
             .collect()
     }

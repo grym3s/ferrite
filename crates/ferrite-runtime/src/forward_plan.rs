@@ -37,6 +37,10 @@ pub struct KernelStep {
     pub phase: PlanPhase,
     /// Trunk layer index for per-layer phases; `None` for global phases.
     pub layer: Option<usize>,
+    /// Ferrite v0.3 Tier 2 (live): the `lora_side_branch` descriptor-slot
+    /// index for a `LoraSideBranch` step (`None` on every other phase).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lora_slot: Option<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
@@ -2397,7 +2401,7 @@ fn push_step(
     phase: PlanPhase,
     layer: Option<usize>,
 ) {
-    steps.push(KernelStep { ordinal: steps.len(), kernel, phase, layer });
+    steps.push(KernelStep { ordinal: steps.len(), kernel, phase, layer, lora_slot: None });
 }
 
 /// Kernel-name selection shared by `compile_inner` and

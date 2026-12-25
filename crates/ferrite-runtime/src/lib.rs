@@ -185,6 +185,7 @@ pub use suffix_drafter::SuffixDrafter;
 // side-branch math, and the hot-swap state machine + plan extension.
 pub mod lora;
 pub mod lora_apply;
+pub mod lora_fp8_ttt;
 pub mod lora_runtime;
 pub mod lora_safetensors;
 
@@ -192,6 +193,11 @@ pub use lora::{LoraAdapter, LoraError, LoraMatrix, LoraModule};
 pub use lora_apply::{
     LoraVramFootprint, RotatedSideBranch, apply_reference, apply_side_branch,
     precompute_side_branch, rotate_128_groups,
+};
+pub use lora_fp8_ttt::{
+    DEFAULT_LORA_TTT_HEADROOM, FP8_E4M3_MAX, LORA_FP8_SIDE_BRANCH_KERNEL,
+    LORA_FP8_TTT_UPDATE_KERNEL, RotatedFp8SideBranch, apply_fp8_side_branch, e4m3_to_f32,
+    f32_to_e4m3_rtn, lora_fp8_enabled_from_env, lora_ttt_headroom_from_env, quantize_matrix_e4m3,
 };
 pub use lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
 pub use lora_safetensors::{SafetensorsFile, SafetensorsTensor, StDtype, StError};

@@ -154,8 +154,8 @@ pub const QSA_ROPE_ROWS: usize = 4096;
 
 /// Returns `true` when `FERRITE_ENABLE_LORA=1` is set so
 /// [`ActivationScratchLayout::carve`] reserves the Tier 2 `lora_side_branch`
-/// working set (`+82.53 MiB` at `T=2048`). When unset (the idle default),
-/// `lora_side_branch` is carved as `0` bytes.
+/// working set (`+35.09 MiB` at `T=2048` with fold-in-place). When unset (the
+/// idle default), `lora_side_branch` is carved as `0` bytes.
 pub fn lora_enabled_from_env() -> bool {
     std::env::var("FERRITE_ENABLE_LORA")
         .map(|v| v == "1")
@@ -163,25 +163,26 @@ pub fn lora_enabled_from_env() -> bool {
 }
 
 /// Ferrite v0.3 Tier 2 — the LoRA side-branch working-set geometry pins.
-/// The `lora_side_branch` scratch plane carries one 8-word descriptor
-/// slot per plan-tape step ordinal (zero-filled -> `rank == 0` -> the
-/// kernel is inert) plus the pre-rotated A_rot / B_rot / x_rot /
-/// out_delta working set the upload path fills for the ACTIVE adapter.
-/// Sized for the pinned dpo-v3-med class (rank 64; the widest mapped
-/// trunk projection is `attn_qg` at 8192 output rows over the 2048
-/// hidden input). A larger adapter needs a re-carve (documented).
+/// The `lora_side_branch` scratch plane carries one 16-word descriptor slot
+/// per module (`rank == 0` -> inert) plus the one-module-sized `A_rot` / `B`
+/// / `x_rot` working set (fold-in-place into the projection output plane).
+/// Sized for rank up to 64, widest mapped input 4096 (`out_proj`/`o_proj`),
+/// and widest mapped output 8192 (`attn_qg`/`in_proj_qkv`).
 pub const LORA_MAX_STEPS: usize = 1024;
 pub const LORA_MAX_RANK: usize = 64;
-pub const LORA_MAX_IN: usize = 2048;
+pub const LORA_MAX_IN: usize = 4096;
 pub const LORA_MAX_OUT: usize = 8192;
-/// Descriptor slot size in bytes (8 x u32: a/b/x/out offsets in f32
-/// elements, scaling bit pattern, rank, in_features, out_features).
-pub const LORA_DESC_SLOT_BYTES: usize = 32;
-/// Bytes of the descriptor region (one slot per plan-tape step ordinal).
+/// Descriptor slot size in bytes (16 x u32). Offsets `[0..=2]` are BYTE
+/// offsets from `side_base`; `[3]`/`[10]` carry the absolute 64-bit fold
+/// target address; `[11]` is `fold_col_off`; `[12]`/`[13]` carry FP8 scales.
+pub const LORA_DESC_SLOT_BYTES: usize = 64;
+/// Descriptor words consumed by the FP8 / Micro-TTT side-branch kernels (0..=13).
+pub const LORA_DESC_WORDS: usize = 14;
+/// Bytes of the descriptor region (one slot per module).
 pub const LORA_DESC_BYTES: usize = LORA_MAX_STEPS * LORA_DESC_SLOT_BYTES;
-/// Bytes of the A_rot region ([LORA_MAX_RANK, LORA_MAX_IN] f32).
+/// Bytes of the A_rot region ([LORA_MAX_RANK, LORA_MAX_IN] f32; FP8 uses 1/4).
 pub const LORA_A_BYTES: usize = LORA_MAX_RANK * LORA_MAX_IN * 4;
-/// Bytes of the B_rot region ([LORA_MAX_OUT, LORA_MAX_RANK] f32).
+/// Bytes of the B region ([LORA_MAX_OUT, LORA_MAX_RANK] f32; FP8 uses 1/4).
 pub const LORA_B_BYTES: usize = LORA_MAX_OUT * LORA_MAX_RANK * 4;
 
 /// Wave 24B — exact-trunk geometry pins (the live Qwen4-35B-A3B
@@ -1649,15 +1650,17 @@ impl ActivationScratchLayout {
             qsa_num_sel_pages: carver.carve_scratch_bytes(t * 4, 256)?,
             dflash_scratch: carver.carve_scratch_bytes(4096, 256)?,
             // Ferrite v0.3 Tier 2: the LoRA side-branch working set — carved
-            // only when LoRA is explicitly enabled (`FERRITE_ENABLE_LORA=1` or
-            // `with_lora = true`), saving +82.53 MiB VRAM when idle.
+            // only when LoRA is explicitly enabled (`FERRITE_ENABLE_LORA=1`,
+            // `--lora`, or `with_lora = true`), saving +35.09 MiB VRAM when idle.
+            // Fold-in-place removes the [T, LORA_MAX_OUT] out_delta buffer and
+            // keeps one LORA_MAX_OUT row for online Micro-TTT target/loss scratch.
             lora_side_branch: carver.carve_scratch_bytes(
                 if with_lora {
                     LORA_DESC_BYTES
                         + LORA_A_BYTES
                         + LORA_B_BYTES
                         + t * LORA_MAX_IN * 4
-                        + t * LORA_MAX_OUT * 4
+                        + LORA_MAX_OUT * 4
                 } else {
                     0
                 },
@@ -3660,10 +3663,10 @@ mod tests {
         .unwrap();
         assert_eq!(
             a_lora.lora_side_branch.byte_len,
-            LORA_DESC_BYTES + LORA_A_BYTES + LORA_B_BYTES + 2048 * LORA_MAX_IN * 4 + 2048 * LORA_MAX_OUT * 4
+            LORA_DESC_BYTES + LORA_A_BYTES + LORA_B_BYTES + 2048 * LORA_MAX_IN * 4 + LORA_MAX_OUT * 4
         );
         let lora_saved = a_lora.lora_side_branch.byte_len;
-        assert_eq!(lora_saved, 86_540_288); // 82.53 MiB
+        assert_eq!(lora_saved, 36_798_464); // 35.09 MiB (fold-in-place, 16-word desc, 4096-wide in)
         let act_scale_saved = (a_lora.qsa_k_scales.byte_len - a_idle.qsa_k_scales.byte_len)
             + (a_lora.qsa_v_scales.byte_len - a_idle.qsa_v_scales.byte_len);
         assert_eq!(act_scale_saved, 131_072); // 0.125 MiB
@@ -3696,6 +3699,6 @@ mod tests {
             + (e_i4r.qsa_v_scales_all.byte_len - e_i8.qsa_v_scales_all.byte_len);
         assert_eq!(exact_scale_saved, 104_857_600); // 100.00 MiB
         let total_reclaimed = lora_saved + act_scale_saved + exact_scale_saved;
-        assert_eq!(total_reclaimed, 191_528_960); // 182.66 MiB
+        assert_eq!(total_reclaimed, 141_787_136); // 135.22 MiB (fold-in-place LoRA cuts opt-in carve from 82.53 to 35.09 MiB)
     }
 }
