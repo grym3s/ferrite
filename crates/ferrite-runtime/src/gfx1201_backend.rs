@@ -123,6 +123,9 @@ use crate::lora_fp8_ttt::{
     lora_ttt_headroom_from_env,
 };
 use crate::lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
+use ferrite_hal::xdna2_vpe_fabric::{
+    vpe61_vision_enabled_from_env, xdna2_hippocampus_enabled_from_env,
+};
 use crate::gpu_autonomous_aql::gpu_aql_self_enqueue_enabled_from_env;
 use crate::hybrid_moe_zen5::hybrid_moe_zen5_enabled_from_env;
 use crate::rt_qsa_bvh8::rt_qsa_bvh8_enabled_from_env;
@@ -5989,6 +5992,10 @@ pub struct Gfx1201LiveBackend {
     /// Module #4B opt-in flag (`FERRITE_GPU_AQL_SELF_ENQUEUE=1`): enables CU-side
     /// AQL packet emission and hardware CP doorbell self-enqueue.
     gpu_aql_self_enqueue: bool,
+    /// Module #5 opt-in flags (`FERRITE_XDNA2_HIPPOCAMPUS=1`, `FERRITE_VPE61_VISION=1`):
+    /// enables zero-copy PRIME DMA-BUF XDNA 2 NPU & VPE 6.1 vision front-end.
+    xdna2_hippocampus: bool,
+    vpe61_vision: bool,
     /// Wave 32A: the speculative rollback snapshot planes (`Some` after
     /// [`enable_dflash2_spec`](Self::enable_dflash2_spec): the exact trunk
     /// then runs the tap-gather + state-snapshot spec tape). `spec_buf`
@@ -6350,6 +6357,8 @@ impl Gfx1201LiveBackend {
             swmmac_24_mode: swmmac_24_mode_from_env(),
             hybrid_moe_zen5: hybrid_moe_zen5_enabled_from_env(),
             gpu_aql_self_enqueue: gpu_aql_self_enqueue_enabled_from_env(),
+            xdna2_hippocampus: xdna2_hippocampus_enabled_from_env(),
+            vpe61_vision: vpe61_vision_enabled_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -6656,6 +6665,8 @@ impl Gfx1201LiveBackend {
             swmmac_24_mode: swmmac_24_mode_from_env(),
             hybrid_moe_zen5: hybrid_moe_zen5_enabled_from_env(),
             gpu_aql_self_enqueue: gpu_aql_self_enqueue_enabled_from_env(),
+            xdna2_hippocampus: xdna2_hippocampus_enabled_from_env(),
+            vpe61_vision: vpe61_vision_enabled_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -11215,6 +11226,8 @@ impl Gfx1201LiveBackend {
             swmmac_24_mode: swmmac_24_mode_from_env(),
             hybrid_moe_zen5: hybrid_moe_zen5_enabled_from_env(),
             gpu_aql_self_enqueue: gpu_aql_self_enqueue_enabled_from_env(),
+            xdna2_hippocampus: xdna2_hippocampus_enabled_from_env(),
+            vpe61_vision: vpe61_vision_enabled_from_env(),
             spec: None,
             spec_buf: None,
             spec_anchor_mode: true,
@@ -15151,6 +15164,18 @@ impl Gfx1201LiveBackend {
     /// is opted in (`FERRITE_GPU_AQL_SELF_ENQUEUE=1`).
     pub fn gpu_aql_self_enqueue_enabled(&self) -> bool {
         self.gpu_aql_self_enqueue
+    }
+
+    /// True when Module #5 XDNA 2 Hippocampus DMA-BUF fabric is opted in
+    /// (`FERRITE_XDNA2_HIPPOCAMPUS=1`).
+    pub fn xdna2_hippocampus_enabled(&self) -> bool {
+        self.xdna2_hippocampus
+    }
+
+    /// True when Module #5 VPE 6.1 zero-copy vision front-end is opted in
+    /// (`FERRITE_VPE61_VISION=1`).
+    pub fn vpe61_vision_enabled(&self) -> bool {
+        self.vpe61_vision
     }
 
     /// Override FP8 side-branch mode explicitly (re-uploads if an adapter is active).

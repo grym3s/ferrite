@@ -14,6 +14,7 @@ pub mod arena;
 pub mod hip_ffi;
 pub mod hsa_aql;
 pub mod kernel_args;
+pub mod xdna2_vpe_fabric;
 
 use serde::Serialize;
 use thiserror::Error;

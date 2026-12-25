@@ -8,6 +8,7 @@ categories.workspace = true
 description = "Dynamic HIP/HSA HAL, gfx1201 device selector, VRAM arena, and direct HSA AQL tape builder"
 
 [dependencies]
+libc = "0.2"
 thiserror.workspace = true
 serde.workspace = true
 libloading.workspace = true

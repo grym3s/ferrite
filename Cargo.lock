@@ -46,6 +46,7 @@ dependencies = [
 name = "ferrite-hal"
 version = "0.3.3"
 dependencies = [
+ "libc",
  "libloading",
  "serde",
  "thiserror",
