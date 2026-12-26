@@ -240,12 +240,19 @@ FERRITED_ARGS=(
     --live-gpu
 )
 if [[ -n "${FERRITE_LORA_PATH:-}" ]]; then
-    if [[ "${FERRITE_LORA_FP8:-0}" == "1" ]]; then
-        echo "Loading LoRA adapter (FP8 side-branch): ${FERRITE_LORA_PATH}"
+    if [[ -f "${FERRITE_LORA_PATH}" ]]; then
+        if [[ "${FERRITE_LORA_FP8:-0}" == "1" ]]; then
+            echo "Loading LoRA adapter (FP8 side-branch): ${FERRITE_LORA_PATH}"
+        else
+            echo "Loading LoRA adapter (FP32 side-branch): ${FERRITE_LORA_PATH}"
+        fi
+        FERRITED_ARGS+=(--lora "${FERRITE_LORA_PATH}")
+    elif [[ "${FERRITE_LORA_OPTIONAL:-0}" == "1" ]]; then
+        echo "Optional LoRA adapter not present yet (starting base model): ${FERRITE_LORA_PATH}"
     else
-        echo "Loading LoRA adapter (FP32 side-branch): ${FERRITE_LORA_PATH}"
+        echo "error: FERRITE_LORA_PATH does not exist: ${FERRITE_LORA_PATH}" >&2
+        exit 2
     fi
-    FERRITED_ARGS+=(--lora "${FERRITE_LORA_PATH}")
 fi
 echo "Starting ferrited (--live-gpu) on socket ${FERRITE_SOCKET}..."
 "${FERRITED_BIN}" "${FERRITED_ARGS[@]}" &

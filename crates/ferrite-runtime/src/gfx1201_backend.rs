@@ -120,9 +120,9 @@ use crate::layer_bindings::{
 };
 use crate::lora::LoraError;
 use crate::lora_fp8_ttt::{
-    LORA_FP8_PRE_LM_HEAD_KERNEL, LORA_FP8_SIDE_BRANCH_KERNEL, LORA_FP8_TTT_UPDATE_KERNEL,
-    RotatedFp8SideBranch, e4m3_to_f32, f32_to_e4m3_rtn, lora_fp8_enabled_from_env,
-    lora_ttt_headroom_from_env,
+    LORA_FP8_PRE_LM_HEAD_KERNEL, LORA_FP8_RESIDENT_KERNEL, LORA_FP8_SIDE_BRANCH_KERNEL,
+    LORA_FP8_TTT_UPDATE_KERNEL, RotatedFp8SideBranch, e4m3_to_f32, f32_to_e4m3_rtn,
+    lora_fp8_enabled_from_env, lora_ttt_headroom_from_env,
 };
 use crate::lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
 use ferrite_hal::xdna2_vpe_fabric::{
@@ -1147,7 +1147,7 @@ fn phase_grid_dims(
         // kernel tiles the rank dimension through its 256-float LDS and
         // strides the output rows internally (ferrite_lora_side_branch.hip).
         PlanPhase::LoraSideBranch => {
-            if kernel == LORA_FP8_SIDE_BRANCH_KERNEL {
+            if kernel == LORA_FP8_SIDE_BRANCH_KERNEL || kernel == LORA_FP8_RESIDENT_KERNEL {
                 [slots, 4, 1]
             } else {
                 [slots, 1, 1]
@@ -1188,6 +1188,7 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_lora_fp8_side_branch_v1"
         | "ferrite_lora_fp8_ttt_update_v1"
         | "ferrite_lora_fp8_pre_lm_head_v1"
+        | "ferrite_lora_fp8_resident_v1"
         | "ferrite_rt_qsa_bvh8_select_top512_v1"
         | "ferrite_hybrid_moe_ship_act_v1"
         | "ferrite_hybrid_moe_wait_fold_v1"
@@ -2370,6 +2371,7 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_lora_fp8_side_branch_v1"
         | "ferrite_lora_fp8_ttt_update_v1"
         | "ferrite_lora_fp8_pre_lm_head_v1"
+        | "ferrite_lora_fp8_resident_v1"
         | "ferrite_rt_qsa_bvh8_select_top512_v1"
         | "ferrite_hybrid_moe_ship_act_v1"
         | "ferrite_hybrid_moe_wait_fold_v1"
@@ -3154,7 +3156,9 @@ pub(crate) fn exact_dispatch_geometry(
         }
         // Ferrite v0.3 Tier 2 (live): multi-CU split for FP8 LoRA, 1 WG/token for FP32.
         PlanPhase::LoraSideBranch => {
-            if step.kernel == LORA_FP8_SIDE_BRANCH_KERNEL {
+            if step.kernel == LORA_FP8_SIDE_BRANCH_KERNEL
+                || step.kernel == LORA_FP8_RESIDENT_KERNEL
+            {
                 [slots, 4, 1]
             } else {
                 [slots, 1, 1]
@@ -5238,13 +5242,17 @@ pub(crate) fn pack_exact_args(
             args.push(t as u32); // n_tokens
         }
         // Ferrite v0.3 Tier 2 (live): 3-arg ABI (desc, side_base, n_tokens)
-        // shared by both `ferrite_lora_side_branch_v1` (FP32) and
-        // `ferrite_lora_fp8_side_branch_v1` (cooperative Wave32 FP8).
+        // for eager FP32/FP8 side-branch, or 5-arg ABI (desc, side_base,
+        // norm_i8, norm_scales, n_tokens) for VRAM-resident AQL-native FP8 LoRA.
         PlanPhase::LoraSideBranch => {
             let slot = step.lora_slot.expect("LoraSideBranch step needs lora_slot");
             let base = ctx.lora_side_base;
             args.push(base + (slot * LORA_DESC_SLOT_BYTES) as u64); // desc
             args.push(base); // side_base
+            if step.kernel == LORA_FP8_RESIDENT_KERNEL {
+                args.push(p(&scratch.norm_i8));
+                args.push(p(&scratch.norm_scales));
+            }
             args.push(t as u32); // n_tokens
         }
         other => panic!("exact tape: unhandled phase {other:?} with kernel {}", step.kernel),
@@ -5948,6 +5956,13 @@ struct LoraModuleCache {
 const LORA_A_REGION_OFF: usize = LORA_DESC_BYTES;
 const LORA_B_REGION_OFF: usize = LORA_DESC_BYTES + LORA_A_BYTES;
 const LORA_X_REGION_OFF: usize = LORA_DESC_BYTES + LORA_A_BYTES + LORA_B_BYTES;
+/// Contiguous 256-byte-aligned VRAM pool inside `lora_side_branch` for
+/// AQL-resident multi-layer FP8 LoRA weights (`ferrite_lora_fp8_resident_v1`).
+/// Reserves the first 16 KiB of `LORA_X_REGION_OFF` for single-token Micro-TTT
+/// `x_rot` staging (max `4096 * 4 = 16 KiB`) so live Micro-TTT and 40-layer
+/// consolidated FP8 LoRA coexist in the already-carved 35.09 MiB scratch plane
+/// with zero extra VRAM allocation.
+const LORA_RESIDENT_POOL_OFF: usize = LORA_X_REGION_OFF + 16 * 1024;
 
 /// Dedicated VRAM-resident slot inside `lora_side_branch` for live AQL-resident
 /// Pre-LM-Head FP8 Micro-TTT (`ferrite_lora_fp8_pre_lm_head_v1` +
@@ -6161,6 +6176,13 @@ pub struct Gfx1201LiveBackend {
     /// When `true` (`FERRITE_LORA_FP8=1`), dispatch `ferrite_lora_fp8_side_branch_v1`
     /// with 4x smaller E4M3FN weights and per-matrix scales in `desc[12..=13]`.
     lora_fp8: bool,
+    /// True when the active FP8 adapter is fully packed into the VRAM-resident
+    /// pool (`LORA_RESIDENT_POOL_OFF..`) and dispatched via
+    /// `ferrite_lora_fp8_resident_v1` inside prewarmed AQL PassTapes with zero
+    /// host roundtrips.
+    lora_resident_fp8: bool,
+    /// Total VRAM bytes occupied by the active resident FP8 LoRA pool.
+    lora_resident_bytes: usize,
     /// Dynamic-range headroom factor reserved when packing FP8 LoRA weights
     /// (`FERRITE_LORA_TTT_HEADROOM`, default `2.0`).
     lora_ttt_headroom: f32,
@@ -6562,6 +6584,8 @@ impl Gfx1201LiveBackend {
             lora_cache: Vec::new(),
             lora_desc_region: Vec::new(),
             lora_fp8: lora_fp8_enabled_from_env(),
+            lora_resident_fp8: false,
+            lora_resident_bytes: 0,
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
             live_ttt: None,
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
@@ -6887,6 +6911,8 @@ impl Gfx1201LiveBackend {
             lora_cache: Vec::new(),
             lora_desc_region: Vec::new(),
             lora_fp8: lora_fp8_enabled_from_env(),
+            lora_resident_fp8: false,
+            lora_resident_bytes: 0,
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
             live_ttt: None,
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
@@ -11740,6 +11766,8 @@ impl Gfx1201LiveBackend {
             lora_cache: Vec::new(),
             lora_desc_region: Vec::new(),
             lora_fp8: lora_fp8_enabled_from_env(),
+            lora_resident_fp8: false,
+            lora_resident_bytes: 0,
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
             live_ttt: None,
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
@@ -12145,10 +12173,46 @@ impl Gfx1201LiveBackend {
             if step.phase == PlanPhase::ExactPleGatherH2d {
                 continue;
             }
-            // Ferrite v0.3 Tier 2 (live): keep recorded AQL tapes fold-free;
-            // on eager dispatch, re-upload the descriptor region once per step,
-            // refill this module's working set (FP8 or FP32), and launch.
+            // Ferrite v0.3 Tier 2 (live):
+            // - VRAM-resident AQL-native FP8 LoRA (`ferrite_lora_fp8_resident_v1`):
+            //   zero host roundtrips, emits natively into BOTH `AqlRecord` tapes
+            //   and `HipStream` (routing QSA K/V LoRA onto `aux_stream` when forked).
+            // - Legacy eager FP32/FP8 side-branch: keep AQL tapes fold-free and
+            //   refill the single-slot working set on `HipStream`.
             if step.phase == PlanPhase::LoraSideBranch {
+                if step.kernel == LORA_FP8_RESIDENT_KERNEL {
+                    let (grid, block, lds) =
+                        exact_dispatch_geometry(step, t_tokens, self.gdn_n_v_heads, &off, 1);
+                    let mut args = KernelArgs::new();
+                    pack_exact_args(&mut args, step, &ctx, exact, bindings, &off, 0);
+                    let stream_h = if fork_avail && fork_branch == ExactForkBranch::Qsa {
+                        let is_kv = self
+                            .lora
+                            .active_adapter()
+                            .and_then(|a| step.lora_slot.and_then(|s| a.modules.get(s)))
+                            .is_some_and(|m| matches!(m.trunk_tensor.as_str(), "attn_k" | "attn_v"));
+                        if is_kv {
+                            self.aux_stream.as_ref().unwrap().handle()
+                        } else {
+                            self.stream.handle()
+                        }
+                    } else {
+                        self.stream.handle()
+                    };
+                    emit_one(
+                        target,
+                        stream_h,
+                        step.kernel,
+                        step.phase,
+                        step.layer,
+                        grid,
+                        block,
+                        lds,
+                        args,
+                    )?;
+                    launches += 1;
+                    continue;
+                }
                 if matches!(target, ExactEmitTarget::AqlRecord(_)) {
                     continue;
                 }
@@ -14584,9 +14648,10 @@ impl Gfx1201LiveBackend {
         (s0, s1)
     }
 
-    /// Insert one LoRA side-branch step (`ferrite_lora_fp8_side_branch_v1` when
-    /// `lora_fp8` is enabled, else `ferrite_lora_side_branch_v1`) right after
-    /// each mapped projection step. Idle -> no-op.
+    /// Insert one LoRA side-branch step (`ferrite_lora_fp8_resident_v1` when
+    /// VRAM-resident AQL FP8 LoRA is active, `ferrite_lora_fp8_side_branch_v1`
+    /// for eager FP8, else `ferrite_lora_side_branch_v1`) right after each
+    /// mapped projection step. Idle -> no-op.
     fn insert_lora_steps(&self, plan: &mut DecodeGraphPlan) {
         let Some(adapter) = self.lora.active_adapter() else {
             return;
@@ -14594,7 +14659,9 @@ impl Gfx1201LiveBackend {
         if adapter.modules.is_empty() {
             return;
         }
-        let kernel = if self.lora_fp8 {
+        let kernel = if self.lora_resident_fp8 {
+            LORA_FP8_RESIDENT_KERNEL
+        } else if self.lora_fp8 {
             LORA_FP8_SIDE_BRANCH_KERNEL
         } else {
             LORA_SIDE_BRANCH_KERNEL
@@ -14619,11 +14686,23 @@ impl Gfx1201LiveBackend {
             if phase == PlanPhase::LoraSideBranch {
                 continue;
             }
-            let Some(pos) = plan
+            // Wave 90 fused QSA K+V (`ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16`)
+            // writes both `qsa_k_bf16` and `qsa_v_bf16` under `ExactQsaKProj`,
+            // omitting `ExactQsaVProj`; fall back to `ExactQsaKProj` for `attn_v`.
+            let pos = plan
                 .steps
                 .iter()
                 .rposition(|s| s.phase == phase && s.layer == m.layer)
-            else {
+                .or_else(|| {
+                    if m.trunk_tensor == "attn_v" {
+                        plan.steps
+                            .iter()
+                            .rposition(|s| s.phase == PlanPhase::ExactQsaKProj && s.layer == m.layer)
+                    } else {
+                        None
+                    }
+                });
+            let Some(pos) = pos else {
                 continue;
             };
             plan.steps.insert(
@@ -15114,18 +15193,19 @@ impl Gfx1201LiveBackend {
             && !key.4
             && !include_tail
             && (2..=max_aql_t).contains(&batch_tokens);
+        let lora_blocks_graph = self.lora_active() && !self.lora_resident_fp8;
         let use_aql = self.aql_tape_enabled
             && !self.aql_init_failed
             && !cpu_seam
             && (cacheable_width || prefill_aql_any)
             && (1..=max_aql_t).contains(&batch_tokens)
-            && !self.lora_active()
+            && !lora_blocks_graph
             && !dynamic_hybrid_route;
         let hip_graph_eligible = self.exact_hip_graph
             && !cpu_seam
             && cacheable_width
             && (batch_tokens < 256 || self.wide_hip_graph)
-            && !self.lora_active()
+            && !lora_blocks_graph
             && !dynamic_hybrid_route;
 
         // 1-lookup steady-state fast paths (bypass exact_graph_seen lookup/update).
@@ -16076,6 +16156,17 @@ impl Gfx1201LiveBackend {
     /// (`ferrite_lora_fp8_side_branch_v1`, enabled via `FERRITE_LORA_FP8=1`).
     pub fn lora_fp8_enabled(&self) -> bool {
         self.lora_fp8
+    }
+
+    /// True when the active multi-layer FP8 LoRA adapter is packed resident in
+    /// VRAM and executing natively inside HSA AQL PassTapes.
+    pub fn lora_resident_fp8(&self) -> bool {
+        self.lora_resident_fp8
+    }
+
+    /// Bytes occupied in VRAM by the resident multi-layer FP8 LoRA pool.
+    pub fn lora_resident_bytes(&self) -> usize {
+        self.lora_resident_bytes
     }
 
     /// True when direct-HIP RDNA 4 hardware BVH8 RT-QSA indexing is opted in
@@ -17626,6 +17717,7 @@ impl Gfx1201LiveBackend {
     pub fn load_lora_adapter(&mut self, name: &str, path: &Path) -> Result<(), LoraError> {
         self.lora.load_adapter(name, path)?;
         self.lora.activate(name)?;
+        self.invalidate_exact_caches();
         self.upload_lora_adapter().map_err(|e| LoraError::Adapter {
             name: name.to_string(),
             msg: e.to_string(),
@@ -17636,6 +17728,9 @@ impl Gfx1201LiveBackend {
     /// Deactivate the active LoRA adapter and return to the zero-overhead idle path.
     pub fn deactivate_lora_adapter(&mut self) -> Result<(), EngineError> {
         self.lora.deactivate();
+        self.lora_resident_fp8 = false;
+        self.lora_resident_bytes = 0;
+        self.invalidate_exact_caches();
         if self.scratch.as_ref().is_some_and(|s| s.lora_side_branch.byte_len >= LORA_DESC_BYTES) {
             self.upload_lora_adapter()?;
         } else {
@@ -17653,7 +17748,11 @@ impl Gfx1201LiveBackend {
     ) -> Option<(VramSlice, u64, bool)> {
         let hidden = off.hidden;
         let (slice, pitch, f32) = match trunk_tensor {
-            "attn_qg" | "ssm_inz" => (&exact.qkv_bf16, off.qkv_width, false),
+            // ExactQsaQgProj writes [T, qsa_qg_width (8192)] into qkv_bf16, whereas
+            // ExactGdnInProj writes [T, qkv_width (12288)]. Using distinct pitches
+            // guarantees bit-exact folding for all T > 1 (prefill, C=4, spec verify).
+            "attn_qg" => (&exact.qkv_bf16, off.qsa_qg_width, false),
+            "ssm_inz" => (&exact.qkv_bf16, off.qkv_width, false),
             "attn_k" => (&exact.qsa_k_bf16, off.kv_out, false),
             "attn_v" => (&exact.qsa_v_bf16, off.kv_out, false),
             "attn_output" | "ssm_out" => (&exact.hc_x_bf16, hidden, false),
@@ -17684,6 +17783,8 @@ impl Gfx1201LiveBackend {
 
         if self.lora.active_adapter().is_none() {
             self.lora_cache.clear();
+            self.lora_resident_fp8 = false;
+            self.lora_resident_bytes = 0;
             let mut zeros = vec![0u32; LORA_DESC_BYTES / 4];
             if let Some(st) = self.live_ttt.as_ref() {
                 let slot = LIVE_TTT_DESC_SLOT * (LORA_DESC_SLOT_BYTES / 4);
@@ -17718,16 +17819,56 @@ impl Gfx1201LiveBackend {
                 branches.len()
             )));
         }
-        if modules.len() > crate::layer_bindings::LORA_MAX_STEPS {
+        if modules.len() > LIVE_TTT_DESC_SLOT {
             return Err(EngineError::Backend(format!(
-                "lora adapter has {} modules > LORA_MAX_STEPS ({})",
+                "lora adapter has {} modules > max {} (slot {LIVE_TTT_DESC_SLOT} reserved for live TTT)",
                 modules.len(),
-                crate::layer_bindings::LORA_MAX_STEPS
+                LIVE_TTT_DESC_SLOT
             )));
+        }
+
+        // Check whether every non-inert module is eligible for zero-sync
+        // VRAM-resident AQL-native FP8 LoRA (`ferrite_lora_fp8_resident_v1`),
+        // packing all FP8 A/B matrices contiguously into `LORA_RESIDENT_POOL_OFF..pool_end`.
+        let align256 = |n: usize| (n + 255) & !255;
+        let pool_end = lora_plane
+            .byte_len
+            .saturating_sub(LORA_MAX_OUT * 4 + 256);
+        let pool_cap = pool_end.saturating_sub(LORA_RESIDENT_POOL_OFF);
+        let mut resident_needed = 0usize;
+        let mut resident_eligible = self.lora_fp8 && !modules.is_empty();
+        if resident_eligible {
+            for m in modules {
+                let inert =
+                    m.trunk_tensor == "ffn_gate_up_shexp" && m.target.contains("up_proj");
+                if inert {
+                    continue;
+                }
+                let supported = matches!(
+                    m.trunk_tensor.as_str(),
+                    "attn_qg" | "attn_k" | "attn_v" | "attn_output" | "ssm_inz" | "ssm_out"
+                );
+                if !supported || m.a.cols == 0 || m.a.cols > 4096 || (m.a.cols % 128) != 0 {
+                    resident_eligible = false;
+                    break;
+                }
+                resident_needed += align256(m.a.rows * m.a.cols);
+                resident_needed += align256(m.b.rows * m.b.cols);
+            }
+            if resident_needed == 0 || resident_needed > pool_cap {
+                resident_eligible = false;
+            }
         }
 
         let mut cache: Vec<LoraModuleCache> = Vec::with_capacity(modules.len());
         let mut desc_region = vec![0u32; LORA_DESC_BYTES / 4];
+        let mut resident_pool: Vec<u8> = if resident_eligible {
+            vec![0u8; resident_needed]
+        } else {
+            Vec::new()
+        };
+        let mut pool_cursor = 0usize;
+
         for (i, (m, branch)) in modules.iter().zip(branches.iter()).enumerate() {
             let (fold_slice, fold_pitch, fold_f32) = self
                 .lora_fold_target(&m.trunk_tensor, exact, &off)
@@ -17781,10 +17922,25 @@ impl Gfx1201LiveBackend {
                 )
             };
 
+            let mut a_region_off = LORA_A_REGION_OFF as u32;
+            let mut b_region_off = LORA_B_REGION_OFF as u32;
+            if resident_eligible && !inert {
+                if let LoraWeightsPayload::Fp8 { a_rot, b_rot, .. } = &weights {
+                    let a_off = LORA_RESIDENT_POOL_OFF + pool_cursor;
+                    resident_pool[pool_cursor..pool_cursor + a_rot.len()].copy_from_slice(a_rot);
+                    pool_cursor += align256(a_rot.len());
+                    let b_off = LORA_RESIDENT_POOL_OFF + pool_cursor;
+                    resident_pool[pool_cursor..pool_cursor + b_rot.len()].copy_from_slice(b_rot);
+                    pool_cursor += align256(b_rot.len());
+                    a_region_off = a_off as u32;
+                    b_region_off = b_off as u32;
+                }
+            }
+
             let mut desc = [0u32; 16];
             if !inert {
-                desc[0] = LORA_A_REGION_OFF as u32;
-                desc[1] = LORA_B_REGION_OFF as u32;
+                desc[0] = a_region_off;
+                desc[1] = b_region_off;
                 desc[2] = LORA_X_REGION_OFF as u32;
                 desc[3] = fold_abs as u32;
                 desc[4] = fold_pitch as u32;
@@ -17819,6 +17975,19 @@ impl Gfx1201LiveBackend {
             LORA_DESC_BYTES,
             self.stream.handle(),
         )?;
+        if resident_eligible && !resident_pool.is_empty() {
+            self.rt.memcpy_htod_async(
+                (side_base + LORA_RESIDENT_POOL_OFF as u64) as *mut std::ffi::c_void,
+                resident_pool.as_ptr() as *const std::ffi::c_void,
+                resident_pool.len(),
+                self.stream.handle(),
+            )?;
+            self.lora_resident_fp8 = true;
+            self.lora_resident_bytes = resident_pool.len();
+        } else {
+            self.lora_resident_fp8 = false;
+            self.lora_resident_bytes = 0;
+        }
         self.stream.synchronize().map_err(EngineError::Hal)?;
         self.lora_cache = cache;
         Ok(())
@@ -18761,8 +18930,12 @@ long fake_get(const char* name) {{
             .filter(|s| s.phase == PlanPhase::LoraSideBranch)
             .collect();
         assert_eq!(lora_steps.len(), 1);
-        assert_eq!(lora_steps[0].kernel, LORA_FP8_SIDE_BRANCH_KERNEL);
+        assert!(backend.lora_resident_fp8());
+        assert!(backend.lora_resident_bytes() >= 2048);
+        assert_eq!(lora_steps[0].kernel, LORA_FP8_RESIDENT_KERNEL);
         assert_eq!(lora_steps[0].lora_slot, Some(0));
+        assert!(backend.lora_desc_region[0] as usize >= LORA_RESIDENT_POOL_OFF);
+        assert!(backend.lora_desc_region[1] as usize >= LORA_RESIDENT_POOL_OFF);
 
         // 3. Switch live to FP32 mode and verify kernel swaps cleanly, then deactivate.
         backend.set_lora_fp8(false).unwrap();
@@ -18844,9 +19017,10 @@ long fake_get(const char* name) {{
         // + Module #4B Autonomous GPU AQL (+5: moe_expert_worker, moe_router_cpu,
         //   moe_router_autonomous, moe_mega_worker, moe_router_mega).
         // + Wave 99 E17B (+1: ferrite_w99_moe_build_groups_m128_atomic)
-        // + Live Micro-TTT (+1: ferrite_lora_fp8_pre_lm_head_v1).
-        // -> 301 entry points.
-        assert_eq!(names.len(), 301, "the manifest carries 301 entry points");
+        // + Live Micro-TTT (+1: ferrite_lora_fp8_pre_lm_head_v1)
+        // + Resident AQL Multi-Layer FP8 LoRA (+1: ferrite_lora_fp8_resident_v1).
+        // -> 302 entry points.
+        assert_eq!(names.len(), 302, "the manifest carries 302 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -18855,7 +19029,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 301);
+        assert_eq!(table.len(), 302);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));

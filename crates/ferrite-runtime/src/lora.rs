@@ -152,8 +152,8 @@ fn map_target_to_trunk(target: &str) -> TargetMap {
         "mlp.gate_proj" => "ffn_gate_up_shexp",
         "mlp.up_proj" => "ffn_gate_up_shexp",
         "mlp.down_proj" => "ffn_down_shexp",
-        // Routed experts: skipped, never an error.
-        _ if rest.starts_with("mlp.experts.") => return TargetMap::Expert,
+        // Routed experts (per-expert or Unsloth fused): skipped, never an error.
+        _ if rest == "mlp.experts" || rest.starts_with("mlp.experts.") => return TargetMap::Expert,
         _ => return TargetMap::Unknown,
     };
     TargetMap::Trunk { tensor, layer }
@@ -249,23 +249,26 @@ impl LoraAdapter {
                     "{target}: rank mismatch A [{ar}, {ain}] vs B [{bout}, {br}]"
                 )));
             }
-            match rank {
-                None => rank = Some(ar),
-                Some(r) if r != ar => {
-                    return Err(err(format!(
-                        "{target}: rank {ar} disagrees with adapter rank {r}"
-                    )));
-                }
-                _ => {}
-            }
-            let a = LoraMatrix::new(ar, ain, a_tensor.data.clone());
-            let b = LoraMatrix::new(bout, br, b_tensor.data.clone());
             match map_target_to_trunk(target) {
-                TargetMap::Expert => skipped_experts += 1,
+                TargetMap::Expert => {
+                    // Routed experts (including Unsloth fused 256-expert LoRA
+                    // tensors with rank = 256 * r) are skipped before trunk
+                    // rank consistency checks.
+                    skipped_experts += 1;
+                }
                 TargetMap::Unknown => {
                     return Err(err(format!("unknown target module {target}")));
                 }
                 TargetMap::Trunk { tensor, layer } => {
+                    match rank {
+                        None => rank = Some(ar),
+                        Some(r) if r != ar => {
+                            return Err(err(format!(
+                                "{target}: rank {ar} disagrees with adapter rank {r}"
+                            )));
+                        }
+                        _ => {}
+                    }
                     // Every mapped trunk projection lives in the
                     // FWHT-128-rotated plane: the rotation groups are 128
                     // wide on both the in and out dimensions.
@@ -274,6 +277,8 @@ impl LoraAdapter {
                             "{target}: rotated trunk {tensor} needs in % 128 == 0 and out % 128 == 0 (got in={ain}, out={bout})"
                         )));
                     }
+                    let a = LoraMatrix::new(ar, ain, a_tensor.data.clone());
+                    let b = LoraMatrix::new(bout, br, b_tensor.data.clone());
                     modules.push(LoraModule {
                         target: target.to_string(),
                         trunk_tensor: tensor.to_string(),

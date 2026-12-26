@@ -369,6 +369,42 @@ fn sibling_adapter_config_overrides_alpha_and_falls_back_cleanly() {
 }
 
 #[test]
+fn fused_routed_experts_with_larger_rank_are_skipped_cleanly() {
+    let bytes = st_bytes(
+        &[
+            // Unsloth fused 256-expert LoRA uses rank = 256 * r (here simulated as 32 vs trunk r=4).
+            (
+                "base_model.model.model.language_model.layers.0.mlp.experts.base_layer.lora_A.weight",
+                &[32, 128],
+                &seq(32 * 128, 1),
+            ),
+            (
+                "base_model.model.model.language_model.layers.0.mlp.experts.base_layer.lora_B.weight",
+                &[128, 32],
+                &seq(128 * 32, 2),
+            ),
+            (
+                "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_A.weight",
+                &[4, 128],
+                &seq(4 * 128, 3),
+            ),
+            (
+                "base_model.model.model.language_model.layers.3.self_attn.q_proj.lora_B.weight",
+                &[128, 4],
+                &seq(128 * 4, 4),
+            ),
+        ],
+        &[],
+    );
+    let ad = parse(&bytes).expect("fused expert tensors must be skipped before trunk rank check");
+    assert_eq!(ad.rank, 4);
+    assert_eq!(ad.skipped_experts, 1);
+    assert_eq!(ad.modules.len(), 1);
+    assert_eq!(ad.modules[0].trunk_tensor, "attn_qg");
+    assert_eq!(ad.modules[0].layer, Some(3));
+}
+
+#[test]
 fn real_adapter_parses_and_maps_when_configured() {
     let Some(raw_path) = std::env::var_os("FERRITE_TEST_LORA_PATH") else {
         eprintln!("skip: FERRITE_TEST_LORA_PATH unset");

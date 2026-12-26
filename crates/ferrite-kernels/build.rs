@@ -126,7 +126,15 @@ fn main() {
 
     let rocm = env::var_os("ROCM_PATH")
         .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/opt/rocm/core-10.1"));
+        .unwrap_or_else(|| {
+            for cand in ["/opt/rocm/core-10.1", "/opt/rocm10/core-10.1", "/opt/rocm"] {
+                let p = PathBuf::from(cand);
+                if p.join("lib/llvm/bin/clang++").is_file() || p.join("bin/hipcc").is_file() {
+                    return p;
+                }
+            }
+            PathBuf::from("/opt/rocm/core-10.1")
+        });
     let clang = rocm.join("lib/llvm/bin/clang++");
     let hipcc = rocm.join("bin/hipcc");
     let compiler = if clang.is_file() {
@@ -144,17 +152,45 @@ fn main() {
         return;
     };
 
+    let gcc_install_dir: Option<PathBuf> = env::var_os("FERRITE_GCC_INSTALL_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            // Clang picks the highest /usr/lib/gcc/<triple>/<N>, which breaks when
+            // libgcc-N-dev is installed without matching libstdc++-N-dev headers.
+            let gcc_root = PathBuf::from("/usr/lib/gcc/x86_64-linux-gnu");
+            let entries = std::fs::read_dir(&gcc_root).ok()?;
+            let mut candidates: Vec<(u32, PathBuf)> = entries
+                .filter_map(|e| e.ok())
+                .filter_map(|e| {
+                    let name = e.file_name().into_string().ok()?;
+                    let ver: u32 = name.parse().ok()?;
+                    let cxx = PathBuf::from("/usr/include/c++").join(&name);
+                    if cxx.join("cmath").is_file() {
+                        Some((ver, e.path()))
+                    } else {
+                        None
+                    }
+                })
+                .collect();
+            candidates.sort_by_key(|(v, _)| *v);
+            candidates.pop().map(|(_, p)| p)
+        });
+
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR set by Cargo"));
     for (source, spec) in KERNELS {
         let (out_name, env_key) = spec.split_once('|').expect("name|env");
         let out = out_dir.join(out_name);
-        let result = Command::new(&compiler)
-            .arg("-x")
+        let mut cmd = Command::new(&compiler);
+        cmd.arg("-x")
             .arg("hip")
             .arg("--offload-arch=gfx1201")
             // ROCm 10.1 clang 24 removed --genco; --offload-device-only is mandatory.
             .arg("--offload-device-only")
-            .arg("-O2")
+            .arg("-O2");
+        if let Some(ref gcc_dir) = gcc_install_dir {
+            cmd.arg(format!("--gcc-install-dir={}", gcc_dir.display()));
+        }
+        let result = cmd
             .arg("-I../../kernels/hip/gfx1201")
             .arg(source)
             .arg("-o")

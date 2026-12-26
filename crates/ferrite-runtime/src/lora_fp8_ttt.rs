@@ -19,6 +19,10 @@ pub const LORA_FP8_TTT_UPDATE_KERNEL: &str = "ferrite_lora_fp8_ttt_update_v1";
 /// AQL-resident pre-LM-head FP8 LoRA kernel (mutates `norm_i8`/`norm_scales` in place).
 pub const LORA_FP8_PRE_LM_HEAD_KERNEL: &str = "ferrite_lora_fp8_pre_lm_head_v1";
 
+/// VRAM-resident AQL-native multi-layer FP8 LoRA side-branch kernel (dequantizes
+/// `norm_i8`/`norm_scales` directly on GPU with zero host roundtrips).
+pub const LORA_FP8_RESIDENT_KERNEL: &str = "ferrite_lora_fp8_resident_v1";
+
 /// Maximum finite magnitude representable in OCP E4M3FN (`0x7E` = 448.0).
 pub const FP8_E4M3_MAX: f32 = 448.0;
 

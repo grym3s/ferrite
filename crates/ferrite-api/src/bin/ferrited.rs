@@ -2069,9 +2069,16 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         backend
             .load_lora_adapter("served", lora_path)
             .map_err(|e| format!("lora {}: {e}", lora_path.display()))?;
-        let mode = if backend.lora_fp8_enabled() { "fp8" } else { "f32" };
+        let mode = if backend.lora_resident_fp8() {
+            "fp8-resident (AQL)"
+        } else if backend.lora_fp8_enabled() {
+            "fp8"
+        } else {
+            "f32"
+        };
         eprintln!(
-            "ferrited serve: LoRA adapter active ({mode}): {}",
+            "ferrited serve: LoRA adapter active ({mode}, {} resident bytes): {}",
+            backend.lora_resident_bytes(),
             lora_path.display()
         );
     }
