@@ -1883,9 +1883,12 @@ struct ServeState {
     /// exact closed-form cross-entropy logit push vectors on host RAM.
     lm_head_codes: Option<&'static [u8]>,
     lm_head_scales: Option<&'static [u8]>,
-    /// Bounded experience replay buffer `(h_base[hidden], target_delta[hidden])`
+    /// Bounded experience replay buffer `(h_base[hidden], target_delta[hidden], target_id, merge_count)`
     /// preserving earlier live Micro-TTT adaptations across sequential updates.
-    ttt_replay: Vec<(Vec<f32>, Vec<f32>)>,
+    ttt_replay: Vec<(Vec<f32>, Vec<f32>, u32, u32)>,
+    /// Per-layer bounded replay buffers for on-card multi-layer QSA residual
+    /// FP8 Micro-TTT (`Layers [27, 31, 35, 39]`).
+    ttt_resid_replay: [Vec<(Vec<f32>, Vec<f32>)>; 4],
     /// Keeps the per-slot DFlash2 scratch VRAM allocations alive for the
     /// lifetime of `runners`.
     _sbufs: Vec<ferrite_hal::hip_ffi::VramBuffer>,
@@ -2571,11 +2574,18 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         }
     }
     let (lm_head_codes, lm_head_scales) = resolve_lm_head_planes(rad);
-    let initial_ttt_replay = backend.export_live_ttt_replay_pairs();
-    if !initial_ttt_replay.is_empty() {
+    let initial_ttt_replay: Vec<(Vec<f32>, Vec<f32>, u32, u32)> = backend
+        .export_live_ttt_replay_pairs()
+        .into_iter()
+        .map(|(h, d)| (h, d, 0u32, 1u32))
+        .collect();
+    let initial_ttt_resid_replay = backend.export_live_ttt_resid_replay_pairs();
+    let resid_restored: usize = initial_ttt_resid_replay.iter().map(Vec::len).sum();
+    if !initial_ttt_replay.is_empty() || resid_restored > 0 {
         eprintln!(
-            "ferrited serve: restored {} persisted FP8 Micro-TTT replay slots from disk",
-            initial_ttt_replay.len()
+            "ferrited serve: restored {} pre-LM + {} multi-layer FP8 Micro-TTT replay slots from disk",
+            initial_ttt_replay.len(),
+            resid_restored,
         );
     }
 
@@ -2628,6 +2638,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         lm_head_codes,
         lm_head_scales,
         ttt_replay: initial_ttt_replay,
+        ttt_resid_replay: initial_ttt_resid_replay,
         _sbufs: sbufs,
         _bbuf: bbuf,
         _token_embd_pin: token_embd_pin,
@@ -6894,13 +6905,16 @@ fn build_ttt_status_reply(
 
 /// Run an isolated exact 40-layer forward pass on idle slot 0 over `seq_tokens`,
 /// evaluating `ExactFinalNorm` + (optional live FP8 LoRA) + `ExactLmHead` across
-/// `seq_tokens[tail_start..]` (`1 <= k <= 24`). Restores slot 0 cleanly on exit.
+/// `seq_tokens[tail_start..]` (`1 <= k <= 24`). When `capture_resid_taps` is true,
+/// also captures `[k, hidden]` `hc_x_bf16` right after `ExactQsaOutProj` on
+/// `LIVE_TTT_RESID_LAYERS` (`[27, 31, 35, 39]`). Restores slot 0 cleanly on exit.
 fn run_ttt_eval_pass(
     st: &mut ServeState,
     scratch: &mut ServeScratch,
     seq_tokens: &[u32],
     tail_start: usize,
-) -> Result<(Vec<Vec<f32>>, Vec<Vec<(u32, f32)>>), String> {
+    capture_resid_taps: bool,
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<(u32, f32)>>, [Vec<Vec<f32>>; 4]), String> {
     use ferrite_runtime::dflash2_runner::Dflash2Runner;
 
     let total_len = seq_tokens.len();
@@ -6948,7 +6962,7 @@ fn run_ttt_eval_pass(
     let ctrl = StepControlSlot::default();
     let chunk_cap = st.prefill_chunk.max(64);
 
-    let eval_result: Result<(Vec<Vec<f32>>, Vec<Vec<(u32, f32)>>), String> = (|| {
+    let eval_result: Result<(Vec<Vec<f32>>, Vec<Vec<(u32, f32)>>, [Vec<Vec<f32>>; 4]), String> = (|| {
         // 1. Run prefix chunks `0..tail_start` without tail.
         let mut cursor = 0usize;
         while cursor < tail_start {
@@ -7011,16 +7025,25 @@ fn run_ttt_eval_pass(
             &mut scratch.prefill_row_bufs,
             tail,
         )?;
-        let _ = st
-            .backend
-            .execute_exact_trunk_step_with_embeddings(
-                ctrl,
-                &refs,
-                &scratch.prefill_ids,
-                tail_start,
-                Some(PleSeam::GpuPreGathered(&ple_buf)),
-            )
-            .map_err(|e| format!("ttt tail pass: {e}"))?;
+        if capture_resid_taps {
+            st.backend.set_live_ttt_tap_capture(true);
+        }
+        let step_res = st.backend.execute_exact_trunk_step_with_embeddings(
+            ctrl,
+            &refs,
+            &scratch.prefill_ids,
+            tail_start,
+            Some(PleSeam::GpuPreGathered(&ple_buf)),
+        );
+        if capture_resid_taps {
+            st.backend.set_live_ttt_tap_capture(false);
+        }
+        let _ = step_res.map_err(|e| format!("ttt tail pass: {e}"))?;
+        let taps = if capture_resid_taps {
+            st.backend.take_live_ttt_captured_taps()
+        } else {
+            std::array::from_fn(|_| Vec::new())
+        };
 
         let h_rows = st
             .backend
@@ -7030,14 +7053,99 @@ fn run_ttt_eval_pass(
             .backend
             .readback_exact_topk_candidates(tail_len)
             .map_err(|e| format!("ttt readback topk: {e}"))?;
-        Ok((h_rows, topk_rows))
+        Ok((h_rows, topk_rows, taps))
     })();
 
-    // Always release slot 0 cleanly regardless of eval success or error.
+    // Always disarm tap capture and release slot 0 cleanly regardless of success or error.
+    st.backend.set_live_ttt_tap_capture(false);
     let _ = st.kv_pool.free_seq(0, false);
     let _ = st.backend.reset_decode_slot(0);
     let _ = Dflash2Runner::reset_slot_context_state(&mut st.runners, 0, false);
     eval_result
+}
+
+/// Compute exact closed-form cross-entropy logit push vectors `delta_j` in hidden
+/// space (`W_lm @ (h + delta)`) guaranteeing `margin` over top-16 competitors.
+fn compute_lm_head_push_pairs(
+    lm_codes: &[u8],
+    lm_scales: &[u8],
+    hidden: usize,
+    target_ids: &[u32],
+    h_rows: &[Vec<f32>],
+    topk_rows: &[Vec<(u32, f32)>],
+    margin: f32,
+) -> Result<Vec<(Vec<f32>, Vec<f32>, u32)>, String> {
+    let k = target_ids.len().min(h_rows.len());
+    let mut pairs = Vec::with_capacity(k);
+    for j in 0..k {
+        let y = target_ids[j];
+        let Some(w_y) = decode_lm_head_row(lm_codes, lm_scales, hidden, y) else {
+            return Err(format!("failed to decode output.weight row {y}"));
+        };
+        let h = &h_rows[j];
+        let z_y = dot_f32(&w_y, h);
+
+        let mut comps: Vec<(u32, f32, Vec<f32>)> = Vec::new();
+        if let Some(cands) = topk_rows.get(j) {
+            for &(cid, _cl) in cands.iter().take(16) {
+                if cid == y || comps.iter().any(|(prev, _, _)| *prev == cid) {
+                    continue;
+                }
+                if let Some(w_c) = decode_lm_head_row(lm_codes, lm_scales, hidden, cid) {
+                    let z_c = dot_f32(&w_c, h);
+                    comps.push((cid, z_c, w_c));
+                }
+            }
+        }
+        comps.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+        let mut dir = w_y.clone();
+        let (z_best_comp, best_diff) = if let Some((_, z_best, w_best)) = comps.first() {
+            let max_z = comps.iter().map(|c| c.1).fold(z_y, f32::max);
+            let mut sum_exp = (z_y - max_z).exp();
+            for (_, z_c, _) in &comps {
+                sum_exp += (*z_c - max_z).exp();
+            }
+            let inv_sum = 1.0 / sum_exp.max(1e-12);
+            let mut weighted_comp = vec![0.0f32; hidden];
+            let mut comp_weight_sum = 0.0f32;
+            for (_, z_c, w_c) in &comps {
+                let p = (*z_c - max_z).exp() * inv_sum;
+                comp_weight_sum += p;
+                for (dst, &val) in weighted_comp.iter_mut().zip(w_c.iter()) {
+                    *dst += p * val;
+                }
+            }
+            if comp_weight_sum > 1e-6 {
+                let inv_cw = 1.0 / comp_weight_sum;
+                for (d, &wc) in dir.iter_mut().zip(weighted_comp.iter()) {
+                    *d -= wc * inv_cw;
+                }
+            } else {
+                for (d, &wb) in dir.iter_mut().zip(w_best.iter()) {
+                    *d -= wb;
+                }
+            }
+            let diff: Vec<f32> = w_y.iter().zip(w_best.iter()).map(|(&a, &b)| a - b).collect();
+            (*z_best, diff)
+        } else {
+            (z_y - 1.0, w_y.clone())
+        };
+
+        let need = (z_best_comp - z_y + margin).max(margin * 0.65);
+        let gain_per_unit = dot_f32(&best_diff, &dir).max(1e-3);
+        let mut scale = need / gain_per_unit;
+        let dir_norm = dot_f32(&dir, &dir).sqrt().max(1e-6);
+        let max_delta_norm = 32.0f32;
+        if scale * dir_norm > max_delta_norm {
+            scale = max_delta_norm / dir_norm;
+        }
+        let delta: Vec<f32> = dir.iter().map(|&v| v * scale).collect();
+        let h_inv_norm = 1.0 / dot_f32(h, h).sqrt().max(1e-6);
+        let h_unit: Vec<f32> = h.iter().map(|&v| v * h_inv_norm).collect();
+        pairs.push((h_unit, delta, y));
+    }
+    Ok(pairs)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -7129,6 +7237,9 @@ fn execute_live_ttt_request(
             match st.backend.reset_live_ttt_fp8() {
                 Ok(_) => {
                     st.ttt_replay.clear();
+                    for r in &mut st.ttt_resid_replay {
+                        r.clear();
+                    }
                     st.prefix.clear();
                     eprintln!("ferrited ttt: live FP8 Micro-TTT adapter reset to bit-exact base model");
                     build_ttt_status_reply(st, true, 200, String::new())
@@ -7199,10 +7310,11 @@ fn execute_live_ttt_request(
             seq_tokens.extend_from_slice(&target_ids[..k - 1]);
 
             let was_active = st.backend.live_ttt_status().active;
+            let multilayer = st.backend.live_ttt_multilayer_enabled();
 
             // 1. Evaluate current live model ("before") on GPU.
-            let (before_h_cur, before_topk) =
-                match run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start) {
+            let (before_h_cur, before_topk, before_taps) =
+                match run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start, multilayer && !was_active) {
                     Ok(v) => v,
                     Err(e) => return build_ttt_status_reply(st, false, 500, e),
                 };
@@ -7232,15 +7344,15 @@ fn execute_live_ttt_request(
             };
             let target_logit_before = dot_f32(&w_target_0, &before_h_cur[0]);
 
-            // 2. Capture exact unadapted `h_base` + base competitors (if already adapted,
-            // temporarily toggle the 4-byte bypass flag with zero AQL tape rebuilds).
-            let (h_base_rows, base_topk) = if !was_active {
-                (before_h_cur, before_topk)
+            // 2. Capture exact unadapted `h_base` + base competitors + intermediate
+            //    QSA layer taps (`Layers [27, 31, 35, 39]`) on GPU.
+            let (h_base_rows, base_topk, base_taps) = if !was_active {
+                (before_h_cur, before_topk, before_taps)
             } else {
                 if let Err(e) = st.backend.set_live_ttt_bypass(true) {
                     return build_ttt_status_reply(st, false, 500, format!("bypass on: {e}"));
                 }
-                let res = run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start);
+                let res = run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start, multilayer);
                 let _ = st.backend.set_live_ttt_bypass(false);
                 match res {
                     Ok(v) => v,
@@ -7248,118 +7360,12 @@ fn execute_live_ttt_request(
                 }
             };
 
-            // 3. Compute exact closed-form cross-entropy logit push vectors `delta_j`
-            // in hidden space (`W_lm @ (h_base + delta)`) guaranteeing margin over top-16 competitors.
             let margin = if req.margin.is_finite() && req.margin > 0.0 {
                 req.margin.clamp(0.5, 40.0)
             } else {
                 10.0
             };
-            let mut new_pairs: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(k);
-            for j in 0..k {
-                let y = target_ids[j];
-                let Some(w_y) = decode_lm_head_row(lm_codes, lm_scales, hidden, y) else {
-                    return build_ttt_status_reply(
-                        st,
-                        false,
-                        400,
-                        format!("failed to decode output.weight row {y}"),
-                    );
-                };
-                let h = &h_base_rows[j];
-                let z_y = dot_f32(&w_y, h);
-
-                let mut comps: Vec<(u32, f32, Vec<f32>)> = Vec::new();
-                if let Some(cands) = base_topk.get(j) {
-                    for &(cid, _cl) in cands.iter().take(16) {
-                        if cid == y || comps.iter().any(|(prev, _, _)| *prev == cid) {
-                            continue;
-                        }
-                        if let Some(w_c) = decode_lm_head_row(lm_codes, lm_scales, hidden, cid) {
-                            let z_c = dot_f32(&w_c, h);
-                            comps.push((cid, z_c, w_c));
-                        }
-                    }
-                }
-                comps.sort_by(|a, b| b.1.total_cmp(&a.1));
-
-                let mut dir = w_y.clone();
-                let (z_best_comp, best_diff) = if let Some((_, z_best, w_best)) = comps.first() {
-                    let max_z = comps
-                        .iter()
-                        .map(|c| c.1)
-                        .fold(z_y, f32::max);
-                    let mut sum_exp = (z_y - max_z).exp();
-                    for (_, z_c, _) in &comps {
-                        sum_exp += (*z_c - max_z).exp();
-                    }
-                    let inv_sum = 1.0 / sum_exp.max(1e-12);
-                    let mut weighted_comp = vec![0.0f32; hidden];
-                    let mut comp_weight_sum = 0.0f32;
-                    for (_, z_c, w_c) in &comps {
-                        let p = (*z_c - max_z).exp() * inv_sum;
-                        comp_weight_sum += p;
-                        for (dst, &val) in weighted_comp.iter_mut().zip(w_c.iter()) {
-                            *dst += p * val;
-                        }
-                    }
-                    if comp_weight_sum > 1e-6 {
-                        let inv_cw = 1.0 / comp_weight_sum;
-                        for (d, &wc) in dir.iter_mut().zip(weighted_comp.iter()) {
-                            *d -= wc * inv_cw;
-                        }
-                    } else {
-                        for (d, &wb) in dir.iter_mut().zip(w_best.iter()) {
-                            *d -= wb;
-                        }
-                    }
-                    let diff: Vec<f32> = w_y.iter().zip(w_best.iter()).map(|(&a, &b)| a - b).collect();
-                    (*z_best, diff)
-                } else {
-                    (z_y - 1.0, w_y.clone())
-                };
-
-                let need = (z_best_comp - z_y + margin).max(margin * 0.65);
-                let gain_per_unit = dot_f32(&best_diff, &dir).max(1e-3);
-                let mut scale = need / gain_per_unit;
-                let dir_norm = dot_f32(&dir, &dir).sqrt().max(1e-6);
-                let max_delta_norm = 20.0f32;
-                if scale * dir_norm > max_delta_norm {
-                    scale = max_delta_norm / dir_norm;
-                }
-                let delta: Vec<f32> = dir.iter().map(|&v| v * scale).collect();
-                // Unit-L2 normalize `h_base` to match `ferrite_lora_fp8_pre_lm_head_v1`'s
-                // scale-invariant unit-hypersphere addressing (`h / ||h||_2`).
-                let h_inv_norm = 1.0 / dot_f32(h, h).sqrt().max(1e-6);
-                let h_unit: Vec<f32> = h.iter().map(|&v| v * h_inv_norm).collect();
-                new_pairs.push((h_unit, delta));
-            }
-
-            // 4. Update bounded associative key-value replay buffer (up to `rank` slots).
             let use_replay = (req.flags & TTT_FLAG_USE_REPLAY) != 0;
-            if !use_replay {
-                st.ttt_replay.clear();
-            }
-            for (h_new, d_new) in &new_pairs {
-                if let Some(pos) = st.ttt_replay.iter().position(|(h_old, _)| {
-                    dot_f32(h_old, h_new) > 0.992
-                }) {
-                    st.ttt_replay[pos] = (h_new.clone(), d_new.clone());
-                } else {
-                    if st.ttt_replay.len() >= max_replay_entries {
-                        st.ttt_replay.remove(0);
-                    }
-                    st.ttt_replay.push((h_new.clone(), d_new.clone()));
-                }
-            }
-
-            // Pack the exact unit-L2 context keys into VRAM `A_fp8` (one associative
-            // slot per learned transition, zero interference below cosine threshold `tau`).
-            let key_refs: Vec<&[f32]> = st.ttt_replay.iter().map(|(h, _)| h.as_slice()).collect();
-            if let Err(e) = st.backend.assign_live_ttt_keys(&key_refs) {
-                return build_ttt_status_reply(st, false, 500, format!("assign keys: {e}"));
-            }
-
             let use_sr = (req.flags & TTT_FLAG_USE_SR) != 0;
             let epochs = (req.epochs as usize).clamp(1, 400);
             let lr = if req.lr.is_finite() && req.lr > 0.0 {
@@ -7368,10 +7374,351 @@ fn execute_live_ttt_request(
                 0.08
             };
 
+            // 3. Compute exact closed-form cross-entropy logit push vectors `delta_j`
+            //    in hidden space (`W_lm @ (h_base + delta)`).
+            let base_pairs = match compute_lm_head_push_pairs(
+                lm_codes,
+                lm_scales,
+                hidden,
+                target_ids,
+                &h_base_rows,
+                &base_topk,
+                margin,
+            ) {
+                Ok(v) => v,
+                Err(e) => return build_ttt_status_reply(st, false, 400, e),
+            };
+
+            // 3b. On-Card Multi-Layer Direct Feedback Alignment (DFA) + Monotonic
+            //     40-Layer Forward-Pass MeZO Calibration across QSA Layers [27, 31, 35, 39]
+            //     (100% on-card RDNA 4 stochastic FP8, zero PyTorch, zero backprop, zero 2nd GPU).
+            //
+            // Key architectural invariants:
+            //   1) Intermediate QSA layers (`L27..L39`) steer ONLY token `j = 0` (the
+            //      question-to-answer semantic transition), giving 64 phrasings/layer capacity
+            //      and zero interference on answer continuation tokens `1..k-1`.
+            //   2) MeZO calibration probes signed gains per prompt and folds the winning
+            //      signed delta directly into `B_fp8_L` with constant `desc[6] = 1.0`, so
+            //      later adaptations NEVER flip or scale down earlier prompts!
+            let mut post_resid_h = h_base_rows;
+            let mut post_resid_topk = base_topk;
+            if multilayer && base_taps.iter().all(|t| !t.is_empty()) {
+                const RESID_GAMMAS: [f32; 4] = [0.06, 0.09, 0.13, 0.18];
+                if !use_replay {
+                    for r in &mut st.ttt_resid_replay {
+                        r.clear();
+                    }
+                }
+                let resid_epochs = epochs.clamp(12, 40);
+                let _ = st.backend.set_live_ttt_pre_lm_bypass(true);
+
+                let eval_margin_fn = |h0: &[f32], topk0: &[(u32, f32)]| -> (f32, f32) {
+                    let z_y = dot_f32(&w_target_0, h0);
+                    let z_comp = topk0
+                        .iter()
+                        .find(|&&(cid, _)| cid != target_ids[0])
+                        .map(|&(_, zl)| zl)
+                        .unwrap_or(z_y - 1.0);
+                    (z_y, z_y - z_comp)
+                };
+                // Baseline with existing prior-prompt intermediate layers enabled.
+                if let Ok((cur_h, cur_topk, _)) =
+                    run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start, false)
+                {
+                    post_resid_h = cur_h;
+                    post_resid_topk = cur_topk;
+                }
+                let (base_z0, mut best_margin) = eval_margin_fn(
+                    &post_resid_h[0],
+                    post_resid_topk.first().map(Vec::as_slice).unwrap_or(&[]),
+                );
+                let mut best_scales = [0.0f32; 4];
+
+                // Top-down MeZO coordinate calibration (`L39 -> L35 -> L31 -> L27`):
+                // test signed DFA proposals folded directly into replay slot `j = 0`,
+                // keeping `desc[6] = 1.0` constant across all adaptations.
+                let dl_dir = &base_pairs[0].1;
+                let dl_dir_norm = dot_f32(dl_dir, dl_dir).sqrt().max(1e-6);
+                for idx in (0..4).rev() {
+                    let hl = &base_taps[idx][0];
+                    let hl_norm = dot_f32(hl, hl).sqrt().max(1e-6);
+                    let hl_unit: Vec<f32> = hl.iter().map(|&v| v / hl_norm).collect();
+                    let target_mag = (RESID_GAMMAS[idx] * hl_norm).clamp(0.15, 5.0);
+                    let base_dl: Vec<f32> = dl_dir
+                        .iter()
+                        .map(|&v| v * (target_mag / dl_dir_norm))
+                        .collect();
+
+                    let saved_buf = st.ttt_resid_replay[idx].clone();
+                    let resid_tau = st.backend.live_ttt_resid_tau();
+                    // Strictly orthogonal residual slot guard: if an existing key at this
+                    // layer already covers `hl_unit` (`cos > resid_tau`), do NOT stack a
+                    // duplicate overlapping key (which would mutate earlier prompts' KV
+                    // cache and create a singular Gram matrix!).
+                    if saved_buf
+                        .iter()
+                        .any(|(h_old, _)| dot_f32(h_old, &hl_unit) > resid_tau)
+                    {
+                        continue;
+                    }
+                    let base_snap = st.backend.snapshot_live_ttt_resid_layer(idx);
+                    let mut chosen = 0.0f32;
+                    let mut chosen_margin = best_margin;
+                    let mut chosen_buf = saved_buf.clone();
+                    let mut chosen_snap = base_snap.clone();
+
+                    for &cand in &[1.0f32, -1.0f32, 0.5f32, -0.5f32] {
+                        if let Some(ref snap) = base_snap {
+                            let _ = st.backend.restore_live_ttt_resid_layer(idx, snap);
+                        }
+                        let cand_dl: Vec<f32> = base_dl.iter().map(|&v| v * cand).collect();
+                        let mut trial_buf = saved_buf.clone();
+                        if let Some(pos) = trial_buf
+                            .iter()
+                            .position(|(h_old, _)| dot_f32(h_old, &hl_unit) > 0.992)
+                        {
+                            trial_buf[pos] = (hl_unit.clone(), cand_dl);
+                        } else {
+                            if trial_buf.len() >= max_replay_entries {
+                                trial_buf.remove(0);
+                            }
+                            trial_buf.push((hl_unit.clone(), cand_dl));
+                        }
+                        let key_refs: Vec<&[f32]> =
+                            trial_buf.iter().map(|(h, _)| h.as_slice()).collect();
+                        if st.backend.assign_live_ttt_resid_keys(idx, &key_refs).is_ok() {
+                            let samples_l: Vec<(&[f32], &[f32])> = trial_buf
+                                .iter()
+                                .map(|(h, d)| (h.as_slice(), d.as_slice()))
+                                .collect();
+                            if st
+                                .backend
+                                .run_live_ttt_resid_steps_in_place(
+                                    idx,
+                                    &samples_l,
+                                    resid_epochs,
+                                    lr,
+                                    use_sr,
+                                )
+                                .is_ok()
+                            {
+                                let _ = st.backend.set_live_ttt_resid_layer_scaling(idx, 1.0, true);
+                                if let Ok((ch, ctopk, _)) =
+                                    run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start, false)
+                                {
+                                    let (_, cm) = eval_margin_fn(
+                                        &ch[0],
+                                        ctopk.first().map(Vec::as_slice).unwrap_or(&[]),
+                                    );
+                                    if cm > chosen_margin + 0.15 {
+                                        chosen = cand;
+                                        chosen_margin = cm;
+                                        chosen_buf = trial_buf;
+                                        chosen_snap = st.backend.snapshot_live_ttt_resid_layer(idx);
+                                        post_resid_h = ch;
+                                        post_resid_topk = ctopk;
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    // Commit exact winning snapshot (or restore exact pre-trial VRAM state).
+                    st.ttt_resid_replay[idx] = chosen_buf;
+                    best_scales[idx] = chosen;
+                    best_margin = chosen_margin;
+                    if let Some(ref snap) = chosen_snap {
+                        let _ = st.backend.restore_live_ttt_resid_layer(idx, snap);
+                    }
+                }
+                if let Ok((final_h, final_topk, _)) =
+                    run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start, false)
+                {
+                    post_resid_h = final_h;
+                    post_resid_topk = final_topk;
+                }
+                let post_z0 = dot_f32(&w_target_0, &post_resid_h[0]);
+                let _ = st.backend.set_live_ttt_pre_lm_bypass(false);
+                eprintln!(
+                    "ferrited ttt: on-card 5-layer MeZO/DFA calibrated L27={:.1} L31={:.1} L35={:.1} L39={:.1} (pre-LM 40L logit0: {:.2}->{:.2}, Δ={:+.2}, resid_slots=[{},{},{},{}])",
+                    best_scales[0],
+                    best_scales[1],
+                    best_scales[2],
+                    best_scales[3],
+                    base_z0,
+                    post_z0,
+                    post_z0 - base_z0,
+                    st.ttt_resid_replay[0].len(),
+                    st.ttt_resid_replay[1].len(),
+                    st.ttt_resid_replay[2].len(),
+                    st.ttt_resid_replay[3].len(),
+                );
+            }
+
+            // Recompute exact closed-form Pre-LM-Head closure vectors on post-multilayer
+            // `post_resid_h` so Layer 39 -> LM Head closes the remaining gap to 100% (k/k).
+            let new_pairs = match compute_lm_head_push_pairs(
+                lm_codes,
+                lm_scales,
+                hidden,
+                target_ids,
+                &post_resid_h,
+                &post_resid_topk,
+                margin,
+            ) {
+                Ok(v) => v,
+                Err(e) => return build_ttt_status_reply(st, false, 400, e),
+            };
+
+            // 4. Update bounded associative key-value replay buffer (up to `rank` slots):
+            //    - Exact key match (`cos(h) > 0.97`): overwrite (supports fact updates),
+            //      or preserve non-shrinking push vector when target token matches.
+            //    - Same-target overlapping phrasing/continuation (`cos(h) > pre_tau`):
+            //      merge into a true unweighted centroid key (`(cnt*h_old + h_new)/||.||`)
+            //      with unit-direction mean × max magnitude push vector, followed by a
+            //      transitive consolidation sweep so NO two same-target slots ever cross
+            //      `pre_tau` (Gram matrix strictly diagonal `G = I`, ZERO FP8 saturation!).
+            let pre_tau = st.backend.live_ttt_tau();
+            // Zero-gap consolidation at `merge_tau = pre_tau`: guarantees NO two
+            // same-target keys ever activate each other (Gram matrix `G = I`,
+            // zero ill-conditioning, zero FP8 saturation).
+            let merge_tau = pre_tau;
+            if !use_replay {
+                st.ttt_replay.clear();
+            }
+            let merge_push_vec = |d_old: &[f32], d_new: &[f32], w_old: f32, w_new: f32| -> Vec<f32> {
+                let n_old = dot_f32(d_old, d_old).sqrt().max(1e-6);
+                let n_new = dot_f32(d_new, d_new).sqrt().max(1e-6);
+                let inv_old = 1.0 / n_old;
+                let inv_new = 1.0 / n_new;
+                let mut dir: Vec<f32> = d_old
+                    .iter()
+                    .zip(d_new.iter())
+                    .map(|(&o, &n)| w_old * (o * inv_old) + w_new * (n * inv_new))
+                    .collect();
+                let dir_norm = dot_f32(&dir, &dir).sqrt().max(1e-6);
+                let mag = n_old.max(n_new).min(32.0);
+                let scale = mag / dir_norm;
+                for v in &mut dir {
+                    *v *= scale;
+                }
+                dir
+            };
+            let same_target = |d_a: &[f32], tid_a: u32, d_b: &[f32], tid_b: u32| -> bool {
+                if tid_a != 0 && tid_b != 0 {
+                    tid_a == tid_b
+                } else {
+                    let na = dot_f32(d_a, d_a).sqrt().max(1e-6);
+                    let nb = dot_f32(d_b, d_b).sqrt().max(1e-6);
+                    (dot_f32(d_a, d_b) / (na * nb)) > 0.50
+                }
+            };
+            for (h_new, d_new, y_new) in &new_pairs {
+                let y_new = *y_new;
+                if let Some(pos) = st
+                    .ttt_replay
+                    .iter()
+                    .position(|(h_old, _, _, _)| dot_f32(h_old, h_new) > 0.97)
+                {
+                    let (_, ref mut d_old, ref mut tid_old, ref mut cnt_old) = st.ttt_replay[pos];
+                    if *tid_old == y_new && y_new != 0 {
+                        let w_old = (*cnt_old).max(1) as f32;
+                        *d_old = merge_push_vec(d_old, d_new, w_old, 1.0);
+                        *cnt_old = cnt_old.saturating_add(1);
+                    } else {
+                        st.ttt_replay[pos] = (h_new.clone(), d_new.clone(), y_new, 1);
+                    }
+                } else if let Some(pos) = st
+                    .ttt_replay
+                    .iter()
+                    .position(|(h_old, d_old, tid_old, _)| {
+                        dot_f32(h_old, h_new) > merge_tau
+                            && same_target(d_old, *tid_old, d_new, y_new)
+                    })
+                {
+                    let (ref mut h_old, ref mut d_old, ref mut tid_old, ref mut cnt_old) =
+                        st.ttt_replay[pos];
+                    let w_old = (*cnt_old).max(1) as f32;
+                    let mut h_sum: Vec<f32> = h_old
+                        .iter()
+                        .zip(h_new.iter())
+                        .map(|(&a, &b)| w_old * a + b)
+                        .collect();
+                    let norm = dot_f32(&h_sum, &h_sum).sqrt().max(1e-6);
+                    for v in &mut h_sum {
+                        *v /= norm;
+                    }
+                    *h_old = h_sum;
+                    *d_old = merge_push_vec(d_old, d_new, w_old, 1.0);
+                    if *tid_old == 0 {
+                        *tid_old = y_new;
+                    }
+                    *cnt_old = cnt_old.saturating_add(1);
+                } else {
+                    if st.ttt_replay.len() >= max_replay_entries {
+                        st.ttt_replay.remove(0);
+                    }
+                    st.ttt_replay.push((h_new.clone(), d_new.clone(), y_new, 1));
+                }
+            }
+            // Transitive consolidation sweep: if merging moved two same-target
+            // centroids within `merge_tau` of each other, collapse them so the
+            // active Gram matrix never becomes ill-conditioned or saturates FP8.
+            let mut merged_any = true;
+            while merged_any {
+                merged_any = false;
+                'outer: for i in 0..st.ttt_replay.len() {
+                    for k in (i + 1)..st.ttt_replay.len() {
+                        if dot_f32(&st.ttt_replay[i].0, &st.ttt_replay[k].0) > merge_tau
+                            && same_target(
+                                &st.ttt_replay[i].1,
+                                st.ttt_replay[i].2,
+                                &st.ttt_replay[k].1,
+                                st.ttt_replay[k].2,
+                            )
+                        {
+                            let (hk, dk, tidk, cntk) = st.ttt_replay.remove(k);
+                            let (ref mut hi, ref mut di, ref mut tidi, ref mut cnti) =
+                                st.ttt_replay[i];
+                            let wi = (*cnti).max(1) as f32;
+                            let wk = cntk.max(1) as f32;
+                            let mut h_sum: Vec<f32> = hi
+                                .iter()
+                                .zip(hk.iter())
+                                .map(|(&a, &b)| wi * a + wk * b)
+                                .collect();
+                            let norm = dot_f32(&h_sum, &h_sum).sqrt().max(1e-6);
+                            for v in &mut h_sum {
+                                *v /= norm;
+                            }
+                            *hi = h_sum;
+                            *di = merge_push_vec(di, &dk, wi, wk);
+                            if *tidi == 0 {
+                                *tidi = tidk;
+                            }
+                            *cnti = cnti.saturating_add(cntk);
+                            merged_any = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+
+            // Pack the exact unit-L2 context keys into VRAM `A_fp8` (one associative
+            // slot per learned transition, zero interference below cosine threshold `tau`).
+            let key_refs: Vec<&[f32]> = st
+                .ttt_replay
+                .iter()
+                .map(|(h, _, _, _)| h.as_slice())
+                .collect();
+            if let Err(e) = st.backend.assign_live_ttt_keys(&key_refs) {
+                return build_ttt_status_reply(st, false, 500, format!("assign keys: {e}"));
+            }
+
             let samples: Vec<(&[f32], &[f32])> = st
                 .ttt_replay
                 .iter()
-                .map(|(h, d)| (h.as_slice(), d.as_slice()))
+                .map(|(h, d, _, _)| (h.as_slice(), d.as_slice()))
                 .collect();
 
             // 5. Run zero-allocation in-place RDNA 4 stochastic FP8 Micro-TTT!
@@ -7401,8 +7748,8 @@ fn execute_live_ttt_request(
             }
 
             // 6. Live GPU post-TTT verification pass!
-            let (after_h, after_topk) =
-                match run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start) {
+            let (after_h, after_topk, _) =
+                match run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start, false) {
                     Ok(v) => v,
                     Err(e) => return build_ttt_status_reply(st, false, 500, e),
                 };

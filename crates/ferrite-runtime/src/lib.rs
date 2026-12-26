@@ -196,11 +196,12 @@ pub use lora_apply::{
     precompute_side_branch, rotate_128_groups,
 };
 pub use lora_fp8_ttt::{
-    DEFAULT_LORA_TTT_HEADROOM, FP8_E4M3_MAX, LORA_FP8_PRE_LM_HEAD_KERNEL,
-    LORA_FP8_RESIDENT_KERNEL, LORA_FP8_SIDE_BRANCH_KERNEL, LORA_FP8_TTT_UPDATE_KERNEL,
-    RotatedFp8SideBranch, apply_fp8_side_branch, e4m3_to_f32, f32_to_e4m3_rtn,
-    lora_fp8_enabled_from_env, lora_live_ttt_enabled_from_env, lora_live_ttt_path_from_env,
-    lora_ttt_headroom_from_env, quantize_matrix_e4m3,
+    DEFAULT_LORA_TTT_HEADROOM, FP8_E4M3_MAX, LIVE_TTT_RESID_LAYERS, LORA_FP8_PRE_LM_HEAD_KERNEL,
+    LORA_FP8_RESID_TTT_KERNEL, LORA_FP8_RESIDENT_KERNEL, LORA_FP8_SIDE_BRANCH_KERNEL,
+    LORA_FP8_TTT_UPDATE_KERNEL, RotatedFp8SideBranch, apply_fp8_side_branch, e4m3_to_f32,
+    f32_to_e4m3_rtn, lora_fp8_enabled_from_env, lora_live_multilayer_enabled_from_env,
+    lora_live_ttt_enabled_from_env, lora_live_ttt_path_from_env, lora_ttt_headroom_from_env,
+    quantize_matrix_e4m3,
 };
 pub use lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
 pub use lora_safetensors::{SafetensorsFile, SafetensorsTensor, StDtype, StError};

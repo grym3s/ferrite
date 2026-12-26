@@ -2718,7 +2718,7 @@ fn handle_ttt_control(
         } else if let Some(target) = obj.get("target").and_then(Value::as_str) {
             let raw_target = obj.get("raw_target").and_then(Value::as_bool).unwrap_or(false);
             let effective_target = if ends_with_open_think && !raw_target && !target.contains("</think>") {
-                format!("</think>{target}")
+                format!("</think>\n\n{target}")
             } else {
                 target.to_string()
             };

@@ -120,9 +120,10 @@ use crate::layer_bindings::{
 };
 use crate::lora::LoraError;
 use crate::lora_fp8_ttt::{
-    LORA_FP8_PRE_LM_HEAD_KERNEL, LORA_FP8_RESIDENT_KERNEL, LORA_FP8_SIDE_BRANCH_KERNEL,
-    LORA_FP8_TTT_UPDATE_KERNEL, RotatedFp8SideBranch, e4m3_to_f32, f32_to_e4m3_rtn,
-    lora_fp8_enabled_from_env, lora_ttt_headroom_from_env,
+    LIVE_TTT_RESID_LAYERS, LORA_FP8_PRE_LM_HEAD_KERNEL, LORA_FP8_RESID_TTT_KERNEL,
+    LORA_FP8_RESIDENT_KERNEL, LORA_FP8_SIDE_BRANCH_KERNEL, LORA_FP8_TTT_UPDATE_KERNEL,
+    RotatedFp8SideBranch, e4m3_to_f32, f32_to_e4m3_rtn, lora_fp8_enabled_from_env,
+    lora_live_multilayer_enabled_from_env, lora_ttt_headroom_from_env,
 };
 use crate::lora_runtime::{LORA_SIDE_BRANCH_KERNEL, LoraRuntime};
 use ferrite_hal::xdna2_vpe_fabric::{
@@ -1189,6 +1190,7 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_lora_fp8_ttt_update_v1"
         | "ferrite_lora_fp8_pre_lm_head_v1"
         | "ferrite_lora_fp8_resident_v1"
+        | "ferrite_lora_fp8_resid_ttt_v1"
         | "ferrite_rt_qsa_bvh8_select_top512_v1"
         | "ferrite_hybrid_moe_ship_act_v1"
         | "ferrite_hybrid_moe_wait_fold_v1"
@@ -2372,6 +2374,7 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_lora_fp8_ttt_update_v1"
         | "ferrite_lora_fp8_pre_lm_head_v1"
         | "ferrite_lora_fp8_resident_v1"
+        | "ferrite_lora_fp8_resid_ttt_v1"
         | "ferrite_rt_qsa_bvh8_select_top512_v1"
         | "ferrite_hybrid_moe_ship_act_v1"
         | "ferrite_hybrid_moe_wait_fold_v1"
@@ -5971,9 +5974,41 @@ const LORA_RESIDENT_POOL_OFF: usize = LORA_X_REGION_OFF + 16 * 1024;
 /// FP8) and descriptor slot `LORA_MAX_STEPS - 1` so it never collides with
 /// PEFT `--lora` adapters or rebuilds precompiled AQL PassTapes.
 const LIVE_TTT_DESC_SLOT: usize = LORA_MAX_STEPS - 1;
+const LIVE_TTT_RESID_DESC_BASE: usize = LIVE_TTT_DESC_SLOT - LIVE_TTT_RESID_LAYERS.len();
 const LIVE_TTT_WEIGHT_SLOT_BYTES: usize = 128 * 1024;
 const LIVE_TTT_A_OFF: usize = LORA_A_REGION_OFF + LORA_A_BYTES - LIVE_TTT_WEIGHT_SLOT_BYTES;
 const LIVE_TTT_B_OFF: usize = LORA_B_REGION_OFF + LORA_B_BYTES - LIVE_TTT_WEIGHT_SLOT_BYTES;
+
+#[inline]
+const fn live_ttt_resid_a_off(idx: usize) -> usize {
+    LIVE_TTT_A_OFF - (LIVE_TTT_RESID_LAYERS.len() - idx) * LIVE_TTT_WEIGHT_SLOT_BYTES
+}
+
+#[inline]
+const fn live_ttt_resid_b_off(idx: usize) -> usize {
+    LIVE_TTT_B_OFF - (LIVE_TTT_RESID_LAYERS.len() - idx) * LIVE_TTT_WEIGHT_SLOT_BYTES
+}
+
+/// Host mirror + VRAM descriptor state for one intermediate QSA residual-stream
+/// FP8 Micro-TTT layer (`LIVE_TTT_RESID_LAYERS = [27, 31, 35, 39]`).
+#[derive(Clone, Debug)]
+struct LiveTttResidLayerState {
+    layer: usize,
+    desc_slot: usize,
+    a_off: usize,
+    b_off: usize,
+    rank: usize,
+    hidden: usize,
+    scaling: f32,
+    a_scale: f32,
+    b_scale: f32,
+    tau: f32,
+    active_rows: usize,
+    a_fp8: Vec<u8>,
+    b_fp8: Vec<u8>,
+    active_delta: bool,
+    desc_words: [u32; 16],
+}
 
 /// Public snapshot of the live AQL-resident Pre-LM-Head FP8 Micro-TTT adapter.
 #[derive(Clone, Debug)]
@@ -6014,6 +6049,11 @@ struct LiveTttFp8State {
     last_loss_before: Option<f32>,
     last_loss_after: Option<f32>,
     save_path: Option<std::path::PathBuf>,
+    /// True when the 4 intermediate QSA residual-stream FP8 Micro-TTT layers
+    /// (`LIVE_TTT_RESID_LAYERS = [27, 31, 35, 39]`) are wired into AQL tapes.
+    multilayer_enabled: bool,
+    /// Per-layer host mirrors + VRAM descriptors for `[27, 31, 35, 39]`.
+    resid_layers: Vec<LiveTttResidLayerState>,
 }
 
 pub struct Gfx1201LiveBackend {
@@ -6190,6 +6230,12 @@ pub struct Gfx1201LiveBackend {
     /// Updates `A_fp8`/`B_fp8` in-place in VRAM via RDNA 4 `v_cvt_sr_fp8_f32` with
     /// zero steady-state allocations and zero AQL PassTape recompilations.
     live_ttt: Option<LiveTttFp8State>,
+    /// Armed ONLY during eager `adapt` base-capture passes to read back
+    /// `[T, hidden]` BF16 `hc_x_bf16` right after `ExactQsaOutProj` on
+    /// `LIVE_TTT_RESID_LAYERS` (0 overhead during normal inference / AQL).
+    live_ttt_capture_active: AtomicBool,
+    /// Captured `[T, hidden]` F32 activations for `[27, 31, 35, 39]`.
+    live_ttt_captured_taps: std::sync::Mutex<[Vec<Vec<f32>>; 4]>,
     /// Module #2 opt-in flag (`FERRITE_RT_QSA_BVH8=1`): enables direct-HIP
     /// RDNA 4 hardware BVH8 sparse attention block indexing.
     rt_qsa_bvh8: bool,
@@ -6588,6 +6634,8 @@ impl Gfx1201LiveBackend {
             lora_resident_bytes: 0,
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
             live_ttt: None,
+            live_ttt_capture_active: AtomicBool::new(false),
+            live_ttt_captured_taps: std::sync::Mutex::new(std::array::from_fn(|_| Vec::new())),
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
             swmmac_24_mode: swmmac_24_mode_from_env(),
             hybrid_moe_zen5: hybrid_moe_zen5_enabled_from_env(),
@@ -6915,6 +6963,8 @@ impl Gfx1201LiveBackend {
             lora_resident_bytes: 0,
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
             live_ttt: None,
+            live_ttt_capture_active: AtomicBool::new(false),
+            live_ttt_captured_taps: std::sync::Mutex::new(std::array::from_fn(|_| Vec::new())),
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
             swmmac_24_mode: swmmac_24_mode_from_env(),
             hybrid_moe_zen5: hybrid_moe_zen5_enabled_from_env(),
@@ -11770,6 +11820,8 @@ impl Gfx1201LiveBackend {
             lora_resident_bytes: 0,
             lora_ttt_headroom: lora_ttt_headroom_from_env(),
             live_ttt: None,
+            live_ttt_capture_active: AtomicBool::new(false),
+            live_ttt_captured_taps: std::sync::Mutex::new(std::array::from_fn(|_| Vec::new())),
             rt_qsa_bvh8: rt_qsa_bvh8_enabled_from_env(),
             swmmac_24_mode: swmmac_24_mode_from_env(),
             hybrid_moe_zen5: hybrid_moe_zen5_enabled_from_env(),
@@ -13420,6 +13472,70 @@ impl Gfx1201LiveBackend {
                 args,
             )?;
             launches += 1;
+
+            // On-Card Multi-Layer FP8 Micro-TTT (`Layers [27, 31, 35, 39]`):
+            // 1) If tap capture is armed (ONLY during eager `adapt` base capture),
+            //    read back `[t_tokens, hidden]` BF16 `hc_x_bf16` before mutation.
+            // 2) Emit AQL-resident `ferrite_lora_fp8_resid_ttt_v1` right after
+            //    `ExactQsaOutProj` (before `ExactHcWriteResidual`).
+            if step.phase == PlanPhase::ExactQsaOutProj
+                && let Some(layer_idx) = step.layer
+                && let Some(resid_idx) = LIVE_TTT_RESID_LAYERS.iter().position(|&l| l == layer_idx)
+            {
+                if matches!(target, ExactEmitTarget::HipStream(..))
+                    && self.live_ttt_capture_active.load(Ordering::Acquire)
+                {
+                    let hidden = self.cfg_snapshot.hidden_size;
+                    let mut raw_bf16 = vec![0u16; t_tokens * hidden];
+                    let dev_ptr = ctx.arena_base + exact.hc_x_bf16.byte_offset as u64;
+                    self.rt.memcpy_dtoh_async(
+                        raw_bf16.as_mut_ptr().cast(),
+                        dev_ptr as *const std::ffi::c_void,
+                        raw_bf16.len() * 2,
+                        launch_stream,
+                    )?;
+                    self.rt.stream_synchronize(launch_stream)?;
+                    let mut rows = Vec::with_capacity(t_tokens);
+                    for r in 0..t_tokens {
+                        let slice = &raw_bf16[r * hidden..(r + 1) * hidden];
+                        rows.push(
+                            slice
+                                .iter()
+                                .map(|&b| f32::from_bits((b as u32) << 16))
+                                .collect(),
+                        );
+                    }
+                    if let Ok(mut guard) = self.live_ttt_captured_taps.lock() {
+                        guard[resid_idx] = rows;
+                    }
+                }
+                if ctx.lora_side_base != 0
+                    && self
+                        .live_ttt
+                        .as_ref()
+                        .is_some_and(|st| st.multilayer_enabled)
+                {
+                    let desc_slot = LIVE_TTT_RESID_DESC_BASE + resid_idx;
+                    let mut a_rt = KernelArgs::new();
+                    a_rt.push(ctx.lora_side_base + (desc_slot * LORA_DESC_SLOT_BYTES) as u64);
+                    a_rt.push(ctx.lora_side_base);
+                    a_rt.push(ctx.arena_base + exact.hc_x_bf16.byte_offset as u64);
+                    a_rt.push(self.cfg_snapshot.hidden_size as u32);
+                    a_rt.push(t_tokens as u32);
+                    emit_one(
+                        target,
+                        launch_stream,
+                        LORA_FP8_RESID_TTT_KERNEL,
+                        PlanPhase::LoraSideBranch,
+                        step.layer,
+                        [t_tokens as c_uint, 1, 1],
+                        [256, 1, 1],
+                        0,
+                        a_rt,
+                    )?;
+                    launches += 1;
+                }
+            }
 
             // Module #3 (`FERRITE_HYBRID_MOE_ZEN5=1`): when a cold LPDDR5X expert route
             // is armed on `hybrid_moe_runtime`, ship the 4 KiB activation to Zen 5 AVX-512
@@ -15194,15 +15310,18 @@ impl Gfx1201LiveBackend {
             && !include_tail
             && (2..=max_aql_t).contains(&batch_tokens);
         let lora_blocks_graph = self.lora_active() && !self.lora_resident_fp8;
+        let ttt_capture = self.live_ttt_capture_active.load(Ordering::Acquire);
         let use_aql = self.aql_tape_enabled
             && !self.aql_init_failed
             && !cpu_seam
+            && !ttt_capture
             && (cacheable_width || prefill_aql_any)
             && (1..=max_aql_t).contains(&batch_tokens)
             && !lora_blocks_graph
             && !dynamic_hybrid_route;
         let hip_graph_eligible = self.exact_hip_graph
             && !cpu_seam
+            && !ttt_capture
             && cacheable_width
             && (batch_tokens < 256 || self.wide_hip_graph)
             && !lora_blocks_graph
@@ -16393,13 +16512,66 @@ impl Gfx1201LiveBackend {
         self.live_ttt.is_some()
     }
 
+    /// True when on-card multi-layer FP8 Micro-TTT (`Layers [27, 31, 35, 39]`)
+    /// is initialized and wired into AQL tapes.
+    pub fn live_ttt_multilayer_enabled(&self) -> bool {
+        self.live_ttt
+            .as_ref()
+            .is_some_and(|st| st.multilayer_enabled)
+    }
+
+    /// Arm/disarm intermediate QSA tap capture (`Layers [27, 31, 35, 39]`) for
+    /// eager `adapt` base-capture passes (0 overhead during inference).
+    pub fn set_live_ttt_tap_capture(&mut self, enable: bool) {
+        if enable {
+            if let Ok(mut g) = self.live_ttt_captured_taps.lock() {
+                for v in g.iter_mut() {
+                    v.clear();
+                }
+            }
+        }
+        self.live_ttt_capture_active.store(enable, Ordering::Release);
+    }
+
+    /// Take the most recently captured `[T, hidden]` activations for
+    /// `LIVE_TTT_RESID_LAYERS` (`[27, 31, 35, 39]`).
+    pub fn take_live_ttt_captured_taps(&mut self) -> [Vec<Vec<f32>>; 4] {
+        if let Ok(mut g) = self.live_ttt_captured_taps.lock() {
+            std::mem::replace(&mut *g, std::array::from_fn(|_| Vec::new()))
+        } else {
+            std::array::from_fn(|_| Vec::new())
+        }
+    }
+
+    /// Active cosine-gate threshold `tau` for Pre-LM-Head Micro-TTT.
+    pub fn live_ttt_tau(&self) -> f32 {
+        self.live_ttt.as_ref().map(|s| s.tau).unwrap_or(0.88)
+    }
+
+    /// Active cosine-gate threshold `tau` for intermediate QSA residual layers.
+    pub fn live_ttt_resid_tau(&self) -> f32 {
+        self.live_ttt
+            .as_ref()
+            .and_then(|s| s.resid_layers.first())
+            .map(|r| r.tau)
+            .unwrap_or(0.94)
+    }
+
     /// Return current status & telemetry for the live FP8 Micro-TTT adapter.
     pub fn live_ttt_status(&self) -> LiveTttFp8Status {
-        let aql_resident = self.aql_tape_enabled && !self.aql_init_failed && !self.lora_active();
+        let aql_resident = self.aql_tape_enabled
+            && !self.aql_init_failed
+            && (!self.lora_active() || self.lora_resident_fp8);
         if let Some(st) = self.live_ttt.as_ref() {
+            let resid_vram: usize = st
+                .resid_layers
+                .iter()
+                .map(|r| r.a_fp8.len() + r.b_fp8.len() + LORA_DESC_SLOT_BYTES)
+                .sum();
+            let any_active = st.active_delta || st.resid_layers.iter().any(|r| r.active_delta);
             LiveTttFp8Status {
                 enabled: true,
-                active: st.active_delta,
+                active: any_active,
                 aql_resident,
                 rank: st.rank,
                 hidden: st.hidden,
@@ -16410,7 +16582,7 @@ impl Gfx1201LiveBackend {
                 total_adaptations: st.total_adaptations,
                 last_loss_before: st.last_loss_before,
                 last_loss_after: st.last_loss_after,
-                vram_bytes: st.a_fp8.len() + st.b_fp8.len() + LORA_DESC_SLOT_BYTES,
+                vram_bytes: st.a_fp8.len() + st.b_fp8.len() + LORA_DESC_SLOT_BYTES + resid_vram,
                 save_path: st.save_path.as_ref().map(|p| p.display().to_string()),
             }
         } else {
@@ -16481,13 +16653,13 @@ impl Gfx1201LiveBackend {
         // hardware stochastic rounding (`v_cvt_sr_fp8_f32`). Unrelated prompts fall
         // below `tau` and take the uniform workgroup early exit with 0 interference.
         let default_a_scale = 0.002f32;
-        let default_b_scale = 0.005f32;
+        let default_b_scale = 0.01f32;
         let default_tau = std::env::var("FERRITE_LORA_LIVE_TAU")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.50, 0.98))
-            .unwrap_or(0.90f32);
+            .unwrap_or(0.88f32);
 
         let mut a_fp8 = vec![0u8; weight_bytes];
         let mut b_fp8 = vec![0u8; weight_bytes];
@@ -16501,76 +16673,206 @@ impl Gfx1201LiveBackend {
         let mut total_adaptations = 0u64;
         let mut eff_rank = rank;
 
-        if let Some(p) = persist_path
-            && p.is_file()
-        {
-            if let Ok(st_file) = crate::lora_safetensors::SafetensorsFile::open(p) {
-                if let (Some(ta), Some(tb)) = (
-                    st_file.tensors.get("live_ttt.lora_A.weight"),
-                    st_file.tensors.get("live_ttt.lora_B.weight"),
-                ) {
-                    if ta.shape.len() == 2
-                        && tb.shape.len() == 2
-                        && ta.shape[0] == tb.shape[1]
-                        && ta.shape[1] == hidden
-                        && tb.shape[0] == hidden
-                        && (4..=64).contains(&ta.shape[0])
-                        && ta.shape[0] * hidden <= LIVE_TTT_WEIGHT_SLOT_BYTES
+        let multilayer_enabled = lora_live_multilayer_enabled_from_env();
+        let default_resid_tau = std::env::var("FERRITE_LORA_LIVE_RESID_TAU")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.50, 0.98))
+            .unwrap_or(0.94f32);
+        let loaded_st = persist_path
+            .filter(|p| p.is_file())
+            .and_then(|p| crate::lora_safetensors::SafetensorsFile::open(p).ok());
+
+        if let Some(st_file) = loaded_st.as_ref() {
+            if let (Some(ta), Some(tb)) = (
+                st_file.tensors.get("live_ttt.lora_A.weight"),
+                st_file.tensors.get("live_ttt.lora_B.weight"),
+            ) {
+                if ta.shape.len() == 2
+                    && tb.shape.len() == 2
+                    && ta.shape[0] == tb.shape[1]
+                    && ta.shape[1] == hidden
+                    && tb.shape[0] == hidden
+                    && (4..=64).contains(&ta.shape[0])
+                    && ta.shape[0] * hidden <= LIVE_TTT_WEIGHT_SLOT_BYTES
+                {
+                    eff_rank = ta.shape[0];
+                    if let Some(s) = st_file
+                        .metadata
+                        .get("a_scale")
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
                     {
-                        eff_rank = ta.shape[0];
+                        a_scale = s;
+                    }
+                    if let Some(s) = st_file
+                        .metadata
+                        .get("b_scale")
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        b_scale = s;
+                    }
+                    if let Some(s) = st_file
+                        .metadata
+                        .get("scaling")
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0)
+                    {
+                        scaling = s;
+                    }
+                    if let Some(t) = st_file
+                        .metadata
+                        .get("tau")
+                        .and_then(|v| v.parse::<f32>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0 && *v < 0.999)
+                    {
+                        tau = t;
+                    }
+                    total_steps = st_file
+                        .metadata
+                        .get("total_steps")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    total_adaptations = st_file
+                        .metadata
+                        .get("total_adaptations")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(0);
+                    a_fp8 = ta.data.iter().map(|&v| f32_to_e4m3_rtn(v / a_scale)).collect();
+                    b_fp8 = tb.data.iter().map(|&v| f32_to_e4m3_rtn(v / b_scale)).collect();
+                    active_delta = b_fp8.iter().any(|&b| (b & 0x7F) != 0);
+                    active_rows = st_file
+                        .metadata
+                        .get("active_rows")
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(eff_rank)
+                        .min(eff_rank);
+                }
+            }
+        }
+
+        // Initialize the 4 intermediate QSA residual-stream Micro-TTT layers
+        // (`Layers [27, 31, 35, 39]`) inside already-carved `LORA_A/B_REGION_OFF`.
+        let mut resid_layers: Vec<LiveTttResidLayerState> = Vec::new();
+        if multilayer_enabled {
+            for (idx, &layer_id) in LIVE_TTT_RESID_LAYERS.iter().enumerate() {
+                let desc_slot = LIVE_TTT_RESID_DESC_BASE + idx;
+                let r_a_off = live_ttt_resid_a_off(idx);
+                let r_b_off = live_ttt_resid_b_off(idx);
+                let mut r_a_fp8 = vec![0u8; eff_rank * hidden];
+                let mut r_b_fp8 = vec![0u8; eff_rank * hidden];
+                let mut r_a_scale = default_a_scale;
+                let mut r_b_scale = default_b_scale;
+                let mut r_scaling = 0.0f32;
+                let mut r_tau = default_resid_tau;
+                let mut r_active_rows = 0usize;
+                let mut r_active_delta = false;
+
+                if let Some(st_file) = loaded_st.as_ref() {
+                    let ka = format!("live_ttt_layer_{layer_id}.lora_A.weight");
+                    let kb = format!("live_ttt_layer_{layer_id}.lora_B.weight");
+                    if let (Some(ta), Some(tb)) = (st_file.tensors.get(&ka), st_file.tensors.get(&kb))
+                        && ta.shape == [eff_rank, hidden]
+                        && tb.shape == [hidden, eff_rank]
+                    {
                         if let Some(s) = st_file
                             .metadata
-                            .get("a_scale")
+                            .get(&format!("layer_{layer_id}_a_scale"))
                             .and_then(|v| v.parse::<f32>().ok())
                             .filter(|v| v.is_finite() && *v > 0.0)
                         {
-                            a_scale = s;
+                            r_a_scale = s;
                         }
                         if let Some(s) = st_file
                             .metadata
-                            .get("b_scale")
+                            .get(&format!("layer_{layer_id}_b_scale"))
                             .and_then(|v| v.parse::<f32>().ok())
                             .filter(|v| v.is_finite() && *v > 0.0)
                         {
-                            b_scale = s;
+                            r_b_scale = s;
                         }
                         if let Some(s) = st_file
                             .metadata
-                            .get("scaling")
+                            .get(&format!("layer_{layer_id}_scaling"))
                             .and_then(|v| v.parse::<f32>().ok())
-                            .filter(|v| v.is_finite() && *v > 0.0)
+                            .filter(|v| v.is_finite())
                         {
-                            scaling = s;
+                            r_scaling = s;
                         }
                         if let Some(t) = st_file
                             .metadata
-                            .get("tau")
+                            .get(&format!("layer_{layer_id}_tau"))
                             .and_then(|v| v.parse::<f32>().ok())
                             .filter(|v| v.is_finite() && *v > 0.0 && *v < 0.999)
                         {
-                            tau = t;
+                            r_tau = t;
                         }
-                        total_steps = st_file
+                        r_a_fp8 = ta.data.iter().map(|&v| f32_to_e4m3_rtn(v / r_a_scale)).collect();
+                        r_b_fp8 = tb.data.iter().map(|&v| f32_to_e4m3_rtn(v / r_b_scale)).collect();
+                        r_active_rows = st_file
                             .metadata
-                            .get("total_steps")
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or(0);
-                        total_adaptations = st_file
-                            .metadata
-                            .get("total_adaptations")
-                            .and_then(|v| v.parse::<u64>().ok())
-                            .unwrap_or(0);
-                        a_fp8 = ta.data.iter().map(|&v| f32_to_e4m3_rtn(v / a_scale)).collect();
-                        b_fp8 = tb.data.iter().map(|&v| f32_to_e4m3_rtn(v / b_scale)).collect();
-                        active_delta = b_fp8.iter().any(|&b| (b & 0x7F) != 0);
-                        active_rows = st_file
-                            .metadata
-                            .get("active_rows")
+                            .get(&format!("layer_{layer_id}_active_rows"))
                             .and_then(|v| v.parse::<usize>().ok())
-                            .unwrap_or(eff_rank)
+                            .unwrap_or(0)
                             .min(eff_rank);
+                        r_active_delta = r_active_rows > 0
+                            && r_scaling.abs() > 1e-6
+                            && r_b_fp8.iter().any(|&b| (b & 0x7F) != 0);
                     }
                 }
+
+                let mut r_desc = [0u32; 16];
+                r_desc[0] = r_a_off as u32;
+                r_desc[1] = r_b_off as u32;
+                r_desc[2] = LORA_X_REGION_OFF as u32;
+                r_desc[6] = r_scaling.to_bits();
+                r_desc[7] = eff_rank as u32;
+                r_desc[8] = hidden as u32;
+                r_desc[9] = hidden as u32;
+                r_desc[12] = r_a_scale.to_bits();
+                r_desc[13] = r_b_scale.to_bits();
+                r_desc[14] = u32::from(r_active_delta) | ((r_active_rows as u32) << 16);
+                r_desc[15] = r_tau.to_bits();
+
+                self.rt.memcpy_htod_async(
+                    (side_base + r_a_off as u64) as *mut std::ffi::c_void,
+                    r_a_fp8.as_ptr().cast(),
+                    r_a_fp8.len(),
+                    self.stream.handle(),
+                )?;
+                self.rt.memcpy_htod_async(
+                    (side_base + r_b_off as u64) as *mut std::ffi::c_void,
+                    r_b_fp8.as_ptr().cast(),
+                    r_b_fp8.len(),
+                    self.stream.handle(),
+                )?;
+                self.rt.memcpy_htod_async(
+                    (side_base + (desc_slot * LORA_DESC_SLOT_BYTES) as u64)
+                        as *mut std::ffi::c_void,
+                    r_desc.as_ptr().cast(),
+                    LORA_DESC_SLOT_BYTES,
+                    self.stream.handle(),
+                )?;
+
+                resid_layers.push(LiveTttResidLayerState {
+                    layer: layer_id,
+                    desc_slot,
+                    a_off: r_a_off,
+                    b_off: r_b_off,
+                    rank: eff_rank,
+                    hidden,
+                    scaling: r_scaling,
+                    a_scale: r_a_scale,
+                    b_scale: r_b_scale,
+                    tau: r_tau,
+                    active_rows: r_active_rows,
+                    a_fp8: r_a_fp8,
+                    b_fp8: r_b_fp8,
+                    active_delta: r_active_delta,
+                    desc_words: r_desc,
+                });
             }
         }
 
@@ -16627,6 +16929,8 @@ impl Gfx1201LiveBackend {
             last_loss_before: None,
             last_loss_after: None,
             save_path: persist_path.map(Path::to_path_buf),
+            multilayer_enabled,
+            resid_layers,
         });
         if !was_enabled {
             self.invalidate_exact_caches();
@@ -16680,10 +16984,53 @@ impl Gfx1201LiveBackend {
         Ok(n)
     }
 
-    /// Temporarily toggle the live Pre-LM-Head FP8 LoRA bypass flag (`desc[14]`)
-    /// in VRAM (4-byte H2D write, zero AQL tape rebuilds) so the TTT trainer can
-    /// read pure base `h_base` activations cleanly.
+    /// Temporarily toggle bypass across ALL live FP8 Micro-TTT layers
+    /// (Pre-LM-Head + intermediate QSA layers `[27, 31, 35, 39]`) via 4-byte
+    /// VRAM descriptor writes (zero AQL tape rebuilds).
     pub fn set_live_ttt_bypass(&mut self, bypass: bool) -> Result<(), EngineError> {
+        let side_base = self.lora_side_base();
+        let Some(st) = self.live_ttt.as_mut() else {
+            return Ok(());
+        };
+        if side_base == 0 {
+            return Ok(());
+        }
+        let flag = if bypass {
+            (st.active_rows as u32) << 16
+        } else {
+            u32::from(st.active_delta) | ((st.active_rows as u32) << 16)
+        };
+        st.desc_words[14] = flag;
+        let flag_dev = side_base + (LIVE_TTT_DESC_SLOT * LORA_DESC_SLOT_BYTES + 14 * 4) as u64;
+        self.rt.memcpy_htod_async(
+            flag_dev as *mut std::ffi::c_void,
+            std::ptr::addr_of!(flag).cast(),
+            4,
+            self.stream.handle(),
+        )?;
+        for rl in &mut st.resid_layers {
+            let rflag = if bypass {
+                (rl.active_rows as u32) << 16
+            } else {
+                u32::from(rl.active_delta) | ((rl.active_rows as u32) << 16)
+            };
+            rl.desc_words[14] = rflag;
+            let rdev = side_base + (rl.desc_slot * LORA_DESC_SLOT_BYTES + 14 * 4) as u64;
+            self.rt.memcpy_htod_async(
+                rdev as *mut std::ffi::c_void,
+                std::ptr::addr_of!(rflag).cast(),
+                4,
+                self.stream.handle(),
+            )?;
+        }
+        self.stream.synchronize().map_err(EngineError::Hal)?;
+        Ok(())
+    }
+
+    /// Bypass ONLY the Pre-LM-Head slot (`1023`), keeping intermediate QSA
+    /// residual Micro-TTT layers (`[27, 31, 35, 39]`) active for end-to-end
+    /// 40-layer MeZO/SPSA calibration and post-residual hidden capture.
+    pub fn set_live_ttt_pre_lm_bypass(&mut self, bypass: bool) -> Result<(), EngineError> {
         let side_base = self.lora_side_base();
         let Some(st) = self.live_ttt.as_mut() else {
             return Ok(());
@@ -16706,6 +17053,427 @@ impl Gfx1201LiveBackend {
         )?;
         self.stream.synchronize().map_err(EngineError::Hal)?;
         Ok(())
+    }
+
+    /// Snapshot one intermediate QSA residual layer's host-mirrored FP8 state
+    /// for clean zero-drift MeZO coordinate probing and rollback.
+    pub fn snapshot_live_ttt_resid_layer(
+        &self,
+        resid_idx: usize,
+    ) -> Option<(Vec<u8>, Vec<u8>, usize, f32, bool)> {
+        let rl = self.live_ttt.as_ref()?.resid_layers.get(resid_idx)?;
+        Some((
+            rl.a_fp8.clone(),
+            rl.b_fp8.clone(),
+            rl.active_rows,
+            rl.scaling,
+            rl.active_delta,
+        ))
+    }
+
+    /// Restore an intermediate QSA residual layer's exact FP8 weights and
+    /// descriptor metadata in VRAM (`A_fp8`, `B_fp8`, `desc[6]`, `desc[14]`).
+    pub fn restore_live_ttt_resid_layer(
+        &mut self,
+        resid_idx: usize,
+        snap: &(Vec<u8>, Vec<u8>, usize, f32, bool),
+    ) -> Result<(), EngineError> {
+        let side_base = self.lora_side_base();
+        let (a_off, b_off, desc_slot, a_ptr, a_len, b_ptr, b_len, scale_word, flag_word) = {
+            let st = self
+                .live_ttt
+                .as_mut()
+                .ok_or_else(|| EngineError::Backend("live_ttt not initialized".into()))?;
+            let rl = st
+                .resid_layers
+                .get_mut(resid_idx)
+                .ok_or_else(|| EngineError::Backend(format!("invalid resid_idx {resid_idx}")))?;
+            rl.a_fp8 = snap.0.clone();
+            rl.b_fp8 = snap.1.clone();
+            rl.active_rows = snap.2;
+            rl.scaling = snap.3;
+            rl.active_delta = snap.4;
+            rl.desc_words[6] = rl.scaling.to_bits();
+            rl.desc_words[14] = u32::from(rl.active_delta) | ((rl.active_rows as u32) << 16);
+            (
+                rl.a_off,
+                rl.b_off,
+                rl.desc_slot,
+                rl.a_fp8.as_ptr(),
+                rl.a_fp8.len(),
+                rl.b_fp8.as_ptr(),
+                rl.b_fp8.len(),
+                rl.desc_words[6],
+                rl.desc_words[14],
+            )
+        };
+        let desc_dev = side_base + (desc_slot * LORA_DESC_SLOT_BYTES) as u64;
+        self.rt.memcpy_htod_async(
+            (side_base + a_off as u64) as *mut std::ffi::c_void,
+            a_ptr.cast(),
+            a_len,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_htod_async(
+            (side_base + b_off as u64) as *mut std::ffi::c_void,
+            b_ptr.cast(),
+            b_len,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_htod_async(
+            (desc_dev + (6 * 4) as u64) as *mut std::ffi::c_void,
+            std::ptr::addr_of!(scale_word).cast(),
+            4,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_htod_async(
+            (desc_dev + (14 * 4) as u64) as *mut std::ffi::c_void,
+            std::ptr::addr_of!(flag_word).cast(),
+            4,
+            self.stream.handle(),
+        )?;
+        self.stream.synchronize().map_err(EngineError::Hal)?;
+        Ok(())
+    }
+
+    /// Update one intermediate QSA residual Micro-TTT layer's scaling (`desc[6]`)
+    /// and active flag (`desc[14]`) in VRAM (zero AQL tape rebuilds).
+    pub fn set_live_ttt_resid_layer_scaling(
+        &mut self,
+        resid_idx: usize,
+        scaling: f32,
+        active: bool,
+    ) -> Result<(), EngineError> {
+        let side_base = self.lora_side_base();
+        let st = self
+            .live_ttt
+            .as_mut()
+            .ok_or_else(|| EngineError::Backend("live_ttt not initialized".into()))?;
+        let rl = st
+            .resid_layers
+            .get_mut(resid_idx)
+            .ok_or_else(|| EngineError::Backend(format!("invalid resid_idx {resid_idx}")))?;
+        let eff_active = active && rl.active_rows > 0 && scaling.is_finite() && scaling.abs() > 1e-6;
+        rl.scaling = if eff_active { scaling } else { 0.0 };
+        rl.active_delta = eff_active;
+        rl.desc_words[6] = rl.scaling.to_bits();
+        rl.desc_words[14] = u32::from(eff_active) | ((rl.active_rows as u32) << 16);
+        let desc_dev = side_base + (rl.desc_slot * LORA_DESC_SLOT_BYTES) as u64;
+        let scale_word = rl.desc_words[6];
+        let flag_word = rl.desc_words[14];
+        self.rt.memcpy_htod_async(
+            (desc_dev + (6 * 4) as u64) as *mut std::ffi::c_void,
+            std::ptr::addr_of!(scale_word).cast(),
+            4,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_htod_async(
+            (desc_dev + (14 * 4) as u64) as *mut std::ffi::c_void,
+            std::ptr::addr_of!(flag_word).cast(),
+            4,
+            self.stream.handle(),
+        )?;
+        self.stream.synchronize().map_err(EngineError::Hal)?;
+        Ok(())
+    }
+
+    /// Pack unit-L2 context keys (`<= rank`) into intermediate QSA layer `resid_idx`'s
+    /// VRAM `A_fp8` plane and update `active_rows` in `desc[14]`.
+    pub fn assign_live_ttt_resid_keys(
+        &mut self,
+        resid_idx: usize,
+        keys_unit: &[&[f32]],
+    ) -> Result<usize, EngineError> {
+        let side_base = self.lora_side_base();
+        let st = self
+            .live_ttt
+            .as_mut()
+            .ok_or_else(|| EngineError::Backend("live_ttt not initialized".into()))?;
+        let rl = st
+            .resid_layers
+            .get_mut(resid_idx)
+            .ok_or_else(|| EngineError::Backend(format!("invalid resid_idx {resid_idx}")))?;
+        let n = keys_unit.len().min(rl.rank);
+        rl.a_fp8.fill(0);
+        let inv_a = 1.0 / rl.a_scale;
+        for (r, key) in keys_unit.iter().take(n).enumerate() {
+            if key.len() < rl.hidden {
+                return Err(EngineError::Backend(format!(
+                    "assign_live_ttt_resid_keys row {r} len {} < hidden {}",
+                    key.len(),
+                    rl.hidden
+                )));
+            }
+            let row_off = r * rl.hidden;
+            for c in 0..rl.hidden {
+                rl.a_fp8[row_off + c] = f32_to_e4m3_rtn(key[c] * inv_a);
+            }
+        }
+        rl.active_rows = n;
+        rl.desc_words[14] = u32::from(rl.active_delta) | ((n as u32) << 16);
+        let a_ptr = rl.a_fp8.as_ptr();
+        let a_len = rl.a_fp8.len();
+        let a_off = rl.a_off;
+        let desc_slot = rl.desc_slot;
+        let flag = rl.desc_words[14];
+        self.rt.memcpy_htod_async(
+            (side_base + a_off as u64) as *mut std::ffi::c_void,
+            a_ptr.cast(),
+            a_len,
+            self.stream.handle(),
+        )?;
+        let flag_dev = side_base + (desc_slot * LORA_DESC_SLOT_BYTES + 14 * 4) as u64;
+        self.rt.memcpy_htod_async(
+            flag_dev as *mut std::ffi::c_void,
+            std::ptr::addr_of!(flag).cast(),
+            4,
+            self.stream.handle(),
+        )?;
+        self.stream.synchronize().map_err(EngineError::Hal)?;
+        Ok(n)
+    }
+
+    /// Run zero-allocation in-place RDNA 4 stochastic FP8 Micro-TTT
+    /// (`ferrite_lora_fp8_ttt_update_v1`, `v_cvt_sr_fp8_f32`) on intermediate
+    /// QSA residual layer `resid_idx` (`Layers [27, 31, 35, 39]`).
+    pub fn run_live_ttt_resid_steps_in_place(
+        &mut self,
+        resid_idx: usize,
+        samples: &[(&[f32], &[f32])],
+        epochs: usize,
+        lr: f32,
+        use_sr: bool,
+    ) -> Result<(f32, f32, u64), EngineError> {
+        if samples.is_empty() || epochs == 0 {
+            return Err(EngineError::Backend(
+                "run_live_ttt_resid_steps_in_place requires non-empty samples and epochs > 0".into(),
+            ));
+        }
+        let side_base = self.lora_side_base();
+        let side_len = self
+            .scratch
+            .as_ref()
+            .map(|s| s.lora_side_branch.byte_len)
+            .unwrap_or(0);
+        const LORA_LOSS_TAIL_BYTES: usize = 256;
+        let d_loss_off = side_len
+            .checked_sub(LORA_LOSS_TAIL_BYTES)
+            .ok_or_else(|| EngineError::Backend("lora_side_branch too small for loss tail".into()))?;
+        let d_target_off = d_loss_off
+            .checked_sub(LORA_MAX_OUT * 4)
+            .ok_or_else(|| EngineError::Backend("lora_side_branch too small for target".into()))?;
+        let d_target_dev = side_base + d_target_off as u64;
+        let d_loss_dev = side_base + d_loss_off as u64;
+
+        let (hidden, a_off, b_off, a_len, b_len, desc_slot, mut seed, active_rows) = {
+            let st = self
+                .live_ttt
+                .as_mut()
+                .ok_or_else(|| EngineError::Backend("live_ttt not initialized".into()))?;
+            let seed_start = st.step_seed_counter;
+            let rl = st
+                .resid_layers
+                .get_mut(resid_idx)
+                .ok_or_else(|| EngineError::Backend(format!("invalid resid_idx {resid_idx}")))?;
+            // Set unit scaling (`1.0`) while fitting `B_fp8` so the update kernel
+            // learns calibrated deltas directly; MeZO calibration adjusts `scaling` afterward.
+            rl.scaling = 1.0;
+            rl.desc_words[6] = 1.0f32.to_bits();
+            (
+                rl.hidden,
+                rl.a_off,
+                rl.b_off,
+                rl.a_fp8.len(),
+                rl.b_fp8.len(),
+                rl.desc_slot,
+                seed_start,
+                rl.active_rows,
+            )
+        };
+        let desc_dev = side_base + (desc_slot * LORA_DESC_SLOT_BYTES) as u64;
+        let one_bits = 1.0f32.to_bits();
+        self.rt.memcpy_htod_async(
+            (desc_dev + (6 * 4) as u64) as *mut std::ffi::c_void,
+            std::ptr::addr_of!(one_bits).cast(),
+            4,
+            self.stream.handle(),
+        )?;
+        self.wait_aql_inflight().map_err(|e| EngineError::Backend(e.to_string()))?;
+
+        let k = self
+            .kernels
+            .kernel(LORA_FP8_TTT_UPDATE_KERNEL)
+            .map_err(|e| EngineError::Backend(e.to_string()))?;
+
+        let mut loss_first = 0.0f32;
+        let mut loss_last = 0.0f32;
+        let mut prev_checked_loss = f32::INFINITY;
+        let mut steps_run = 0u64;
+        let x_bytes = hidden * 4;
+        let y_bytes = hidden * 4;
+        let mut cur_lr = (lr * 4.0).clamp(0.05, 0.50);
+
+        for ep in 0..epochs {
+            let check_loss = ep == 0 || ep + 1 == epochs || (ep % 6 == 5);
+            let mut ep_loss_sum = 0.0f32;
+            let mut ep_bad = false;
+            for &(x, tgt) in samples {
+                self.rt.memcpy_htod_async(
+                    (side_base + LORA_X_REGION_OFF as u64) as *mut std::ffi::c_void,
+                    x.as_ptr().cast(),
+                    x_bytes,
+                    self.stream.handle(),
+                )?;
+                self.rt.memcpy_htod_async(
+                    d_target_dev as *mut std::ffi::c_void,
+                    tgt.as_ptr().cast(),
+                    y_bytes,
+                    self.stream.handle(),
+                )?;
+                seed = seed.wrapping_add(1).max(1);
+                let mut args = KernelArgs::new();
+                args.push(desc_dev);
+                args.push(side_base);
+                args.push(d_target_dev);
+                args.push(d_loss_dev);
+                args.push(cur_lr);
+                args.push(seed);
+                args.push(u32::from(use_sr));
+                launch_kernel(k, [1, 1, 1], [256, 1, 1], 0, self.stream.handle(), &mut args)?;
+                steps_run += 1;
+                if check_loss {
+                    let mut loss = 0.0f32;
+                    self.rt.memcpy_dtoh_async(
+                        std::ptr::addr_of_mut!(loss).cast(),
+                        d_loss_dev as *const std::ffi::c_void,
+                        4,
+                        self.stream.handle(),
+                    )?;
+                    self.stream.synchronize().map_err(EngineError::Hal)?;
+                    if !loss.is_finite() {
+                        ep_bad = true;
+                    } else {
+                        ep_loss_sum += loss;
+                    }
+                }
+            }
+            if check_loss {
+                let ep_avg = ep_loss_sum / samples.len() as f32;
+                if ep == 0 {
+                    loss_first = ep_avg;
+                }
+                loss_last = ep_avg;
+                if ep_bad || ep_avg > prev_checked_loss * 1.02 {
+                    cur_lr = (cur_lr * 0.50).max(5e-4);
+                } else if ep_avg < prev_checked_loss * 0.995 {
+                    cur_lr = (cur_lr * 1.10).min(0.50);
+                }
+                prev_checked_loss = ep_avg;
+                if ep >= 4 && loss_first > 1e-9 && ep_avg <= loss_first * 0.005 {
+                    break;
+                }
+            }
+        }
+
+        let active_flag = 1u32 | ((active_rows as u32) << 16);
+        let flag_dev = desc_dev + (14 * 4) as u64;
+        self.rt.memcpy_htod_async(
+            flag_dev as *mut std::ffi::c_void,
+            std::ptr::addr_of!(active_flag).cast(),
+            4,
+            self.stream.handle(),
+        )?;
+        let mut new_a = vec![0u8; a_len];
+        let mut new_b = vec![0u8; b_len];
+        self.rt.memcpy_dtoh_async(
+            new_a.as_mut_ptr().cast(),
+            (side_base + a_off as u64) as *const std::ffi::c_void,
+            a_len,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_dtoh_async(
+            new_b.as_mut_ptr().cast(),
+            (side_base + b_off as u64) as *const std::ffi::c_void,
+            b_len,
+            self.stream.handle(),
+        )?;
+        self.stream.synchronize().map_err(EngineError::Hal)?;
+
+        if let Some(st) = self.live_ttt.as_mut() {
+            st.total_steps = st.total_steps.saturating_add(steps_run);
+            st.step_seed_counter = seed;
+            if let Some(rl) = st.resid_layers.get_mut(resid_idx) {
+                rl.a_fp8 = new_a;
+                rl.b_fp8 = new_b;
+                rl.active_delta = true;
+                rl.desc_words[14] = active_flag;
+            }
+        }
+        Ok((loss_first, loss_last, steps_run))
+    }
+
+    /// Reconstruct `(h_unit, learned_delta)` replay pairs for all 4 intermediate
+    /// QSA residual Micro-TTT layers (`[27, 31, 35, 39]`) from persisted FP8 weights.
+    pub fn export_live_ttt_resid_replay_pairs(&self) -> [Vec<(Vec<f32>, Vec<f32>)>; 4] {
+        let mut out: [Vec<(Vec<f32>, Vec<f32>)>; 4] = std::array::from_fn(|_| Vec::new());
+        let Some(st) = self.live_ttt.as_ref() else {
+            return out;
+        };
+        for (idx, rl) in st.resid_layers.iter().enumerate().take(4) {
+            if !rl.active_delta || rl.active_rows == 0 {
+                continue;
+            }
+            let n = rl.active_rows.min(rl.rank);
+            let hidden = rl.hidden;
+            let gated_mode = rl.tau.is_finite() && rl.tau > 0.0 && rl.tau < 0.99;
+            let tau_hi = (rl.tau + 0.03).min(0.99);
+            let inv_span = if gated_mode {
+                1.0 / (tau_hi - rl.tau).max(1e-4)
+            } else {
+                1.0
+            };
+            let mut keys: Vec<Vec<f32>> = Vec::with_capacity(n);
+            for r in 0..n {
+                let row = &rl.a_fp8[r * hidden..(r + 1) * hidden];
+                let mut k: Vec<f32> = row.iter().map(|&b| e4m3_to_f32(b) * rl.a_scale).collect();
+                let norm = k.iter().map(|&v| v * v).sum::<f32>().sqrt();
+                if norm > 1e-6 {
+                    for v in &mut k {
+                        *v /= norm;
+                    }
+                }
+                keys.push(k);
+            }
+            let out_gain = rl.scaling * rl.b_scale;
+            for k_i in &keys {
+                let mut down = vec![0.0f32; n];
+                for (r, k_r) in keys.iter().enumerate() {
+                    let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                    down[r] = if gated_mode {
+                        if sim <= rl.tau {
+                            0.0
+                        } else if sim >= tau_hi {
+                            1.0
+                        } else {
+                            (sim - rl.tau) * inv_span
+                        }
+                    } else {
+                        sim
+                    };
+                }
+                let mut delta = vec![0.0f32; hidden];
+                for o in 0..hidden {
+                    let brow = &rl.b_fp8[o * rl.rank..o * rl.rank + n];
+                    let mut acc = 0.0f32;
+                    for r in 0..n {
+                        acc += e4m3_to_f32(brow[r]) * down[r];
+                    }
+                    delta[o] = out_gain * acc;
+                }
+                out[idx].push((k_i.clone(), delta));
+            }
+        }
+        out
     }
 
     /// Run `epochs` passes of zero-allocation in-place RDNA 4 stochastic FP8
@@ -16928,7 +17696,7 @@ impl Gfx1201LiveBackend {
         let n = st.active_rows.min(st.rank);
         let hidden = st.hidden;
         let gated_mode = st.tau.is_finite() && st.tau > 0.0 && st.tau < 0.99;
-        let tau_hi = (st.tau + 0.06).min(0.99);
+        let tau_hi = (st.tau + 0.03).min(0.99);
         let inv_span = if gated_mode {
             1.0 / (tau_hi - st.tau).max(1e-4)
         } else {
@@ -16988,19 +17756,55 @@ impl Gfx1201LiveBackend {
             return Err(EngineError::Backend("live_ttt not initialized".into()));
         }
         self.wait_aql_inflight().map_err(|e| EngineError::Backend(e.to_string()))?;
-        let (a_bytes, b_bytes, desc_words, saved_path) = {
+        let default_tau = std::env::var("FERRITE_LORA_LIVE_TAU")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.50, 0.98))
+            .unwrap_or(0.88f32);
+        let default_resid_tau = std::env::var("FERRITE_LORA_LIVE_RESID_TAU")
+            .ok()
+            .and_then(|v| v.parse::<f32>().ok())
+            .filter(|v| v.is_finite())
+            .map(|v| v.clamp(0.50, 0.98))
+            .unwrap_or(0.94f32);
+        let (a_bytes, b_bytes, desc_words, resid_uploads, saved_path) = {
             let st = self.live_ttt.as_mut().unwrap();
             st.a_fp8.fill(0);
             st.b_fp8.fill(0);
             st.active_rows = 0;
             st.active_delta = false;
+            st.a_scale = 0.002f32;
+            st.b_scale = 0.01f32;
+            st.tau = default_tau;
+            st.desc_words[12] = st.a_scale.to_bits();
+            st.desc_words[13] = st.b_scale.to_bits();
             st.desc_words[14] = 0;
+            st.desc_words[15] = st.tau.to_bits();
             st.last_loss_before = None;
             st.last_loss_after = None;
+            let mut ru = Vec::with_capacity(st.resid_layers.len());
+            for rl in &mut st.resid_layers {
+                rl.a_fp8.fill(0);
+                rl.b_fp8.fill(0);
+                rl.active_rows = 0;
+                rl.active_delta = false;
+                rl.scaling = 0.0;
+                rl.a_scale = 0.002f32;
+                rl.b_scale = 0.01f32;
+                rl.tau = default_resid_tau;
+                rl.desc_words[6] = 0.0f32.to_bits();
+                rl.desc_words[12] = rl.a_scale.to_bits();
+                rl.desc_words[13] = rl.b_scale.to_bits();
+                rl.desc_words[14] = 0;
+                rl.desc_words[15] = rl.tau.to_bits();
+                ru.push((rl.a_off, rl.b_off, rl.desc_slot, rl.a_fp8.clone(), rl.b_fp8.clone(), rl.desc_words));
+            }
             (
                 st.a_fp8.clone(),
                 st.b_fp8.clone(),
                 st.desc_words,
+                ru,
                 st.save_path.clone(),
             )
         };
@@ -17028,12 +17832,34 @@ impl Gfx1201LiveBackend {
             LORA_DESC_SLOT_BYTES,
             self.stream.handle(),
         )?;
+        for (a_off, b_off, desc_slot, ra, rb, rdesc) in &resid_uploads {
+            self.rt.memcpy_htod_async(
+                (side_base + *a_off as u64) as *mut std::ffi::c_void,
+                ra.as_ptr().cast(),
+                ra.len(),
+                self.stream.handle(),
+            )?;
+            self.rt.memcpy_htod_async(
+                (side_base + *b_off as u64) as *mut std::ffi::c_void,
+                rb.as_ptr().cast(),
+                rb.len(),
+                self.stream.handle(),
+            )?;
+            self.rt.memcpy_htod_async(
+                (side_base + (*desc_slot * LORA_DESC_SLOT_BYTES) as u64)
+                    as *mut std::ffi::c_void,
+                rdesc.as_ptr().cast(),
+                LORA_DESC_SLOT_BYTES,
+                self.stream.handle(),
+            )?;
+        }
         self.stream.synchronize().map_err(EngineError::Hal)?;
         Ok(self.live_ttt_status())
     }
 
-    /// Persist the host-mirrored live Pre-LM-Head FP8 Micro-TTT adapter to a
-    /// standard `.safetensors` file (atomic temp + rename).
+    /// Persist the host-mirrored live FP8 Micro-TTT adapter (Pre-LM-Head +
+    /// multi-layer QSA residual layers `[27, 31, 35, 39]`) to one `.safetensors`
+    /// file (atomic temp + rename, format `ferrite_live_ttt_fp8_v2`).
     pub fn save_live_ttt_fp8(
         &self,
         path_override: Option<&Path>,
@@ -17057,43 +17883,82 @@ impl Gfx1201LiveBackend {
                 .map_err(|e| EngineError::Backend(format!("create_dir_all {}: {e}", parent.display())))?;
         }
 
+        let mut header_map = serde_json::Map::new();
+        let mut meta_map = serde_json::Map::new();
+        meta_map.insert(
+            "format".into(),
+            serde_json::Value::String(if st.resid_layers.is_empty() {
+                "ferrite_live_ttt_fp8_v1".into()
+            } else {
+                "ferrite_live_ttt_fp8_v2".into()
+            }),
+        );
+        meta_map.insert("rank".into(), st.rank.to_string().into());
+        meta_map.insert("alpha".into(), (st.scaling * st.rank as f32).to_string().into());
+        meta_map.insert("scaling".into(), st.scaling.to_string().into());
+        meta_map.insert("a_scale".into(), st.a_scale.to_string().into());
+        meta_map.insert("b_scale".into(), st.b_scale.to_string().into());
+        meta_map.insert("tau".into(), st.tau.to_string().into());
+        meta_map.insert("active_rows".into(), st.active_rows.to_string().into());
+        meta_map.insert("total_steps".into(), st.total_steps.to_string().into());
+        meta_map.insert("total_adaptations".into(), st.total_adaptations.to_string().into());
+
+        let mut raw_floats: Vec<f32> = Vec::new();
+        let mut byte_cursor = 0usize;
+        let mut push_tensor = |name: String, shape: [usize; 2], data: Vec<f32>| {
+            let len_bytes = data.len() * 4;
+            header_map.insert(
+                name,
+                serde_json::json!({
+                    "dtype": "F32",
+                    "shape": shape,
+                    "data_offsets": [byte_cursor, byte_cursor + len_bytes],
+                }),
+            );
+            byte_cursor += len_bytes;
+            raw_floats.extend(data);
+        };
+
         let a_f32: Vec<f32> = st.a_fp8.iter().map(|&b| e4m3_to_f32(b) * st.a_scale).collect();
         let b_f32: Vec<f32> = st.b_fp8.iter().map(|&b| e4m3_to_f32(b) * st.b_scale).collect();
-        let a_bytes = a_f32.len() * 4;
-        let b_bytes = b_f32.len() * 4;
-        let header = serde_json::json!({
-            "__metadata__": {
-                "format": "ferrite_live_ttt_fp8_v1",
-                "rank": st.rank.to_string(),
-                "alpha": (st.scaling * st.rank as f32).to_string(),
-                "scaling": st.scaling.to_string(),
-                "a_scale": st.a_scale.to_string(),
-                "b_scale": st.b_scale.to_string(),
-                "tau": st.tau.to_string(),
-                "active_rows": st.active_rows.to_string(),
-                "total_steps": st.total_steps.to_string(),
-                "total_adaptations": st.total_adaptations.to_string(),
-            },
-            "live_ttt.lora_A.weight": {
-                "dtype": "F32",
-                "shape": [st.rank, st.hidden],
-                "data_offsets": [0, a_bytes],
-            },
-            "live_ttt.lora_B.weight": {
-                "dtype": "F32",
-                "shape": [st.hidden, st.rank],
-                "data_offsets": [a_bytes, a_bytes + b_bytes],
-            },
-        });
-        let header_bytes = serde_json::to_vec(&header)
+        push_tensor("live_ttt.lora_A.weight".into(), [st.rank, st.hidden], a_f32);
+        push_tensor("live_ttt.lora_B.weight".into(), [st.hidden, st.rank], b_f32);
+
+        if !st.resid_layers.is_empty() {
+            let layer_csv = st
+                .resid_layers
+                .iter()
+                .map(|r| r.layer.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+            meta_map.insert("multilayer_layers".into(), layer_csv.into());
+            for rl in &st.resid_layers {
+                meta_map.insert(format!("layer_{}_scaling", rl.layer), rl.scaling.to_string().into());
+                meta_map.insert(format!("layer_{}_a_scale", rl.layer), rl.a_scale.to_string().into());
+                meta_map.insert(format!("layer_{}_b_scale", rl.layer), rl.b_scale.to_string().into());
+                meta_map.insert(format!("layer_{}_tau", rl.layer), rl.tau.to_string().into());
+                meta_map.insert(format!("layer_{}_active_rows", rl.layer), rl.active_rows.to_string().into());
+                let ra: Vec<f32> = rl.a_fp8.iter().map(|&b| e4m3_to_f32(b) * rl.a_scale).collect();
+                let rb: Vec<f32> = rl.b_fp8.iter().map(|&b| e4m3_to_f32(b) * rl.b_scale).collect();
+                push_tensor(
+                    format!("live_ttt_layer_{}.lora_A.weight", rl.layer),
+                    [rl.rank, rl.hidden],
+                    ra,
+                );
+                push_tensor(
+                    format!("live_ttt_layer_{}.lora_B.weight", rl.layer),
+                    [rl.hidden, rl.rank],
+                    rb,
+                );
+            }
+        }
+        header_map.insert("__metadata__".into(), serde_json::Value::Object(meta_map));
+        let header_bytes = serde_json::to_vec(&serde_json::Value::Object(header_map))
             .map_err(|e| EngineError::Backend(format!("serialize safetensors header: {e}")))?;
-        let mut out = Vec::with_capacity(8 + header_bytes.len() + a_bytes + b_bytes);
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + byte_cursor);
         out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
         out.extend_from_slice(&header_bytes);
-        for v in a_f32 {
-            out.extend_from_slice(&v.to_le_bytes());
-        }
-        for v in b_f32 {
+        for v in raw_floats {
             out.extend_from_slice(&v.to_le_bytes());
         }
 
@@ -17789,6 +18654,10 @@ impl Gfx1201LiveBackend {
             if let Some(st) = self.live_ttt.as_ref() {
                 let slot = LIVE_TTT_DESC_SLOT * (LORA_DESC_SLOT_BYTES / 4);
                 zeros[slot..slot + 16].copy_from_slice(&st.desc_words);
+                for rl in &st.resid_layers {
+                    let rslot = rl.desc_slot * (LORA_DESC_SLOT_BYTES / 4);
+                    zeros[rslot..rslot + 16].copy_from_slice(&rl.desc_words);
+                }
             }
             self.lora_desc_region = zeros.clone();
             self.rt.memcpy_htod_async(
@@ -17819,11 +18688,11 @@ impl Gfx1201LiveBackend {
                 branches.len()
             )));
         }
-        if modules.len() > LIVE_TTT_DESC_SLOT {
+        if modules.len() > LIVE_TTT_RESID_DESC_BASE {
             return Err(EngineError::Backend(format!(
-                "lora adapter has {} modules > max {} (slot {LIVE_TTT_DESC_SLOT} reserved for live TTT)",
+                "lora adapter has {} modules > max {} (slots {LIVE_TTT_RESID_DESC_BASE}..={LIVE_TTT_DESC_SLOT} reserved for live TTT)",
                 modules.len(),
-                LIVE_TTT_DESC_SLOT
+                LIVE_TTT_RESID_DESC_BASE
             )));
         }
 
@@ -17967,6 +18836,10 @@ impl Gfx1201LiveBackend {
         if let Some(st) = self.live_ttt.as_ref() {
             let slot = LIVE_TTT_DESC_SLOT * (LORA_DESC_SLOT_BYTES / 4);
             desc_region[slot..slot + 16].copy_from_slice(&st.desc_words);
+            for rl in &st.resid_layers {
+                let rslot = rl.desc_slot * (LORA_DESC_SLOT_BYTES / 4);
+                desc_region[rslot..rslot + 16].copy_from_slice(&rl.desc_words);
+            }
         }
         self.lora_desc_region = desc_region.clone();
         self.rt.memcpy_htod_async(
@@ -18956,6 +19829,125 @@ long fake_get(const char* name) {{
     }
 
     #[test]
+    fn live_ttt_multilayer_vram_layout_v2_persistence_and_reset_roundtrip() {
+        let _guard = FAKE_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // 1. Verify all 5 VRAM weight slots (Layers [27, 31, 35, 39] + Pre-LM-Head)
+        //    are 256-byte aligned, strictly disjoint, and inside LORA_A/B regions.
+        assert!(live_ttt_resid_a_off(0) >= LORA_A_REGION_OFF);
+        assert!(live_ttt_resid_b_off(0) >= LORA_B_REGION_OFF);
+        for i in 0..LIVE_TTT_RESID_LAYERS.len() {
+            let ao = live_ttt_resid_a_off(i);
+            let bo = live_ttt_resid_b_off(i);
+            assert_eq!(ao % 256, 0);
+            assert_eq!(bo % 256, 0);
+            assert!(ao + LIVE_TTT_WEIGHT_SLOT_BYTES <= LIVE_TTT_A_OFF);
+            assert!(bo + LIVE_TTT_WEIGHT_SLOT_BYTES <= LIVE_TTT_B_OFF);
+            if i + 1 < LIVE_TTT_RESID_LAYERS.len() {
+                assert!(ao + LIVE_TTT_WEIGHT_SLOT_BYTES <= live_ttt_resid_a_off(i + 1));
+                assert!(bo + LIVE_TTT_WEIGHT_SLOT_BYTES <= live_ttt_resid_b_off(i + 1));
+            }
+        }
+        assert!(LIVE_TTT_A_OFF + LIVE_TTT_WEIGHT_SLOT_BYTES <= LORA_B_REGION_OFF);
+        assert!(LIVE_TTT_B_OFF + LIVE_TTT_WEIGHT_SLOT_BYTES <= LORA_X_REGION_OFF);
+        assert!(LORA_X_REGION_OFF + 16 * 1024 == LORA_RESIDENT_POOL_OFF);
+
+        // 2. Initialize 5-layer live FP8 Micro-TTT, populate keys + scaling, persist v2,
+        //    reload into a fresh backend, verify replay reconstruction, then reset.
+        let cfg = crate::model::Qwen4ModelConfig::qwen4_35b_a3b();
+        let plan_weights = synthetic_w5_plan();
+        let hidden = cfg.hidden_size;
+        let save_path = std::env::temp_dir().join(format!(
+            "ferrite_multilayer_ttt_v2_{}.safetensors",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&save_path);
+
+        let rt1 = fake_live();
+        let kernels1 = LoadedKernelTable::load_from_paths(
+            &rt1,
+            &fake_module_specs()
+                .iter()
+                .map(|(p, k)| (*p, k.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut b1 = Gfx1201LiveBackend::new_with_bindings_exact_paged_with_lora(
+            rt1,
+            kernels1,
+            1024 * 1024 * 1024,
+            &cfg,
+            4,
+            1,
+            16,
+            true,
+            &plan_weights,
+            None,
+        )
+        .unwrap();
+        b1.set_lora_fp8(true).unwrap();
+        let st1 = b1.init_live_ttt_fp8(16, Some(&save_path)).unwrap();
+        assert!(st1.enabled);
+        assert!(b1.live_ttt_multilayer_enabled());
+        assert_eq!(st1.vram_bytes, 5 * (16 * hidden * 2 + LORA_DESC_SLOT_BYTES));
+
+        let mut key = vec![0.0f32; hidden];
+        key[0] = 1.0;
+        assert_eq!(b1.assign_live_ttt_keys(&[key.as_slice()]).unwrap(), 1);
+        assert_eq!(b1.assign_live_ttt_resid_keys(2, &[key.as_slice()]).unwrap(), 1);
+        // Simulate non-zero learned B weights on Pre-LM-Head and Layer 35 (idx=2).
+        if let Some(st) = b1.live_ttt.as_mut() {
+            st.b_fp8[0] = f32_to_e4m3_rtn(4.0);
+            st.active_delta = true;
+            st.desc_words[14] = 1 | (1 << 16);
+            st.resid_layers[2].b_fp8[0] = f32_to_e4m3_rtn(3.0);
+        }
+        b1.set_live_ttt_resid_layer_scaling(2, -0.5, true).unwrap();
+        let saved = b1.save_live_ttt_fp8(None).unwrap();
+        assert!(saved.is_file());
+        drop(b1);
+
+        // Reload into fresh backend and confirm both Pre-LM-Head and Layer 35 restored!
+        let rt2 = fake_live();
+        let kernels2 = LoadedKernelTable::load_from_paths(
+            &rt2,
+            &fake_module_specs()
+                .iter()
+                .map(|(p, k)| (*p, k.as_slice()))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let mut b2 = Gfx1201LiveBackend::new_with_bindings_exact_paged_with_lora(
+            rt2,
+            kernels2,
+            1024 * 1024 * 1024,
+            &cfg,
+            4,
+            1,
+            16,
+            true,
+            &plan_weights,
+            None,
+        )
+        .unwrap();
+        b2.set_lora_fp8(true).unwrap();
+        let st2 = b2.init_live_ttt_fp8(16, Some(&save_path)).unwrap();
+        assert!(st2.active);
+        let pre_replay = b2.export_live_ttt_replay_pairs();
+        let resid_replay = b2.export_live_ttt_resid_replay_pairs();
+        assert_eq!(pre_replay.len(), 1);
+        assert_eq!(resid_replay[2].len(), 1);
+        assert!(resid_replay[0].is_empty());
+        assert_eq!(b2.live_ttt.as_ref().unwrap().resid_layers[2].scaling, -0.5);
+
+        let st_reset = b2.reset_live_ttt_fp8().unwrap();
+        assert!(!st_reset.active);
+        assert!(!save_path.exists());
+        assert!(b2.export_live_ttt_replay_pairs().is_empty());
+        assert!(b2.export_live_ttt_resid_replay_pairs().iter().all(Vec::is_empty));
+        drop(b2);
+    }
+
+    #[test]
     fn all_39_entry_points_load_and_resolve() {
         let _guard = FAKE_LIVE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let rt = fake_live();
@@ -19018,9 +20010,10 @@ long fake_get(const char* name) {{
         //   moe_router_autonomous, moe_mega_worker, moe_router_mega).
         // + Wave 99 E17B (+1: ferrite_w99_moe_build_groups_m128_atomic)
         // + Live Micro-TTT (+1: ferrite_lora_fp8_pre_lm_head_v1)
-        // + Resident AQL Multi-Layer FP8 LoRA (+1: ferrite_lora_fp8_resident_v1).
-        // -> 302 entry points.
-        assert_eq!(names.len(), 302, "the manifest carries 302 entry points");
+        // + Resident AQL Multi-Layer FP8 LoRA (+1: ferrite_lora_fp8_resident_v1)
+        // + On-Card Multi-Layer Residual FP8 Micro-TTT (+1: ferrite_lora_fp8_resid_ttt_v1).
+        // -> 303 entry points.
+        assert_eq!(names.len(), 303, "the manifest carries 303 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -19029,7 +20022,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 302);
+        assert_eq!(table.len(), 303);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
