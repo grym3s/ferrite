@@ -23,6 +23,23 @@ pub const LORA_FP8_PRE_LM_HEAD_KERNEL: &str = "ferrite_lora_fp8_pre_lm_head_v1";
 /// `norm_i8`/`norm_scales` directly on GPU with zero host roundtrips).
 pub const LORA_FP8_RESIDENT_KERNEL: &str = "ferrite_lora_fp8_resident_v1";
 
+/// On-card AQL-resident multi-layer residual-stream FP8 Micro-TTT kernel
+/// (mutates `hc_x_bf16` in-place after `ExactQsaOutProj` on top QSA layers).
+pub const LORA_FP8_RESID_TTT_KERNEL: &str = "ferrite_lora_fp8_resid_ttt_v1";
+
+/// Top QSA transformer layers equipped with on-card AQL-resident residual FP8
+/// Micro-TTT slots (`4 * 256 KiB = 1.0 MiB` inside already-carved scratch).
+pub const LIVE_TTT_RESID_LAYERS: [usize; 4] = [27, 31, 35, 39];
+
+/// Returns `true` when multi-layer on-card FP8 Micro-TTT across
+/// `LIVE_TTT_RESID_LAYERS` is enabled (defaults ON whenever live TTT is
+/// enabled unless `FERRITE_LORA_LIVE_MULTILAYER=0`).
+pub fn lora_live_multilayer_enabled_from_env() -> bool {
+    std::env::var("FERRITE_LORA_LIVE_MULTILAYER")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
+
 /// Maximum finite magnitude representable in OCP E4M3FN (`0x7E` = 448.0).
 pub const FP8_E4M3_MAX: f32 = 448.0;
 
