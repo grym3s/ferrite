@@ -580,11 +580,14 @@ impl SuffixDrafter {
                         break;
                     }
                     let mut j = cycle;
-                    while j < count && self.hist[h - j * stride] == self.hist[h + (cycle - j) * stride] {
+                    while j < count
+                        && self.hist[h - j * stride] == self.hist[h - (j - cycle) * stride]
+                    {
                         j += 1;
                     }
                     if j == count {
-                        id = Some(self.hist[h + (k / stride % cycle + 1 - cycle) * stride]);
+                        let back = cycle - 1 - (k / stride) % cycle;
+                        id = Some(self.hist[h - back * stride]);
                         break;
                     }
                 }

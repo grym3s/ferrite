@@ -429,26 +429,26 @@ fn rdna4_batch_step_ms(c: usize, k: usize) -> f64 {
         0 | 1 => 9.96 + 0.54 * (k as f64 - 3.0),
         2 => {
             if t <= 16.0 {
-                12.70 + 0.38 * (t - 8.0)
+                11.80 + 0.34 * (t - 8.0)
             } else {
-                15.74 + 2.50 + 0.45 * (t - 16.0)
+                14.52 + 1.90 + 0.42 * (t - 16.0)
             }
         }
         3 => {
             if t <= 16.0 {
-                15.80 + 0.31 * (t - 12.0)
+                14.80 + 0.30 * (t - 12.0)
             } else {
-                // Post-E11B dual-M-tile dense trunk eliminates the 2x weight-read cliff at T=17..32.
-                17.04 + 0.36 * (t - 16.0)
+                // Empirical AQL `C=3`: T=15: 15.70ms, T=18 (k=5, 3*5<=16 single Stage-B tile): 17.20ms.
+                16.20 + 0.50 * (t - 16.0)
             }
         }
         _ => {
             if t <= 16.0 {
-                17.35 + 0.35 * (t - 16.0)
+                16.70 + 0.36 * (t - 16.0)
             } else {
-                // Empirically calibrated post-E11B (`w90_dense` 4xK x 2xM dual-M-tile):
-                // T=16: 17.35ms, T=20: 18.75ms (-1.67ms vs pre-E11B), T=24: 20.15ms.
-                17.35 + 0.35 * (t - 16.0)
+                // Empirical AQL `C=4` (`E24a2` live telemetry, sunk `draft_w=1.52ms`):
+                // T=16: 16.70ms, T=20: 18.47ms (+10.6% true marginal hurdle), T=24: 20.24ms.
+                16.70 + 0.4425 * (t - 16.0)
             }
         }
     }
@@ -1866,6 +1866,8 @@ struct ServeState {
     /// Non-blocking background `ple_ngram` warmer completion flag
     /// (`FERRITE_BG_PREFAULT`, default enabled unless `FERRITE_BG_PREFAULT=0`).
     ple_warmed: Option<Arc<AtomicBool>>,
+    /// Dormant self-healing page-cache keeper thread for `ple_ngram` + `token_embd`.
+    ple_keeper: Option<PleKeeper>,
     /// Keeps the per-slot DFlash2 scratch VRAM allocations alive for the
     /// lifetime of `runners`.
     _sbufs: Vec<ferrite_hal::hip_ffi::VramBuffer>,
@@ -1873,6 +1875,58 @@ struct ServeState {
     /// Wave 92: best-effort `hipHostRegister` userptr pin for `token_embd`.
     _token_embd_pin: Option<HostPinnedGuard>,
     _lock: std::fs::File,
+}
+
+struct PleKeeper {
+    wake: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+    stop: Arc<AtomicBool>,
+    last_signal_ns: std::sync::atomic::AtomicU64,
+    origin: std::time::Instant,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl PleKeeper {
+    #[inline]
+    fn signal(&self) {
+        const MIN_HEAL_INTERVAL_NS: u64 = 5_000_000_000;
+        let now = self.origin.elapsed().as_nanos().max(1) as u64;
+        let prev = self.last_signal_ns.load(Ordering::Relaxed);
+        if prev != 0 && now.saturating_sub(prev) < MIN_HEAL_INTERVAL_NS {
+            return;
+        }
+        if self
+            .last_signal_ns
+            .compare_exchange(prev, now, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return;
+        }
+        let mut pending = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+        *pending = true;
+        self.wake.1.notify_one();
+    }
+}
+
+impl Drop for PleKeeper {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        {
+            let _g = self.wake.0.lock().unwrap_or_else(|e| e.into_inner());
+            self.wake.1.notify_one();
+        }
+        if let Some(h) = self.handle.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl ServeState {
+    #[inline]
+    fn signal_ple_keeper(&self) {
+        if let Some(keeper) = &self.ple_keeper {
+            keeper.signal();
+        }
+    }
 }
 
 struct HostPinnedGuard {
@@ -2086,16 +2140,11 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     if bg_prefault || prefault_on {
         if let Some(plane) = lookup.codes_plane_bytes(rad) {
             let rep = ferrite_runtime::ple_exact::prefault_plane_opts(plane, 8, true);
-            // Second fast touch BEFORE MADV_RANDOM promotes `token_embd` from
-            // `Inactive(file)` -> `Active(file)` so Linux never evicts it first.
+            // Second fast touch + mincore hole repair BEFORE MADV_RANDOM promotes
+            // `token_embd` into `Active(file)` and guarantees 100% residency.
             let _ = touch_plane_active_parallel(plane, 8, false);
-            unsafe {
-                libc::madvise(
-                    plane.as_ptr().cast_mut().cast(),
-                    plane.len(),
-                    libc::MADV_RANDOM,
-                );
-            }
+            let _ = repair_plane_page_cache_holes(plane, 8, false);
+            madvise_page_aligned(plane, libc::MADV_RANDOM);
             let mem_avail = ferrite_runtime::ple_exact::mem_available_bytes();
             eprintln!(
                 "ferrited serve: prefault token_embd: {:.2} GiB in {:.0} ms ({})",
@@ -2137,31 +2186,105 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
             }
         }
     }
-    let ple_warmed: Option<Arc<AtomicBool>> = if bg_prefault {
+    let embd_span: Option<(usize, usize)> = lookup
+        .codes_plane_bytes(rad)
+        .map(|p| (p.as_ptr() as usize, p.len()));
+    let (ple_warmed, ple_keeper): (Option<Arc<AtomicBool>>, Option<PleKeeper>) = if bg_prefault {
         let done = Arc::new(AtomicBool::new(false));
         let done_bg = done.clone();
+        let wake = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+        let wake_bg = wake.clone();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = stop.clone();
         let table = ple_gatherer.table_slice();
         let (addr, len) = (table.as_ptr() as usize, table.len());
-        let _ = std::thread::Builder::new()
-            .name("ple-bg-warm".to_string())
+        let handle = std::thread::Builder::new()
+            .name("ple-keeper".to_string())
             .spawn(move || {
                 unsafe {
                     libc::nice(5);
                 }
                 let t_ple = std::time::Instant::now();
                 let plane = unsafe { std::slice::from_raw_parts(addr as *const u8, len) };
-                if warm_plane_page_cache_parallel(plane, 8, true) {
+                if let Some((repaired_pages, miss_pages)) =
+                    warm_plane_page_cache_parallel(plane, 8, true)
+                {
                     done_bg.store(true, Ordering::Release);
                     eprintln!(
-                        "ferrited serve: bg warmed ple_ngram: {:.2} GiB in {:.0} ms (8 threads, page cache, no mlock)",
+                        "ferrited serve: bg warmed ple_ngram: {:.2} GiB in {:.0} ms (8 threads, page cache, no mlock, repaired={:.1} MiB, miss={:.1} MiB)",
                         len as f64 / (1u64 << 30) as f64,
                         t_ple.elapsed().as_secs_f64() * 1000.0,
+                        (repaired_pages * 4096) as f64 / (1024.0 * 1024.0),
+                        (miss_pages * 4096) as f64 / (1024.0 * 1024.0),
                     );
+                } else {
+                    return;
                 }
-            });
-        Some(done)
+                // Lower priority after initial startup warm so runtime background
+                // healing never contends with live decode or HTTP SSE threads.
+                unsafe {
+                    libc::nice(5);
+                }
+                while !stop_bg.load(Ordering::Acquire) && !STOPPING.load(Ordering::Relaxed) {
+                    let mut pending = wake_bg.0.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*pending
+                        && !stop_bg.load(Ordering::Acquire)
+                        && !STOPPING.load(Ordering::Relaxed)
+                    {
+                        let (g, _) = wake_bg
+                            .1
+                            .wait_timeout(pending, std::time::Duration::from_millis(250))
+                            .unwrap_or_else(|e| e.into_inner());
+                        pending = g;
+                    }
+                    if stop_bg.load(Ordering::Acquire) || STOPPING.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    *pending = false;
+                    drop(pending);
+
+                    let t_heal = std::time::Instant::now();
+                    let mut total_repaired = 0usize;
+                    let mut total_miss = 0usize;
+                    if let Some((e_addr, e_len)) = embd_span {
+                        let embd =
+                            unsafe { std::slice::from_raw_parts(e_addr as *const u8, e_len) };
+                        if let Some((r, m)) = repair_plane_page_cache_holes(embd, 4, true) {
+                            total_repaired += r;
+                            total_miss += m;
+                        } else {
+                            break;
+                        }
+                    }
+                    if let Some((r, m)) = repair_plane_page_cache_holes(plane, 4, true) {
+                        total_repaired += r;
+                        total_miss += m;
+                    } else {
+                        break;
+                    }
+                    if total_repaired > 0 {
+                        // `MADV_WILLNEED` leaves the VMA's `MADV_RANDOM` flag intact, so
+                        // we never need `madvise(MADV_RANDOM)` (which takes `mmap_write_lock`).
+                        eprintln!(
+                            "ferrited serve: ple-keeper healed {:.1} MiB in {:.0} ms (miss={:.1} MiB)",
+                            (total_repaired * 4096) as f64 / (1024.0 * 1024.0),
+                            t_heal.elapsed().as_secs_f64() * 1000.0,
+                            (total_miss * 4096) as f64 / (1024.0 * 1024.0),
+                        );
+                    }
+                }
+            })
+            .ok();
+        let keeper = handle.map(|h| PleKeeper {
+            wake,
+            stop,
+            last_signal_ns: std::sync::atomic::AtomicU64::new(0),
+            origin: std::time::Instant::now(),
+            handle: Some(h),
+        });
+        (Some(done), keeper)
     } else {
-        None
+        (None, None)
     };
     let ple_warmer: Option<std::thread::JoinHandle<()>> = if prefault_on {
         let table = ple_gatherer.table_slice();
@@ -2441,6 +2564,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         think_close_id,
         im_end_id,
         ple_warmed,
+        ple_keeper,
         _sbufs: sbufs,
         _bbuf: bbuf,
         _token_embd_pin: token_embd_pin,
@@ -2518,6 +2642,21 @@ fn min_prefix_ckpt_tokens() -> usize {
         .unwrap_or(256)
 }
 
+/// Page-aligned `madvise` wrapper so sub-slices starting mid-page never hit `EINVAL`.
+fn madvise_page_aligned(slice: &[u8], advice: libc::c_int) {
+    if slice.is_empty() {
+        return;
+    }
+    const PAGE: usize = 4096;
+    let base = slice.as_ptr() as usize;
+    let end = base + slice.len();
+    let a_start = base & !(PAGE - 1);
+    let a_end = (end + PAGE - 1) & !(PAGE - 1);
+    unsafe {
+        libc::madvise(a_start as *mut libc::c_void, a_end - a_start, advice);
+    }
+}
+
 /// Wave 83: non-pinning page-cache warmer (`MADV_WILLNEED` + 4 KiB read touch,
 /// NO `mlock` so Linux can evict cleanly if RAM is needed). When `cancellable`
 /// is true, aborts early if `STOPPING` is set and returns `false`.
@@ -2528,13 +2667,7 @@ fn warm_plane_page_cache(plane: &[u8], cancellable: bool) -> bool {
         if cancellable && STOPPING.load(Ordering::Relaxed) {
             return false;
         }
-        unsafe {
-            libc::madvise(
-                chunk.as_ptr().cast_mut().cast(),
-                chunk.len(),
-                libc::MADV_WILLNEED,
-            );
-        }
+        madvise_page_aligned(chunk, libc::MADV_WILLNEED);
         let mut off = 0usize;
         while off < chunk.len() {
             acc = acc.wrapping_add(chunk[off] as u64);
@@ -2553,11 +2686,12 @@ fn touch_plane_active_parallel(plane: &[u8], threads: usize, cancellable: bool) 
     if n == 0 {
         return true;
     }
+    const ALIGN_2M: usize = 2 * 1024 * 1024;
     let threads = threads.clamp(1, 16);
-    let stride = n.div_ceil(threads);
+    let stride = n.div_ceil(threads).div_ceil(ALIGN_2M) * ALIGN_2M;
     let ok = AtomicBool::new(true);
     std::thread::scope(|sc| {
-        for part in plane.chunks(stride) {
+        for part in plane.chunks(stride.max(ALIGN_2M)) {
             let ok_ref = &ok;
             sc.spawn(move || {
                 let mut acc: u64 = 0;
@@ -2579,21 +2713,143 @@ fn touch_plane_active_parallel(plane: &[u8], threads: usize, cancellable: bool) 
     ok.load(Ordering::Relaxed)
 }
 
-/// Multi-threaded cancellable page-cache warmer for `ple_ngram` (`19.07 GiB`).
-/// Performs Pass 1 (`MADV_WILLNEED` + 4 KiB touch) to pull pages from NVMe,
-/// runs Pass 2 (in-RAM 4 KiB touch, ~60 ms) while sequential readahead is still
-/// active to promote all 19.07 GiB from `Inactive(file)` -> `Active(file)`,
-/// then sets `MADV_RANDOM` for steady-state random token lookups.
-fn warm_plane_page_cache_parallel(plane: &[u8], threads: usize, cancellable: bool) -> bool {
+/// Scan `plane` with `mincore(2)` in 4 MiB page-aligned chunks across up to 8
+/// threads and immediately fault back any pages evicted by reclaim. Using
+/// 4 MiB `MADV_WILLNEED` sub-chunks across 8 threads heals multi-GiB evictions
+/// in ~500 ms (vs 30+ s single-threaded) while taking only `mmap_read_lock`.
+/// Returns `Some((repaired_pages, remaining_missing_pages))` or `None` if cancelled.
+fn repair_plane_page_cache_holes(
+    plane: &[u8],
+    max_threads: usize,
+    cancellable: bool,
+) -> Option<(usize, usize)> {
+    use std::sync::atomic::AtomicUsize;
     let n = plane.len();
     if n == 0 {
-        return true;
+        return Some((0, 0));
     }
+    const PAGE: usize = 4096;
+    const CHUNK_PAGES: usize = 1024; // 4 MiB (fits cleanly in NVMe readahead queue)
+    const CHUNK_BYTES: usize = CHUNK_PAGES * PAGE;
+    const ALIGN_2M: usize = 2 * 1024 * 1024;
+    let threads = if n >= 128 * 1024 * 1024 {
+        max_threads.clamp(1, 8)
+    } else {
+        1
+    };
+
+    let repair_slice = |part: &[u8], do_repair: bool| -> Option<(usize, usize)> {
+        let base = part.as_ptr() as usize;
+        let end = base + part.len();
+        let a_start = base & !(PAGE - 1);
+        let a_end = (end + PAGE - 1) & !(PAGE - 1);
+        let mut vec = [0u8; CHUNK_PAGES];
+        let mut repaired = 0usize;
+        let mut miss = 0usize;
+        let mut acc: u64 = 0;
+        let mut cur = a_start;
+        while cur < a_end {
+            if cancellable && STOPPING.load(Ordering::Relaxed) {
+                return None;
+            }
+            let len = (a_end - cur).min(CHUNK_BYTES);
+            let npages = len / PAGE;
+            let rc = unsafe { libc::mincore(cur as *mut libc::c_void, len, vec.as_mut_ptr()) };
+            if rc == 0 {
+                let mut first_miss: Option<usize> = None;
+                let mut last_miss = 0usize;
+                let mut chunk_miss = 0usize;
+                for (pi, &b) in vec[..npages].iter().enumerate() {
+                    if (b & 1) == 0 {
+                        if first_miss.is_none() {
+                            first_miss = Some(pi);
+                        }
+                        last_miss = pi;
+                        chunk_miss += 1;
+                    }
+                }
+                miss += chunk_miss;
+                if let Some(f) = first_miss && do_repair {
+                    let sub_start = cur + f * PAGE;
+                    let sub_len = (last_miss - f + 1) * PAGE;
+                    unsafe {
+                        libc::madvise(sub_start as *mut libc::c_void, sub_len, libc::MADV_WILLNEED);
+                    }
+                    for (pi, &b) in vec[f..=last_miss].iter().enumerate() {
+                        if (b & 1) == 0 {
+                            let paddr = cur + (f + pi) * PAGE;
+                            let raddr = paddr.max(base);
+                            if raddr < end {
+                                acc = acc.wrapping_add(unsafe { *(raddr as *const u8) } as u64);
+                            }
+                        }
+                    }
+                    repaired += chunk_miss;
+                }
+            }
+            cur += len;
+        }
+        std::hint::black_box(acc);
+        Some((repaired, miss))
+    };
+
+    let mut total_repaired = 0usize;
+    for pass in 0..3 {
+        let do_repair = pass < 2;
+        let (pass_rep, pass_miss) = if threads == 1 {
+            repair_slice(plane, do_repair)?
+        } else {
+            let stride = (n.div_ceil(threads).div_ceil(ALIGN_2M) * ALIGN_2M).max(ALIGN_2M);
+            let rep_tot = AtomicUsize::new(0);
+            let miss_tot = AtomicUsize::new(0);
+            let ok = AtomicBool::new(true);
+            std::thread::scope(|sc| {
+                for part in plane.chunks(stride) {
+                    let rep_ref = &rep_tot;
+                    let miss_ref = &miss_tot;
+                    let ok_ref = &ok;
+                    sc.spawn(move || match repair_slice(part, do_repair) {
+                        Some((r, m)) => {
+                            rep_ref.fetch_add(r, Ordering::Relaxed);
+                            miss_ref.fetch_add(m, Ordering::Relaxed);
+                        }
+                        None => ok_ref.store(false, Ordering::Relaxed),
+                    });
+                }
+            });
+            if !ok.load(Ordering::Relaxed) {
+                return None;
+            }
+            (rep_tot.load(Ordering::Relaxed), miss_tot.load(Ordering::Relaxed))
+        };
+        total_repaired += pass_rep;
+        if pass_miss == 0 || pass == 2 {
+            return Some((total_repaired, pass_miss));
+        }
+    }
+    Some((total_repaired, 0))
+}
+
+/// Multi-threaded cancellable page-cache warmer for `ple_ngram` (`19.07 GiB`).
+/// Performs Pass 1 (`MADV_WILLNEED` + 4 KiB touch) to pull pages from NVMe,
+/// runs Pass 2 (in-RAM 4 KiB touch, ~60 ms) to promote pages into `Active(file)`,
+/// runs Pass 3 (`mincore` verification + hole repair for any pages reclaimed
+/// mid-warm), then sets `MADV_RANDOM` for steady-state random token lookups.
+fn warm_plane_page_cache_parallel(
+    plane: &[u8],
+    threads: usize,
+    cancellable: bool,
+) -> Option<(usize, usize)> {
+    let n = plane.len();
+    if n == 0 {
+        return Some((0, 0));
+    }
+    const ALIGN_2M: usize = 2 * 1024 * 1024;
     let threads = threads.clamp(1, 16);
     let pass1_ok = if threads == 1 {
         warm_plane_page_cache(plane, cancellable)
     } else {
-        let stride = n.div_ceil(threads);
+        let stride = (n.div_ceil(threads).div_ceil(ALIGN_2M) * ALIGN_2M).max(ALIGN_2M);
         let ok = AtomicBool::new(true);
         std::thread::scope(|sc| {
             for part in plane.chunks(stride) {
@@ -2608,19 +2864,14 @@ fn warm_plane_page_cache_parallel(plane: &[u8], threads: usize, cancellable: boo
         ok.load(Ordering::Relaxed)
     };
     if !pass1_ok {
-        return false;
+        return None;
     }
     if !touch_plane_active_parallel(plane, threads, cancellable) {
-        return false;
+        return None;
     }
-    unsafe {
-        libc::madvise(
-            plane.as_ptr().cast_mut().cast(),
-            n,
-            libc::MADV_RANDOM,
-        );
-    }
-    true
+    let stats = repair_plane_page_cache_holes(plane, threads, cancellable)?;
+    madvise_page_aligned(plane, libc::MADV_RANDOM);
+    Some(stats)
 }
 
 /// Wave 80: fast deterministic SplitMix64 PRNG for top-k/top-p sampling.
@@ -4335,14 +4586,21 @@ fn step_prefill_chunk(
             seq.cur_ple_len = len;
             seq.cur_ple_post_ids = seq.ple_state.ids;
             let next_start = start + len;
-            if seq.prefill_ple_cold && next_start < seq.prompt_ids.len() {
-                let next_len = (seq.prompt_ids.len() - next_start).min(chunk_cap);
-                scratch.ple_ids_buf.clear();
-                scratch
-                    .ple_ids_buf
-                    .extend(seq.prompt_ids[next_start..next_start + next_len].iter().map(|&t| t as i64));
-                st.ple_gatherer
-                    .prefetch_tokens(&seq.ple_state, &scratch.ple_ids_buf);
+            if seq.prefill_ple_cold {
+                if st.backend.ple_prefaulted() {
+                    st.signal_ple_keeper();
+                }
+                if next_start < seq.prompt_ids.len() {
+                    let next_len = (seq.prompt_ids.len() - next_start).min(chunk_cap);
+                    scratch.ple_ids_buf.clear();
+                    scratch.ple_ids_buf.extend(
+                        seq.prompt_ids[next_start..next_start + next_len]
+                            .iter()
+                            .map(|&t| t as i64),
+                    );
+                    st.ple_gatherer
+                        .prefetch_tokens(&seq.ple_state, &scratch.ple_ids_buf);
+                }
             }
         }
         let chunk_len = seq.cur_ple_len;
@@ -4581,16 +4839,21 @@ fn step_prefill_chunk(
             );
             let next_post = seq.ple_state.ids;
             let look_start = hi + next_len;
-            if seq.prefill_ple_cold && look_start < seq.prompt_ids.len() {
-                let look_len = (seq.prompt_ids.len() - look_start).min(chunk_cap);
-                scratch.ple_ids_buf.clear();
-                scratch.ple_ids_buf.extend(
-                    seq.prompt_ids[look_start..look_start + look_len]
-                        .iter()
-                        .map(|&t| t as i64),
-                );
-                st.ple_gatherer
-                    .prefetch_tokens(&seq.ple_state, &scratch.ple_ids_buf);
+            if seq.prefill_ple_cold {
+                if st.backend.ple_prefaulted() {
+                    st.signal_ple_keeper();
+                }
+                if look_start < seq.prompt_ids.len() {
+                    let look_len = (seq.prompt_ids.len() - look_start).min(chunk_cap);
+                    scratch.ple_ids_buf.clear();
+                    scratch.ple_ids_buf.extend(
+                        seq.prompt_ids[look_start..look_start + look_len]
+                            .iter()
+                            .map(|&t| t as i64),
+                    );
+                    st.ple_gatherer
+                        .prefetch_tokens(&seq.ple_state, &scratch.ple_ids_buf);
+                }
             }
             (next_len, next_post, cur_post)
         };
@@ -5059,8 +5322,12 @@ fn step_decode_c1(
         let t_ple0 = std::time::Instant::now();
         st.ple_gatherer
             .gather_tokens_bf16_serial(&mut seq.ple_state, &scratch.batch_ids[..1], host_ple);
-        if ple_prefaulted && !use_ple_madvise && t_ple0.elapsed().as_micros() > 1500 {
-            seq.ple_evict_cooldown = 4;
+        let aple_us = t_ple0.elapsed().as_micros();
+        if ple_prefaulted && !use_ple_madvise && aple_us > 500 {
+            st.signal_ple_keeper();
+            if aple_us > 4_000 {
+                seq.ple_evict_cooldown = 2;
+            }
         }
         if scratch.timing.enabled {
             scratch.timing.c1_aple_ms += t_c1_aple.elapsed().as_secs_f64() * 1e3;
@@ -5132,12 +5399,19 @@ fn step_decode_c1(
                 st.ple_gatherer
                     .gather_tokens_bf16_serial(&mut seq.ple_state, tail_ids, tail_dst);
             }
+            if ple_prefaulted && t_c1_tple.elapsed().as_micros() > 4_000 {
+                st.signal_ple_keeper();
+            }
         } else {
             let t_ple = std::time::Instant::now();
             st.ple_gatherer
                 .gather_tokens_bf16_serial(&mut seq.ple_state, tail_ids, tail_dst);
-            if t_ple.elapsed().as_micros() > 1500 {
-                seq.ple_evict_cooldown = 4;
+            let tple_us = t_ple.elapsed().as_micros();
+            if tple_us > 500 {
+                st.signal_ple_keeper();
+                if tple_us > 4_000 {
+                    seq.ple_evict_cooldown = 2;
+                }
             }
         }
         if scratch.timing.enabled {
@@ -5609,7 +5883,7 @@ fn choose_batch_block_len(
             // cliff per-step from exact selector softmax confidences.
             let k_cap = match c {
                 2 => if mean_p < 0.35 { 4 } else { ADAPT_MAX_K },
-                3 => if mean_p < 0.35 { 3 } else { 4 },
+                3 => if mean_p < 0.35 { 3 } else { 5 },
                 _ => if mean_p < 0.40 { 3 } else { 4 },
             };
             return (1 + k_cap.max(min_k)).clamp(4, DF_BLOCK);
@@ -5800,9 +6074,11 @@ fn step_decode_batch(
         {
             // Issue `MADV_WILLNEED` across ALL active slots first if any slot
             // needs prefetching so NVMe reads run in parallel instead of serially.
+            let mut any_madvise = !ple_prefaulted;
             for (bi, &s) in active_slots.iter().enumerate() {
                 let seq = slots[s].as_ref().expect("active slot");
                 if !ple_prefaulted || seq.ple_evict_cooldown > 0 {
+                    any_madvise = true;
                     let anchor_id = [plan.anchors[bi] as i64];
                     st.ple_gatherer.prefetch_tokens(&seq.ple_state, &anchor_id);
                 }
@@ -5816,12 +6092,16 @@ fn step_decode_batch(
                 let anchor_id = [plan.anchors[bi] as i64];
                 let dst =
                     &mut host_ple[bi * pre_block_len * ple_emb..(bi * pre_block_len + 1) * ple_emb];
-                let use_madvise = !ple_prefaulted || seq.ple_evict_cooldown > 0;
-                let t_ple0 = std::time::Instant::now();
                 st.ple_gatherer
                     .gather_tokens_bf16_serial(&mut seq.ple_state, &anchor_id, dst);
-                if ple_prefaulted && !use_madvise && t_ple0.elapsed().as_micros() > 1500 {
-                    seq.ple_evict_cooldown = 4;
+            }
+            let aple_us = t_b_aple.elapsed().as_micros();
+            if ple_prefaulted && !any_madvise && aple_us > 500 {
+                st.signal_ple_keeper();
+                if aple_us > 4_000 {
+                    for &s in active_slots {
+                        slots[s].as_mut().expect("active slot").ple_evict_cooldown = 2;
+                    }
                 }
             }
         }
@@ -5972,9 +6252,11 @@ fn step_decode_batch(
         if tail_len > 0 {
             // Prefetch ALL active slots' tail PLE rows together BEFORE gathering
             // so any cold NVMe reads overlap across all `C` sequences.
+            let mut any_madvise = !ple_prefaulted;
             for (bi, &s) in active_slots.iter().enumerate() {
                 let seq = slots[s].as_ref().expect("active slot");
                 if !ple_prefaulted || seq.ple_evict_cooldown > 0 {
+                    any_madvise = true;
                     let row_ids = &scratch.batch_ids[bi * block_len + start_row..(bi + 1) * block_len];
                     st.ple_gatherer.prefetch_tokens(&seq.ple_state, row_ids);
                 }
@@ -5999,12 +6281,21 @@ fn step_decode_batch(
                             .gather_tokens_bf16_serial(&mut seq.ple_state, row_ids, row_dst);
                     }
                 } else {
-                    let t_ple = std::time::Instant::now();
                     st.ple_gatherer
                         .gather_tokens_bf16_serial(&mut seq.ple_state, row_ids, row_dst);
-                    if t_ple.elapsed().as_micros() > 1500 {
-                        seq.ple_evict_cooldown = 4;
+                }
+            }
+            let tple_us = t_b_tple.elapsed().as_micros();
+            if ple_prefaulted {
+                if !any_madvise && tple_us > 500 {
+                    st.signal_ple_keeper();
+                    if tple_us > 4_000 {
+                        for &s in active_slots {
+                            slots[s].as_mut().expect("active slot").ple_evict_cooldown = 2;
+                        }
                     }
+                } else if any_madvise && tple_us > 4_000 {
+                    st.signal_ple_keeper();
                 }
             }
         }

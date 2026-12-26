@@ -409,6 +409,13 @@ fn aql_prefill_default() -> bool {
 /// sampling decode tapes (`C=1..=4, widths=4..=8, buckets=5`) coexist with
 /// prefill tapes with zero evictions.
 const DEFAULT_MAX_AQL_TAPES: usize = 256;
+const DEFAULT_MAX_AQL_PREFILL_TAPES: usize = 32;
+
+fn aql_all_prefill_default() -> bool {
+    std::env::var("FERRITE_AQL_ALL_PREFILL")
+        .map(|v| v != "0")
+        .unwrap_or(true)
+}
 
 /// Default LRU cap for exact-trunk HIP Graph executables
 /// (`FERRITE_MAX_EXACT_GRAPHS` overrides).
@@ -5729,6 +5736,10 @@ struct AqlTrunkState {
     tape_lru: HashMap<ExactGraphKey, u64>,
     lru_tick: u64,
     max_tapes: usize,
+    prefill_tapes: HashMap<ExactGraphKey, CompiledAqlTape>,
+    prefill_lru: HashMap<ExactGraphKey, u64>,
+    prefill_lru_tick: u64,
+    max_prefill_tapes: usize,
     dispatcher: OwnedAqlTapeDispatcher,
     _executables: Vec<OwnedHsaExecutable>,
     kernel_table: HashMap<String, (HsaKernelDescriptor, HsaKernelMeta)>,
@@ -5820,6 +5831,13 @@ impl AqlTrunkState {
             tape_lru: HashMap::new(),
             lru_tick: 0,
             max_tapes: env_usize_default("FERRITE_MAX_AQL_TAPES", DEFAULT_MAX_AQL_TAPES),
+            prefill_tapes: HashMap::new(),
+            prefill_lru: HashMap::new(),
+            prefill_lru_tick: 0,
+            max_prefill_tapes: env_usize_default(
+                "FERRITE_MAX_AQL_PREFILL_TAPES",
+                DEFAULT_MAX_AQL_PREFILL_TAPES,
+            ),
             dispatcher,
             _executables: executables,
             kernel_table,
@@ -7215,6 +7233,8 @@ impl Gfx1201LiveBackend {
         if let Some(aql) = self.aql_state.as_mut() {
             aql.tapes.retain(|k, _| !is_bvh8_affected(k));
             aql.tape_lru.retain(|k, _| !is_bvh8_affected(k));
+            aql.prefill_tapes.retain(|k, _| !is_bvh8_affected(k));
+            aql.prefill_lru.retain(|k, _| !is_bvh8_affected(k));
         }
     }
 
@@ -7232,6 +7252,9 @@ impl Gfx1201LiveBackend {
             aql.tapes.clear();
             aql.tape_lru.clear();
             aql.lru_tick = 0;
+            aql.prefill_tapes.clear();
+            aql.prefill_lru.clear();
+            aql.prefill_lru_tick = 0;
         }
         self.prestaged_qsa_ctrl = None;
         self.prestaged_ctrl_snapshot = None;
@@ -13472,7 +13495,14 @@ impl Gfx1201LiveBackend {
         include_tail: bool,
         kv_only_last: bool,
     ) -> Result<bool, RuntimeError> {
-        if self.aql_init_failed || !is_cacheable_trunk_width(&key) {
+        let cacheable = is_cacheable_trunk_width(&key);
+        let prefill_any = !cacheable
+            && self.aql_prefill
+            && aql_all_prefill_default()
+            && !key.4
+            && !include_tail
+            && (2..=2048).contains(&batch_tokens);
+        if self.aql_init_failed || (!cacheable && !prefill_any) {
             return Ok(false);
         }
         if self.aql_state.is_none() {
@@ -13486,8 +13516,12 @@ impl Gfx1201LiveBackend {
             }
         }
         if let Some(aql) = self.aql_state.as_mut() {
-            if aql.tapes.contains_key(&key) {
+            if cacheable && aql.tapes.contains_key(&key) {
                 touch_lru_map(&mut aql.tape_lru, &mut aql.lru_tick, &key);
+                return Ok(true);
+            }
+            if prefill_any && aql.prefill_tapes.contains_key(&key) {
+                touch_lru_map(&mut aql.prefill_lru, &mut aql.prefill_lru_tick, &key);
                 return Ok(true);
             }
         }
@@ -13500,25 +13534,32 @@ impl Gfx1201LiveBackend {
         let stream = &self.stream;
         let disp = &mut aql.dispatcher;
         let faulted = &aql.faulted;
-        insert_lru_cached(
-            &mut aql.tapes,
-            &mut aql.tape_lru,
-            &mut aql.lru_tick,
-            aql.max_tapes,
-            key,
-            tape,
-            || {
-                if disp.has_inflight() {
-                    if let Err(e) = disp.wait_inflight_tape(aql_submit_timeout_ns()) {
-                        disp.mark_faulted();
-                        faulted.store(true, Ordering::Release);
-                        return Err(RuntimeError::Hal(e));
-                    }
+        let (map, lru, tick, cap) = if cacheable {
+            (
+                &mut aql.tapes,
+                &mut aql.tape_lru,
+                &mut aql.lru_tick,
+                aql.max_tapes,
+            )
+        } else {
+            (
+                &mut aql.prefill_tapes,
+                &mut aql.prefill_lru,
+                &mut aql.prefill_lru_tick,
+                aql.max_prefill_tapes,
+            )
+        };
+        insert_lru_cached(map, lru, tick, cap, key, tape, || {
+            if disp.has_inflight() {
+                if let Err(e) = disp.wait_inflight_tape(aql_submit_timeout_ns()) {
+                    disp.mark_faulted();
+                    faulted.store(true, Ordering::Release);
+                    return Err(RuntimeError::Hal(e));
                 }
-                stream.synchronize()?;
-                Ok(())
-            },
-        )?;
+            }
+            stream.synchronize()?;
+            Ok(())
+        })?;
         Ok(true)
     }
 
@@ -14955,10 +14996,15 @@ impl Gfx1201LiveBackend {
                 .as_ref()
                 .is_some_and(|hm| hm.cold_route_expert.is_some());
         let max_aql_t = if self.aql_prefill { 2048 } else { 128 };
+        let prefill_aql_any = self.aql_prefill
+            && aql_all_prefill_default()
+            && !key.4
+            && !include_tail
+            && (2..=max_aql_t).contains(&batch_tokens);
         let use_aql = self.aql_tape_enabled
             && !self.aql_init_failed
             && !cpu_seam
-            && cacheable_width
+            && (cacheable_width || prefill_aql_any)
             && (1..=max_aql_t).contains(&batch_tokens)
             && !self.lora_active()
             && !dynamic_hybrid_route;
@@ -14977,10 +15023,13 @@ impl Gfx1201LiveBackend {
         let aux_h_opt = self.aux_stream.as_ref().map(|s| s.handle());
         let mut dispatched = false;
         if use_aql {
-            let has_tape = self
-                .aql_state
-                .as_ref()
-                .is_some_and(|aql| aql.tapes.contains_key(&key));
+            let has_tape = self.aql_state.as_ref().is_some_and(|aql| {
+                if cacheable_width {
+                    aql.tapes.contains_key(&key)
+                } else {
+                    aql.prefill_tapes.contains_key(&key)
+                }
+            });
             if has_tape {
                 self.stream.synchronize()?;
                 if let Some(sr) = self.spec_restore.as_mut() {
@@ -14989,8 +15038,13 @@ impl Gfx1201LiveBackend {
                 let timeout = aql_submit_timeout_ns();
                 let mid_fired = {
                     let aql = self.aql_state.as_mut().unwrap();
-                    touch_lru_map(&mut aql.tape_lru, &mut aql.lru_tick, &key);
-                    let compiled = aql.tapes.get(&key).unwrap();
+                    let compiled = if cacheable_width {
+                        touch_lru_map(&mut aql.tape_lru, &mut aql.lru_tick, &key);
+                        aql.tapes.get(&key).unwrap()
+                    } else {
+                        touch_lru_map(&mut aql.prefill_lru, &mut aql.prefill_lru_tick, &key);
+                        aql.prefill_tapes.get(&key).unwrap()
+                    };
                     let mid_idx = if aql_mid_overlap {
                         compiled.tap_ready_pkt_idx
                     } else {
@@ -15076,11 +15130,13 @@ impl Gfx1201LiveBackend {
         if !dispatched {
             let seen = if cacheable_width {
                 self.bump_exact_graph_seen(key)
+            } else if prefill_aql_any {
+                1
             } else {
                 0
             };
             let mut handled = false;
-            let aql_compile_threshold = if batch_tokens >= 256 { 1 } else { 2 };
+            let aql_compile_threshold = if batch_tokens >= 256 || prefill_aql_any { 1 } else { 2 };
             if use_aql && seen >= aql_compile_threshold
                 && self.ensure_aql_tape_compiled(
                     key,
@@ -15097,7 +15153,11 @@ impl Gfx1201LiveBackend {
                 let timeout = aql_submit_timeout_ns();
                 let mid_fired = {
                     let aql = self.aql_state.as_mut().unwrap();
-                    let compiled = aql.tapes.get(&key).unwrap();
+                    let compiled = if cacheable_width {
+                        aql.tapes.get(&key).unwrap()
+                    } else {
+                        aql.prefill_tapes.get(&key).unwrap()
+                    };
                     let mid_idx = if aql_mid_overlap {
                         compiled.tap_ready_pkt_idx
                     } else {

@@ -2048,8 +2048,14 @@ fn profile_warm_t8_decode(
     emb_refs: &[&[u16]],
     tok_ids: &[i64],
 ) -> Result<(), String> {
-    let t = 8usize;
-    let start_pos = POS_DECODE_52K;
+    let t = env::var("FERRITE_PROFILE_DECODE_T")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(8);
+    let start_pos = env::var("FERRITE_PROFILE_DECODE_POS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(POS_DECODE_52K);
 
     println!();
     println!(
@@ -2147,7 +2153,8 @@ fn profile_warm_t8_decode(
 
     // ---- Wave 92: T = 8 @ 180K (pos = 180_000, ~45,000 QSA pages) whole-step timing ----
     let exact_qsa_pages = backend.exact_scratch().as_ref().map_or(0, |e| e.qsa_pages);
-    if exact_qsa_pages >= 46_080 {
+    let only_s3 = env::var("FERRITE_PROFILE_ONLY_S3").as_deref() == Ok("1");
+    if exact_qsa_pages >= 46_080 && !only_s3 {
         let pos_180k = POS_DECODE_180K;
         let positions_180k: Vec<u32> = (0..t).map(|i| (pos_180k + i) as u32).collect();
         for _ in 0..WARM_T8_STEP {
@@ -3133,6 +3140,14 @@ fn main() -> ExitCode {
             tally.fail(&format!("clock ramp warmup: {e}"));
             return tally.finish();
         }
+    }
+
+    let only_s3 = env::var("FERRITE_PROFILE_ONLY_S3").as_deref() == Ok("1");
+    if only_s3 {
+        if let Err(e) = profile_warm_t8_decode(&mut tally, &mut backend, &cfg, &emb_refs, &tok_ids) {
+            tally.fail(&format!("Section 3 (only_s3): {e}"));
+        }
+        return tally.finish();
     }
 
     // =========================================================================

@@ -7691,8 +7691,11 @@ void ferrite_dflash_draft_head_u2_topk_r4_batch_listed(
     uint32_t n_seqs
 ) {
     (void)n_seqs;
-    __shared__ float s_part[2][8][16][16];
-    __shared__ float s_val[2][16][16];
+    // 8,192 B union LDS (down from 18,432 B): lifts gfx1201 occupancy from 24 -> 32 waves/CU.
+    __shared__ union {
+        float part[8][16][16]; // 8,192 B
+        float val[2][16][16];  // 2,048 B (non-cmax path only)
+    } u_lds;
 
     const uint32_t n_rows = n_rows_in & 0xFFFFu;
     const bool write_cmax = (n_rows_in & 0x80000000u) != 0u;
@@ -7793,16 +7796,15 @@ void ferrite_dflash_draft_head_u2_topk_r4_batch_listed(
 
     #pragma unroll
     for (uint32_t j = 0u; j < 8u; ++j) {
-        s_part[0][wave][h * 8u + j][c] = acc0[j];
-        s_part[1][wave][h * 8u + j][c] = acc1[j];
+        u_lds.part[wave][h * 8u + j][c] = acc0[j];
     }
     __syncthreads();
     if (write_cmax) {
         const uint32_t m = tid >> 4u, n = tid & 15u;
         if (m < t_cnt0) {
-            float sum0 = s_part[0][0][m][n];
+            float sum0 = u_lds.part[0][m][n];
             #pragma unroll
-            for (uint32_t w = 1u; w < 8u; ++w) sum0 += s_part[0][w][m][n];
+            for (uint32_t w = 1u; w < 8u; ++w) sum0 += u_lds.part[w][m][n];
             const uint16_t b0 = (raw_id >= 0) ? ferrite_f32_to_bf16(sum0) : 0xFF80u;
             const float v0 = ferrite_bf16_to_f32(b0);
             const uint64_t o0 = (static_cast<uint64_t>(m) * n_chunks + chunk) * PW + n;
@@ -7817,37 +7819,60 @@ void ferrite_dflash_draft_head_u2_topk_r4_batch_listed(
                          + static_cast<uint64_t>(m) * n_chunks + chunk] = mv0;
             }
         }
-        if (m < t_cnt1) {
-            float sum1 = s_part[1][0][m][n];
+        if (t_cnt1 != 0u) {
+            __syncthreads();
             #pragma unroll
-            for (uint32_t w = 1u; w < 8u; ++w) sum1 += s_part[1][w][m][n];
-            const uint16_t b1 = (raw_id >= 0) ? ferrite_f32_to_bf16(sum1) : 0xFF80u;
-            const float v1 = ferrite_bf16_to_f32(b1);
-            const uint64_t o1 = (static_cast<uint64_t>(16u + m) * n_chunks + chunk) * PW + n;
-            reinterpret_cast<uint16_t*>(part_val)[o1] = b1;
-            float mv1 = v1;
-            #pragma unroll
-            for (uint32_t d = 8u; d >= 1u; d >>= 1u) {
-                mv1 = fmaxf(mv1, __shfl_xor(mv1, d, 32));
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                u_lds.part[wave][h * 8u + j][c] = acc1[j];
             }
-            if (n == 0u) {
-                part_val[static_cast<uint64_t>(n_rows) * n_chunks * PW
-                         + static_cast<uint64_t>(16u + m) * n_chunks + chunk] = mv1;
+            __syncthreads();
+            if (m < t_cnt1) {
+                float sum1 = u_lds.part[0][m][n];
+                #pragma unroll
+                for (uint32_t w = 1u; w < 8u; ++w) sum1 += u_lds.part[w][m][n];
+                const uint16_t b1 = (raw_id >= 0) ? ferrite_f32_to_bf16(sum1) : 0xFF80u;
+                const float v1 = ferrite_bf16_to_f32(b1);
+                const uint64_t o1 = (static_cast<uint64_t>(16u + m) * n_chunks + chunk) * PW + n;
+                reinterpret_cast<uint16_t*>(part_val)[o1] = b1;
+                float mv1 = v1;
+                #pragma unroll
+                for (uint32_t d = 8u; d >= 1u; d >>= 1u) {
+                    mv1 = fmaxf(mv1, __shfl_xor(mv1, d, 32));
+                }
+                if (n == 0u) {
+                    part_val[static_cast<uint64_t>(n_rows) * n_chunks * PW
+                             + static_cast<uint64_t>(16u + m) * n_chunks + chunk] = mv1;
+                }
             }
         }
         return;
     }
     {
         const uint32_t m = tid >> 4, n = tid & 15u;
-        float sum0 = s_part[0][0][m][n];
-        float sum1 = s_part[1][0][m][n];
+        float sum0 = u_lds.part[0][m][n];
         #pragma unroll
         for (uint32_t w = 1u; w < 8u; ++w) {
-            sum0 += s_part[0][w][m][n];
-            sum1 += s_part[1][w][m][n];
+            sum0 += u_lds.part[w][m][n];
         }
-        s_val[0][m][n] = (raw_id >= 0) ? ferrite_bf16_to_f32(ferrite_f32_to_bf16(sum0)) : -INFINITY;
-        s_val[1][m][n] = (raw_id >= 0) ? ferrite_bf16_to_f32(ferrite_f32_to_bf16(sum1)) : -INFINITY;
+        const float v0_reg = (raw_id >= 0) ? ferrite_bf16_to_f32(ferrite_f32_to_bf16(sum0)) : -INFINITY;
+        float v1_reg = -INFINITY;
+        if (t_cnt1 != 0u) {
+            __syncthreads();
+            #pragma unroll
+            for (uint32_t j = 0u; j < 8u; ++j) {
+                u_lds.part[wave][h * 8u + j][c] = acc1[j];
+            }
+            __syncthreads();
+            float sum1 = u_lds.part[0][m][n];
+            #pragma unroll
+            for (uint32_t w = 1u; w < 8u; ++w) {
+                sum1 += u_lds.part[w][m][n];
+            }
+            v1_reg = (raw_id >= 0) ? ferrite_bf16_to_f32(ferrite_f32_to_bf16(sum1)) : -INFINITY;
+        }
+        __syncthreads();
+        u_lds.val[0][m][n] = v0_reg;
+        u_lds.val[1][m][n] = v1_reg;
     }
     __syncthreads();
 
@@ -7856,7 +7881,7 @@ void ferrite_dflash_draft_head_u2_topk_r4_batch_listed(
         const uint32_t tile = (m < t_cnt0) ? 0u : 1u;
         const uint32_t mm = m - (tile * t_cnt0);
         const uint32_t row = (m < t_cnt0) ? m : (16u + mm);
-        float v = s_val[tile][mm][p];
+        float v = u_lds.val[tile][mm][p];
         int32_t sort_id = (raw_id >= 0) ? raw_id : 0x7FFFFFFF;
         #pragma unroll
         for (uint32_t k = 2u; k <= 16u; k <<= 1u) {
