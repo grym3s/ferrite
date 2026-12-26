@@ -2616,6 +2616,7 @@ fn handle_ttt_control(
     }
 
     if action == TTT_ACTION_ADAPT {
+        let mut ends_with_open_think = false;
         ttt_req.prompt_ids = if let Some(arr) = obj.get("prompt_ids").and_then(Value::as_array) {
             let mut ids = Vec::with_capacity(arr.len());
             for v in arr {
@@ -2688,6 +2689,7 @@ fn handle_ttt_control(
                     &json!({"ok": false, "error": "adapt requires prompt, messages, or prompt_ids"}),
                 );
             };
+            ends_with_open_think = prompt_text.ends_with("<think>");
             encode_ttt_text(&prompt_text, mode)
         };
         if ttt_req.prompt_ids.is_empty() {
@@ -2714,7 +2716,13 @@ fn handle_ttt_control(
             }
             ids
         } else if let Some(target) = obj.get("target").and_then(Value::as_str) {
-            let mut tids = encode_ttt_text(target, mode);
+            let raw_target = obj.get("raw_target").and_then(Value::as_bool).unwrap_or(false);
+            let effective_target = if ends_with_open_think && !raw_target && !target.contains("</think>") {
+                format!("</think>{target}")
+            } else {
+                target.to_string()
+            };
+            let mut tids = encode_ttt_text(&effective_target, mode);
             if obj.get("append_eos").and_then(Value::as_bool).unwrap_or(false) {
                 tids.extend(encode_ttt_text("<|im_end|>", mode));
             }
