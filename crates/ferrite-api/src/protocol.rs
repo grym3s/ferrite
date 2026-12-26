@@ -160,7 +160,7 @@ impl EngineStats {
     }
 }
 
-/// Per-request sampling parameters and thinking token budget (36-byte LE wire encoding).
+/// Per-request sampling parameters and thinking token budget (44-byte LE wire encoding).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct SamplingParams {
     pub temperature: f32,
@@ -168,6 +168,8 @@ pub struct SamplingParams {
     pub top_k: u32,
     pub min_p: f32,
     pub presence_penalty: f32,
+    pub frequency_penalty: f32,
+    pub repetition_penalty: f32,
     pub thinking_token_budget: u32,
     pub max_tokens: u32,
     pub seed: u64,
@@ -181,6 +183,8 @@ impl Default for SamplingParams {
             top_k: 0,
             min_p: 0.0,
             presence_penalty: 0.0,
+            frequency_penalty: 0.0,
+            repetition_penalty: 1.0,
             thinking_token_budget: 0,
             max_tokens: 0,
             seed: 0,
@@ -189,23 +193,27 @@ impl Default for SamplingParams {
 }
 
 impl SamplingParams {
-    /// Encode into 36 little-endian bytes.
-    pub fn encode(&self) -> [u8; 36] {
-        let mut b = [0u8; 36];
+    pub const WIRE_LEN: usize = 44;
+
+    /// Encode into 44 little-endian bytes.
+    pub fn encode(&self) -> [u8; Self::WIRE_LEN] {
+        let mut b = [0u8; Self::WIRE_LEN];
         b[0..4].copy_from_slice(&self.temperature.to_le_bytes());
         b[4..8].copy_from_slice(&self.top_p.to_le_bytes());
         b[8..12].copy_from_slice(&self.top_k.to_le_bytes());
         b[12..16].copy_from_slice(&self.min_p.to_le_bytes());
         b[16..20].copy_from_slice(&self.presence_penalty.to_le_bytes());
-        b[20..24].copy_from_slice(&self.thinking_token_budget.to_le_bytes());
-        b[24..28].copy_from_slice(&self.max_tokens.to_le_bytes());
-        b[28..36].copy_from_slice(&self.seed.to_le_bytes());
+        b[20..24].copy_from_slice(&self.frequency_penalty.to_le_bytes());
+        b[24..28].copy_from_slice(&self.repetition_penalty.to_le_bytes());
+        b[28..32].copy_from_slice(&self.thinking_token_budget.to_le_bytes());
+        b[32..36].copy_from_slice(&self.max_tokens.to_le_bytes());
+        b[36..44].copy_from_slice(&self.seed.to_le_bytes());
         b
     }
 
-    /// Decode from a 36-byte little-endian slice.
+    /// Decode from a 44-byte little-endian slice.
     pub fn decode(p: &[u8]) -> ProtoResult<Self> {
-        if p.len() != 36 {
+        if p.len() != Self::WIRE_LEN {
             return Err(ProtocolError::BadPayload("sampling_params"));
         }
         Ok(Self {
@@ -214,9 +222,11 @@ impl SamplingParams {
             top_k: u32::from_le_bytes(p[8..12].try_into().unwrap()),
             min_p: f32::from_le_bytes(p[12..16].try_into().unwrap()),
             presence_penalty: f32::from_le_bytes(p[16..20].try_into().unwrap()),
-            thinking_token_budget: u32::from_le_bytes(p[20..24].try_into().unwrap()),
-            max_tokens: u32::from_le_bytes(p[24..28].try_into().unwrap()),
-            seed: u64::from_le_bytes(p[28..36].try_into().unwrap()),
+            frequency_penalty: f32::from_le_bytes(p[20..24].try_into().unwrap()),
+            repetition_penalty: f32::from_le_bytes(p[24..28].try_into().unwrap()),
+            thinking_token_budget: u32::from_le_bytes(p[28..32].try_into().unwrap()),
+            max_tokens: u32::from_le_bytes(p[32..36].try_into().unwrap()),
+            seed: u64::from_le_bytes(p[36..44].try_into().unwrap()),
         })
     }
 }
@@ -314,10 +324,10 @@ pub fn decode_token_batch(payload: &[u8]) -> Result<Vec<u32>, ProtocolError> {
     Ok(tokens)
 }
 
-/// Encode a `SubmitWithParams` payload: 36-byte `SamplingParams` + `encode_token_request(tokens)`.
+/// Encode a `SubmitWithParams` payload: 44-byte `SamplingParams` + `encode_token_request(tokens)`.
 pub fn encode_submit_with_params(tokens: &[u32], params: SamplingParams) -> Vec<u8> {
     let tok_bytes = encode_token_request(tokens);
-    let mut v = Vec::with_capacity(36 + tok_bytes.len());
+    let mut v = Vec::with_capacity(SamplingParams::WIRE_LEN + tok_bytes.len());
     v.extend_from_slice(&params.encode());
     v.extend_from_slice(&tok_bytes);
     v
@@ -325,11 +335,11 @@ pub fn encode_submit_with_params(tokens: &[u32], params: SamplingParams) -> Vec<
 
 /// Decode a `SubmitWithParams` payload into `(SamplingParams, tokens)`.
 pub fn decode_submit_with_params(p: &[u8]) -> ProtoResult<(SamplingParams, Vec<u32>)> {
-    if p.len() < 40 {
+    if p.len() < SamplingParams::WIRE_LEN + 4 {
         return Err(ProtocolError::BadPayload("submit_with_params"));
     }
-    let params = SamplingParams::decode(&p[..36])?;
-    let tokens = decode_token_request(&p[36..])?;
+    let params = SamplingParams::decode(&p[..SamplingParams::WIRE_LEN])?;
+    let tokens = decode_token_request(&p[SamplingParams::WIRE_LEN..])?;
     Ok((params, tokens))
 }
 
@@ -443,6 +453,8 @@ mod tests {
         assert_eq!(def.top_k, 0);
         assert_eq!(def.min_p, 0.0);
         assert_eq!(def.presence_penalty, 0.0);
+        assert_eq!(def.frequency_penalty, 0.0);
+        assert_eq!(def.repetition_penalty, 1.0);
         assert_eq!(def.thinking_token_budget, 0);
         assert_eq!(def.max_tokens, 0);
         assert_eq!(def.seed, 0);
@@ -454,15 +466,17 @@ mod tests {
             top_k: 40,
             min_p: 0.05,
             presence_penalty: 1.5,
+            frequency_penalty: 0.25,
+            repetition_penalty: 1.1,
             thinking_token_budget: 2048,
             max_tokens: 4096,
             seed: 0xDEAD_BEEF_CAFE_1234,
         };
         let enc = p.encode();
-        assert_eq!(enc.len(), 36);
+        assert_eq!(enc.len(), SamplingParams::WIRE_LEN);
         assert_eq!(SamplingParams::decode(&enc).unwrap(), p);
-        assert!(matches!(SamplingParams::decode(&[0u8; 35]), Err(ProtocolError::BadPayload("sampling_params"))));
-        assert!(matches!(SamplingParams::decode(&[0u8; 37]), Err(ProtocolError::BadPayload("sampling_params"))));
+        assert!(matches!(SamplingParams::decode(&[0u8; 43]), Err(ProtocolError::BadPayload("sampling_params"))));
+        assert!(matches!(SamplingParams::decode(&[0u8; 45]), Err(ProtocolError::BadPayload("sampling_params"))));
     }
 
     #[test]
@@ -473,13 +487,15 @@ mod tests {
             top_k: 20,
             min_p: 0.02,
             presence_penalty: 0.5,
+            frequency_penalty: 0.15,
+            repetition_penalty: 1.05,
             thinking_token_budget: 1024,
             max_tokens: 8192,
             seed: 42,
         };
         let tokens = vec![100u32, 200, 300, u32::MAX];
         let payload = encode_submit_with_params(&tokens, params);
-        assert_eq!(payload.len(), 36 + 4 + 4 * tokens.len());
+        assert_eq!(payload.len(), SamplingParams::WIRE_LEN + 4 + 4 * tokens.len());
         let (dec_params, dec_tokens) = decode_submit_with_params(&payload).unwrap();
         assert_eq!(dec_params, params);
         assert_eq!(dec_tokens, tokens);
@@ -493,7 +509,7 @@ mod tests {
         assert_eq!(fp, params);
         assert_eq!(ft, tokens);
 
-        assert!(matches!(decode_submit_with_params(&[0u8; 39]), Err(ProtocolError::BadPayload("submit_with_params"))));
+        assert!(matches!(decode_submit_with_params(&[0u8; 47]), Err(ProtocolError::BadPayload("submit_with_params"))));
         let mut truncated = payload.clone();
         truncated.pop();
         assert!(matches!(decode_submit_with_params(&truncated), Err(ProtocolError::BadPayload("submit"))));

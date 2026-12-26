@@ -56,6 +56,13 @@ pub struct SeqKvState {
     /// `token_len` value when the current draft started; `rollback_speculative`
     /// measures `accepted_len` from this base.
     pub draft_base: usize,
+    /// If this sequence adopted a cached prefix whose `token_len` was not
+    /// block-aligned (`token_len % block_size != 0`), its last adopted physical
+    /// page may still be referenced by longer cached prefix checkpoints sitting
+    /// in `cached_lru` with refcount 0. `ensure_writable_range` MUST CoW-detach
+    /// this page on first write (retaining the original page in `cached_lru`
+    /// with its `page_gen` intact) even when its active refcount is 1.
+    pub adopted_partial_page: Option<PageId>,
 }
 
 impl SeqKvState {
@@ -67,6 +74,7 @@ impl SeqKvState {
             ring_cursor: 0,
             drafted: 0,
             draft_base: 0,
+            adopted_partial_page: None,
         }
     }
 }
@@ -494,6 +502,11 @@ impl PagedKvPool {
             }
         }
 
+        let adopted_partial_page = if token_len % self.layout.block_size != 0 {
+            new_table.last().copied().filter(|&p| p != NO_PAGE)
+        } else {
+            None
+        };
         self.seqs[dst_idx] = Some(SeqKvState {
             page_table: new_table,
             token_len,
@@ -501,6 +514,7 @@ impl PagedKvPool {
             ring_cursor: token_len % self.ring_capacity,
             drafted: 0,
             draft_base: token_len,
+            adopted_partial_page,
         });
         Ok(true)
     }
@@ -597,12 +611,15 @@ impl PagedKvPool {
         let first_page = start_pos / bs;
         let last_page_excl = (start_pos + count).div_ceil(bs);
 
+        let adopted_partial = self.state(seq)?.adopted_partial_page;
         let mut needed = 0usize;
         {
             let st = self.state(seq)?;
             for pg in first_page..last_page_excl {
                 let current = st.page_table.get(pg).copied().unwrap_or(NO_PAGE);
-                if current == NO_PAGE || self.page_refcounts[current as usize] > 1 {
+                let needs_cow = current != NO_PAGE
+                    && (self.page_refcounts[current as usize] > 1 || adopted_partial == Some(current));
+                if current == NO_PAGE || needs_cow {
                     needed += 1;
                 }
             }
@@ -621,18 +638,25 @@ impl PagedKvPool {
         let mut outcome = WriteAllocOutcome::default();
         for pg in first_page..last_page_excl {
             let current = self.state(seq)?.page_table[pg];
-            if current != NO_PAGE && self.page_refcounts[current as usize] == 1 {
+            let is_adopted_partial = current != NO_PAGE && adopted_partial == Some(current);
+            if current != NO_PAGE && self.page_refcounts[current as usize] == 1 && !is_adopted_partial {
                 continue;
             }
             let fresh = self.alloc_page()?;
             if current != NO_PAGE {
-                self.free_page(current)?;
+                // Retain an adopted partial tail page in `cached_lru` (with its
+                // original `page_gen` intact) so longer cached prefix checkpoints
+                // sharing that page are never silently mutated or invalidated.
+                self.release_page(current, is_adopted_partial)?;
                 if pg * bs < start_pos {
                     outcome.cow_copies.push(CowDetach {
                         logical_page: pg,
                         old_page: current,
                         new_page: fresh,
                     });
+                }
+                if is_adopted_partial {
+                    self.state_mut(seq)?.adopted_partial_page = None;
                 }
             }
             self.state_mut(seq)?.page_table[pg] = fresh;
@@ -838,6 +862,7 @@ impl PagedKvPool {
             ring_cursor: src.ring_cursor,
             drafted: src.drafted,
             draft_base: src.draft_base,
+            adopted_partial_page: src.adopted_partial_page,
         };
         if self.seqs.len() <= dst_seq as usize {
             self.seqs.resize(dst_seq as usize + 1, None);
@@ -1592,6 +1617,49 @@ mod tests {
         assert!(!pool.any_page_at_or_below_stamp(&[(99, 1)], cutoff));
         // Mixed list: one live cached page is enough for true.
         assert!(pool.any_page_at_or_below_stamp(&[(0, 1), (1, 1)], cutoff));
+        assert_pool_invariants(&pool);
+    }
+
+    #[test]
+    fn adopted_unaligned_partial_tail_page_cows_even_at_refcount_one() {
+        // block_size = 4. Seq A fills 7 tokens (page 0: [0..4), page 1: [4..7)).
+        // Both a mid-checkpoint at 5 tokens (pages [0, 1]) and the full 7-token
+        // checkpoint (pages [0, 1]) snapshot page 1 with the same `page_gen`.
+        let mut pool = pool_i8(8);
+        let seq_a = pool.new_seq();
+        pool.ensure_writable_range(seq_a, 0, 7).unwrap();
+        pool.set_committed_len(seq_a, 7, false).unwrap();
+        let full_ckpt = pool.snapshot_page_gens(seq_a, 2).unwrap();
+        let mid_ckpt = pool.snapshot_page_gens(seq_a, 2).unwrap(); // 5.div_ceil(4) == 2
+        let orig_tail_page = full_ckpt[1].0;
+        let orig_tail_gen = full_ckpt[1].1;
+        pool.free_seq(seq_a, true).unwrap();
+
+        // Seq B adopts the unaligned 5-token checkpoint (refcount of orig_tail_page becomes 1).
+        let seq_b = pool.new_seq();
+        assert!(pool.adopt_prefix_pages(seq_b, &mid_ckpt, 5).unwrap());
+        assert_eq!(pool.seq(seq_b).unwrap().adopted_partial_page, Some(orig_tail_page));
+
+        // Writing new tokens starting at pos 5 MUST CoW-detach `orig_tail_page` even
+        // though its active refcount is 1, emit a `CowDetach`, and retain `orig_tail_page`
+        // untouched in `cached_lru` so `full_ckpt` stays valid!
+        let alloc = pool.ensure_writable_range(seq_b, 5, 3).unwrap();
+        assert_eq!(alloc.cow_copies.len(), 1);
+        assert_eq!(alloc.cow_copies[0].logical_page, 1);
+        assert_eq!(alloc.cow_copies[0].old_page, orig_tail_page);
+        assert_ne!(alloc.cow_copies[0].new_page, orig_tail_page);
+        assert_eq!(pool.seq(seq_b).unwrap().adopted_partial_page, None);
+        assert_eq!(pool.page_table(seq_b).unwrap()[1], alloc.cow_copies[0].new_page);
+        assert!(
+            pool.are_cached_pages_valid(&full_ckpt),
+            "full checkpoint tail page must remain valid and untouched in cached_lru"
+        );
+        assert_eq!(pool.page_gen[orig_tail_page as usize], orig_tail_gen);
+
+        // Subsequent writes to Seq B's own newly detached page must NOT CoW again.
+        let alloc2 = pool.ensure_writable_range(seq_b, 6, 2).unwrap();
+        assert!(alloc2.cow_copies.is_empty());
+        assert!(alloc2.table_updates.is_empty());
         assert_pool_invariants(&pool);
     }
 }

@@ -2982,6 +2982,17 @@ fn handle_completions_with_wait(
     if let Some(v) = body_field(&body, "presence_penalty").and_then(Value::as_f64) {
         params.presence_penalty = v as f32;
     }
+    if let Some(v) = body_field(&body, "frequency_penalty").and_then(Value::as_f64) {
+        params.frequency_penalty = v as f32;
+    }
+    if let Some(v) = body_field(&body, "repetition_penalty")
+        .or_else(|| body_field(&body, "repeat_penalty"))
+        .and_then(Value::as_f64)
+        && v.is_finite()
+        && v > 0.0
+    {
+        params.repetition_penalty = v as f32;
+    }
     if let Some(v) = body_field(&body, "thinking_token_budget").and_then(Value::as_u64) {
         params.thinking_token_budget = v.min(u32::MAX as u64) as u32;
     }

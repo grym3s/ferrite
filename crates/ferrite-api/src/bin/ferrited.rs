@@ -2963,24 +2963,51 @@ fn rand_f32(state: &mut u64) -> f32 {
 }
 
 /// Wave 80: build filtered post-softmax distribution over top-K LM-head
-/// candidates applying `presence_penalty`, `temperature`, `top_k`, `min_p`,
-/// and `top_p` (nucleus) into `out` (sorted descending by prob).
+/// candidates applying `repetition_penalty`, `presence_penalty`,
+/// `frequency_penalty`, `temperature`, `top_k`, `min_p`, and `top_p`
+/// (nucleus) into `out` (sorted descending by prob).
+fn has_active_penalties(params: &SamplingParams) -> bool {
+    params.presence_penalty != 0.0
+        || params.frequency_penalty != 0.0
+        || (params.repetition_penalty > 0.0 && (params.repetition_penalty - 1.0).abs() > 1e-6)
+}
+
+fn note_seen_token(seen: &mut std::collections::HashMap<u32, u32>, tok: u32) {
+    *seen.entry(tok).or_insert(0) += 1;
+}
+
 fn build_target_dist_into(
     candidates: &[(u32, f32)],
     params: &SamplingParams,
-    seen: &std::collections::HashSet<u32>,
+    seen: &std::collections::HashMap<u32, u32>,
     exclude: Option<u32>,
     out: &mut Vec<(u32, f32)>,
 ) {
     out.clear();
     let temp = params.temperature.max(1e-4);
-    let use_penalty = params.presence_penalty != 0.0 && !seen.is_empty();
+    let use_presence = params.presence_penalty != 0.0;
+    let use_freq = params.frequency_penalty != 0.0;
+    let use_rep =
+        params.repetition_penalty > 0.0 && (params.repetition_penalty - 1.0).abs() > 1e-6;
+    let use_penalty = (use_presence || use_freq || use_rep) && !seen.is_empty();
     for &(id, mut logit) in candidates {
         if Some(id) == exclude {
             continue;
         }
-        if use_penalty && seen.contains(&id) {
-            logit -= params.presence_penalty;
+        if use_penalty && let Some(&cnt) = seen.get(&id) && cnt > 0 {
+            if use_rep {
+                if logit > 0.0 {
+                    logit /= params.repetition_penalty;
+                } else {
+                    logit *= params.repetition_penalty;
+                }
+            }
+            if use_presence {
+                logit -= params.presence_penalty;
+            }
+            if use_freq {
+                logit -= params.frequency_penalty * (cnt as f32);
+            }
         }
         out.push((id, logit / temp));
     }
@@ -3036,7 +3063,7 @@ fn build_target_dist_into(
 fn build_target_dist(
     candidates: &[(u32, f32)],
     params: &SamplingParams,
-    seen: &std::collections::HashSet<u32>,
+    seen: &std::collections::HashMap<u32, u32>,
     exclude: Option<u32>,
 ) -> Vec<(u32, f32)> {
     let mut out = Vec::with_capacity(candidates.len());
@@ -3047,7 +3074,7 @@ fn build_target_dist(
 fn sample_from_topk_with_buf(
     candidates: &[(u32, f32)],
     params: &SamplingParams,
-    seen: &std::collections::HashSet<u32>,
+    seen: &std::collections::HashMap<u32, u32>,
     exclude: Option<u32>,
     rng: &mut u64,
     fallback: u32,
@@ -3072,13 +3099,83 @@ fn sample_from_topk_with_buf(
 fn sample_from_topk(
     candidates: &[(u32, f32)],
     params: &SamplingParams,
-    seen: &std::collections::HashSet<u32>,
+    seen: &std::collections::HashMap<u32, u32>,
     exclude: Option<u32>,
     rng: &mut u64,
     fallback: u32,
 ) -> u32 {
     let mut buf = Vec::with_capacity(candidates.len());
     sample_from_topk_with_buf(candidates, params, seen, exclude, rng, fallback, &mut buf)
+}
+
+/// Exact verbatim trailing repetition cycle detected in `committed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerbatimRepeatCycle {
+    /// Period length in tokens (`1..=128`).
+    period: usize,
+    /// Number of consecutive exact copies of the `period`-token block at the tail.
+    repeats: usize,
+    /// Next token that would continue the cycle (`committed[len - period]`).
+    next_cycle_tok: u32,
+}
+
+fn loop_guard_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("FERRITE_LOOP_GUARD")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+/// Detect an exact verbatim trailing repetition loop in `committed`.
+///
+/// Triggers ONLY when an identical token block of period `P ∈ 1..=128`
+/// repeats consecutively `R >= 5` times AND covers at least `96` consecutive
+/// tokens (`R * P >= 96`). Numbered lists (`1, 2, 3...`), changing JSON rows,
+/// and normal prose/code never trigger because consecutive periods differ.
+fn detect_verbatim_repeat_cycle(committed: &[u32]) -> Option<VerbatimRepeatCycle> {
+    const MIN_TOTAL_TOKS: usize = 96;
+    const MIN_REPEATS: usize = 5;
+    const MAX_PERIOD: usize = 128;
+    let n = committed.len();
+    if n < MIN_TOTAL_TOKS {
+        return None;
+    }
+    let max_p = MAX_PERIOD.min(n / MIN_REPEATS);
+    for p in 1..=max_p {
+        let min_reps = MIN_REPEATS.max(MIN_TOTAL_TOKS.div_ceil(p));
+        if n < p * min_reps {
+            continue;
+        }
+        let tail = &committed[n - p..n];
+        let mut ok = true;
+        for r in 1..min_reps {
+            let start = n - (r + 1) * p;
+            if committed[start..start + p] != *tail {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let mut reps = min_reps;
+        while n >= (reps + 1) * p {
+            let start = n - (reps + 1) * p;
+            if committed[start..start + p] == *tail {
+                reps += 1;
+            } else {
+                break;
+            }
+        }
+        return Some(VerbatimRepeatCycle {
+            period: p,
+            repeats: reps,
+            next_cycle_tok: committed[n - p],
+        });
+    }
+    None
 }
 
 enum ReplyMsg {
@@ -3177,7 +3274,8 @@ fn can_admit_request(
 /// Shared per-sequence speculative block verifier for BOTH `C=1` (`row_base = 0`)
 /// and `C=2..=4` (`row_base = bi * block_len`). Implements exact greedy and
 /// exact Leviathan-Chen rejection sampling plus Wave 95 smooth `</think>`
-/// exit-bias ramp and hard cap. Returns `(k_accepted, n_commit)`.
+/// exit-bias ramp, hard cap, and verbatim-cycle repetition guard.
+/// Returns `(k_accepted, n_commit, force_stop)`.
 #[allow(clippy::too_many_arguments)]
 fn verify_sequence_block<'a>(
     block: &[u32],
@@ -3186,34 +3284,81 @@ fn verify_sequence_block<'a>(
     use_sampling: bool,
     params: &SamplingParams,
     track_seen: bool,
-    seen_tokens: &mut std::collections::HashSet<u32>,
+    seen_tokens: &mut std::collections::HashMap<u32, u32>,
     rng_state: &mut u64,
     think_open_id: Option<u32>,
     think_close_id: Option<u32>,
     in_think: bool,
     think_tokens: u32,
     budget: usize,
+    repeat_cycle: Option<VerbatimRepeatCycle>,
+    loop_breaks: &mut u32,
     mut fill_topk: impl FnMut(usize, &mut Vec<(u32, f32)>),
     token_text: impl Fn(u32) -> Option<&'a str>,
     cands_buf: &mut Vec<(u32, f32)>,
     dist_buf: &mut Vec<(u32, f32)>,
     step_emitted: &mut Vec<u32>,
-) -> (usize, usize) {
+) -> (usize, usize, bool) {
     let drafts = &block[1..];
     step_emitted.clear();
     let mut k = 0usize;
-    // Track `(sim_in_think, sim_think_tokens)` inside the verify loop BEFORE
-    // `n_commit` and `restore_spec_state_slots`:
-    // 1. Over the final 25% of `thinking_token_budget` (sampling mode), apply
-    //    a smooth `</think>` logit-bias ramp with sentence/newline boundary
-    //    preference so reasoning models wrap up cleanly.
-    // 2. If the hard cap is still reached at candidate `k`, force `</think>`
-    //    (either accepting a drafted `</think>` or ending the block at
-    //    `n_commit = k + 1` with `last_tok = </think>`) so GPU KV/GDN/PLE/
-    //    DFlash2 state stays 100% bit-exact with streamed tokens.
     let think_budget = params.thinking_token_budget;
     let mut sim_in_think = in_think;
     let mut sim_think_tokens = think_tokens;
+
+    // Exact verbatim-cycle repetition breaker (before accepting speculative drafts):
+    // 1. Inside `<think>`: immediately force `</think>` so reasoning exits cleanly
+    //    instead of spinning for thousands of tokens.
+    // 2. Outside `<think>`: soft-break by banning `cyc.next_cycle_tok` for up to 2
+    //    interventions; if the cycle persists (`loop_breaks >= 2` or `repeats >= 8`),
+    //    hard-stop the stream cleanly (`force_stop = true`) with zero extra junk.
+    if let Some(cyc) = repeat_cycle {
+        if sim_in_think && let Some(close_id) = think_close_id {
+            *loop_breaks = loop_breaks.saturating_add(1);
+            step_emitted.push(close_id);
+            if track_seen {
+                note_seen_token(seen_tokens, close_id);
+            }
+            let n_commit = 1usize.min(budget);
+            step_emitted.truncate(n_commit);
+            return (0, n_commit, false);
+        }
+        if *loop_breaks >= 2 || cyc.repeats >= 8 {
+            *loop_breaks = loop_breaks.saturating_add(1);
+            let n_commit = 1usize.min(budget);
+            return (0, n_commit, true);
+        }
+        *loop_breaks = loop_breaks.saturating_add(1);
+        fill_topk(row_base, cands_buf);
+        let alt = if use_sampling {
+            sample_from_topk_with_buf(
+                cands_buf,
+                params,
+                seen_tokens,
+                Some(cyc.next_cycle_tok),
+                rng_state,
+                out[row_base].0,
+                dist_buf,
+            )
+        } else {
+            cands_buf
+                .iter()
+                .filter(|&&(id, _)| id != cyc.next_cycle_tok)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(out[row_base].0, |&(id, _)| id)
+        };
+        if alt == cyc.next_cycle_tok {
+            let n_commit = 1usize.min(budget);
+            return (0, n_commit, true);
+        }
+        step_emitted.push(alt);
+        if track_seen {
+            note_seen_token(seen_tokens, alt);
+        }
+        let n_commit = 1usize.min(budget);
+        step_emitted.truncate(n_commit);
+        return (0, n_commit, false);
+    }
 
     if use_sampling {
         let mut broke = false;
@@ -3226,7 +3371,7 @@ fn verify_sequence_block<'a>(
                 sim_in_think = false;
                 step_emitted.push(close_id);
                 if track_seen {
-                    seen_tokens.insert(close_id);
+                    note_seen_token(seen_tokens, close_id);
                 }
                 if drafts[k] == close_id {
                     k += 1;
@@ -3259,7 +3404,7 @@ fn verify_sequence_block<'a>(
                 let tok_k = drafts[k];
                 step_emitted.push(tok_k);
                 if track_seen {
-                    seen_tokens.insert(tok_k);
+                    note_seen_token(seen_tokens, tok_k);
                 }
                 advance_think_state(
                     tok_k,
@@ -3281,7 +3426,7 @@ fn verify_sequence_block<'a>(
                 );
                 step_emitted.push(repl);
                 if track_seen {
-                    seen_tokens.insert(repl);
+                    note_seen_token(seen_tokens, repl);
                 }
                 advance_think_state(
                     repl,
@@ -3302,7 +3447,7 @@ fn verify_sequence_block<'a>(
             {
                 step_emitted.push(close_id);
                 if track_seen {
-                    seen_tokens.insert(close_id);
+                    note_seen_token(seen_tokens, close_id);
                 }
             } else {
                 fill_topk(row_base + k, cands_buf);
@@ -3330,7 +3475,7 @@ fn verify_sequence_block<'a>(
                 );
                 step_emitted.push(bonus);
                 if track_seen {
-                    seen_tokens.insert(bonus);
+                    note_seen_token(seen_tokens, bonus);
                 }
             }
         }
@@ -3423,7 +3568,7 @@ fn verify_sequence_block<'a>(
 
     let n_commit = (k + 1).min(budget);
     step_emitted.truncate(n_commit);
-    (k, n_commit)
+    (k, n_commit, false)
 }
 
 /// Queued incoming IPC request waiting for a free hardware slot or KV headroom.
@@ -3453,9 +3598,11 @@ struct ActiveSeq {
     use_sampling: bool,
     track_seen: bool,
     rng_state: u64,
-    seen_tokens: std::collections::HashSet<u32>,
+    seen_tokens: std::collections::HashMap<u32, u32>,
     in_think: bool,
     think_tokens: u32,
+    loop_breaks: u32,
+    loop_stopped: bool,
 
     t0: std::time::Instant,
     ttft: std::time::Duration,
@@ -4310,7 +4457,7 @@ fn admit_pending_requests(
             st.serve_max
         };
         let use_sampling = req.params.temperature > 0.0;
-        let track_seen = use_sampling && req.params.presence_penalty != 0.0;
+        let track_seen = use_sampling && has_active_penalties(&req.params);
         let rng_state = if req.params.seed != 0 {
             req.params.seed
         } else {
@@ -4343,9 +4490,11 @@ fn admit_pending_requests(
             use_sampling,
             track_seen,
             rng_state,
-            seen_tokens: std::collections::HashSet::new(),
+            seen_tokens: std::collections::HashMap::new(),
             in_think,
             think_tokens: 0,
+            loop_breaks: 0,
+            loop_stopped: false,
             t0,
             ttft: std::time::Duration::ZERO,
             decode_start: None,
@@ -4418,7 +4567,7 @@ fn finish_prefill_to_decode(
         seq.generated = 1;
         seq.last_tok = first;
         if seq.track_seen {
-            seq.seen_tokens.insert(first);
+            note_seen_token(&mut seq.seen_tokens, first);
         }
         advance_think_state(
             first,
@@ -5116,12 +5265,16 @@ fn prepare_next_draft_slot(
     let mut lookup_match = 0usize;
     let mut policy_gpu_t: Option<usize> = None;
 
+    let suppress_lookup = loop_guard_enabled() && detect_verbatim_repeat_cycle(&seq.committed).is_some();
+
     if let Some(pol) = seq.policy.as_mut() {
         if !pol.draft_next() {
             used_plain = true;
             block_len = 1;
             seq.c1_block.clear();
             seq.c1_block.push(seq.last_tok);
+        } else if suppress_lookup {
+            policy_gpu_t = Some(2usize.min(block_len));
         } else {
             let tok_ref = &st.tok;
             let tok_bytes = |t: u32| -> Option<&str> { tok_ref.token_text(t) };
@@ -5158,7 +5311,7 @@ fn prepare_next_draft_slot(
                 policy_gpu_t = Some(pick.t.max(2).min(block_len));
             }
         }
-    } else if let Some(sd) = st.suffix_drafters[slot].as_mut() {
+    } else if !suppress_lookup && let Some(sd) = st.suffix_drafters[slot].as_mut() {
         let tok_ref = &st.tok;
         let tok_bytes = |t: u32| -> Option<&str> { tok_ref.token_text(t) };
         let tok_piece = |s: &str| -> Option<u32> {
@@ -5617,9 +5770,14 @@ fn step_decode_c1(
         seq.committed.push(seq.last_tok);
     }
     let budget = seq.serve_max.saturating_sub(seq.generated);
+    let repeat_cycle = if loop_guard_enabled() {
+        detect_verbatim_repeat_cycle(&seq.committed)
+    } else {
+        None
+    };
     let backend_ref = &st.backend;
     let tok_ref = &st.tok;
-    let (k_acc, n_commit) = verify_sequence_block(
+    let (k_acc, n_commit, force_stop) = verify_sequence_block(
         &seq.c1_block,
         &out,
         0,
@@ -5633,12 +5791,18 @@ fn step_decode_c1(
         seq.in_think,
         seq.think_tokens,
         budget,
+        repeat_cycle,
+        &mut seq.loop_breaks,
         |row, buf| backend_ref.lm_head_topk_from_last_step_into(row, 64, buf),
         |tid| tok_ref.token_text(tid),
         &mut scratch.cands_buf,
         &mut scratch.dist_buf,
         &mut scratch.step_emitted[0],
     );
+    if force_stop {
+        seq.eos = true;
+        seq.loop_stopped = true;
+    }
     seq.accepted += k_acc as u64;
     if let Some(ad) = seq.adapt.as_mut() {
         ad.observe(block_len.saturating_sub(1), k_acc);
@@ -5807,7 +5971,11 @@ fn prepare_next_batch_draft(
             if ids.len() == 1 { Some(ids[0]) } else { None }
         };
         for (bi, &s) in active_slots.iter().enumerate() {
-            if let Some(sd) = st.suffix_drafters[s].as_mut() {
+            let suppress = loop_guard_enabled()
+                && slots[s]
+                    .as_ref()
+                    .is_some_and(|sq| detect_verbatim_repeat_cycle(&sq.committed).is_some());
+            if !suppress && let Some(sd) = st.suffix_drafters[s].as_mut() {
                 let seq = slots[s].as_mut().expect("active slot");
                 let (k_lu, m_lu, from_series) = lookup_series_first(
                     sd,
@@ -6469,10 +6637,15 @@ fn step_decode_batch(
             seq.committed.push(seq.last_tok);
         }
         let budget = seq.serve_max.saturating_sub(seq.generated);
+        let repeat_cycle = if loop_guard_enabled() {
+            detect_verbatim_repeat_cycle(&seq.committed)
+        } else {
+            None
+        };
         let row_base = bi * block_len;
         let backend_ref = &st.backend;
         let tok_ref = &st.tok;
-        let (k_acc, n_commit) = verify_sequence_block(
+        let (k_acc, n_commit, force_stop) = verify_sequence_block(
             &scratch.blocks[bi],
             &out,
             row_base,
@@ -6486,12 +6659,18 @@ fn step_decode_batch(
             seq.in_think,
             seq.think_tokens,
             budget,
+            repeat_cycle,
+            &mut seq.loop_breaks,
             |row, buf| backend_ref.lm_head_topk_from_last_step_into(row, 64, buf),
             |tid| tok_ref.token_text(tid),
             &mut scratch.cands_buf,
             &mut scratch.dist_buf,
             &mut scratch.step_emitted[bi],
         );
+        if force_stop {
+            seq.eos = true;
+            seq.loop_stopped = true;
+        }
         seq.accepted += k_acc as u64;
         if let Some(ad) = seq.adapt.as_mut() {
             ad.observe(k_draft, k_acc);
@@ -6680,6 +6859,8 @@ fn retire_slot(
     };
     let stop_reason = stop_override.unwrap_or(if seq.cancelled {
         "cancel"
+    } else if seq.loop_stopped {
+        "loop_guard"
     } else if seq.eos {
         "eos"
     } else {
@@ -6695,9 +6876,22 @@ fn retire_slot(
     } else {
         String::new()
     };
+    let penalty_note = if has_active_penalties(&seq.params) {
+        format!(
+            " pp={:.2} fp={:.2}",
+            seq.params.presence_penalty, seq.params.frequency_penalty
+        )
+    } else {
+        String::new()
+    };
+    let loop_note = if seq.loop_breaks > 0 {
+        format!(" loop_breaks={}", seq.loop_breaks)
+    } else {
+        String::new()
+    };
     eprintln!(
         "ferrited serve: prompt={} gen={} ttft={:.0}ms decode={:.1}tok/s accept={:.0}% \
-         steps={} stop={} suffix={} series={} prefix_hit={}/{} ({}) temp={:.2} slot={} max_c={}{}{}",
+         steps={} stop={} suffix={} series={} prefix_hit={}/{} ({}) temp={:.2} slot={} max_c={}{}{}{}{}",
         seq.prompt_ids.len(),
         seq.generated,
         seq.ttft.as_secs_f64() * 1000.0,
@@ -6713,6 +6907,8 @@ fn retire_slot(
         seq.params.temperature,
         slot,
         seq.max_c_seen,
+        penalty_note,
+        loop_note,
         ram_swap_note,
         offload_note,
     );
@@ -6725,7 +6921,7 @@ fn retire_slot(
         None => (ferrite_api::protocol::FINISH_LENGTH, ""),
     };
     seq.reply_tx.finish(finish_status, finish_detail);
-    let retain_in_cache = stop_override.is_none();
+    let retain_in_cache = stop_override.is_none() && !seq.loop_stopped;
     drop(seq.reply_tx);
     let _ = st.kv_pool.free_seq(slot as u32, retain_in_cache);
     let other_slots_active = slots.iter().any(|o| o.is_some());
@@ -10188,17 +10384,15 @@ mod tests {
     #[test]
     fn sampler_respects_top_k_top_p_presence_penalty_and_exclude() {
         let cands = vec![(10u32, 10.0f32), (20, 9.0), (30, 8.0), (40, 1.0)];
-        let mut seen = std::collections::HashSet::new();
-        seen.insert(10);
+        let mut seen = std::collections::HashMap::new();
+        seen.insert(10, 1);
         let params = SamplingParams {
             temperature: 1.0,
             top_p: 0.95,
             top_k: 2,
             min_p: 0.0,
             presence_penalty: 2.0,
-            thinking_token_budget: 0,
-            max_tokens: 0,
-            seed: 42,
+            ..SamplingParams::default()
         };
         // With presence_penalty=2.0 on token 10, scores become: 20->9.0, 10->8.0, 30->8.0, 40->1.0.
         // top_k=2 keeps only top 2; token 20 must be #1.
@@ -10212,6 +10406,60 @@ mod tests {
             let pick = sample_from_topk(&cands, &params, &seen, Some(20), &mut rng, 99);
             assert_ne!(pick, 20);
         }
+
+        // Frequency + repetition penalties compound linearly with repeat count.
+        let mut seen_freq = std::collections::HashMap::new();
+        seen_freq.insert(10, 10); // repeated 10 times -> -1.0 presence - 2.0 freq, plus /1.2 rep
+        let params_fp = SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 4,
+            min_p: 0.0,
+            presence_penalty: 1.0,
+            frequency_penalty: 0.2,
+            repetition_penalty: 1.2,
+            ..SamplingParams::default()
+        };
+        // Token 10: 10.0/1.2 - 1.0 - 2.0 = 5.333 < token 30 (8.0) < token 20 (9.0).
+        let dist_fp = build_target_dist(&cands, &params_fp, &seen_freq, None);
+        assert_eq!(dist_fp[0].0, 20);
+        assert_eq!(dist_fp[1].0, 30);
+        assert_eq!(dist_fp[2].0, 10);
+    }
+
+    #[test]
+    fn detect_verbatim_repeat_cycle_catches_loops_without_false_positives() {
+        // 1. 28-token line repeated 5 times (= 140 tokens) -> caught!
+        let line: Vec<u32> = (1000..1028).collect();
+        let mut looped = vec![1, 2, 3, 4, 5];
+        for _ in 0..5 {
+            looped.extend_from_slice(&line);
+        }
+        let cyc = detect_verbatim_repeat_cycle(&looped).expect("5x 28-tok loop must trigger");
+        assert_eq!(cyc.period, 28);
+        assert_eq!(cyc.repeats, 5);
+        assert_eq!(cyc.next_cycle_tok, 1000);
+
+        // 2. Same line repeated only 4 times -> NOT triggered (stays below 5 repeats).
+        let mut four_reps = vec![1, 2, 3];
+        for _ in 0..4 {
+            four_reps.extend_from_slice(&line);
+        }
+        assert_eq!(detect_verbatim_repeat_cycle(&four_reps), None);
+
+        // 3. Numbered list ("row 1", "row 2", ..., "row 20") -> NOT triggered (changing counter).
+        let mut numbered = Vec::new();
+        for i in 1u32..=20 {
+            numbered.extend_from_slice(&[500, 501, 502, 503, 504, 505, 506, 507, 508, 509, i]);
+        }
+        assert_eq!(detect_verbatim_repeat_cycle(&numbered), None);
+
+        // 4. Single-token spam (96 identical tokens) -> caught!
+        let spam = vec![42u32; 96];
+        let cyc1 = detect_verbatim_repeat_cycle(&spam).expect("96x single-token spam must trigger");
+        assert_eq!(cyc1.period, 1);
+        assert_eq!(cyc1.repeats, 96);
+        assert_eq!(cyc1.next_cycle_tok, 42);
     }
 
     fn ckpt_at(tokens: Vec<u32>) -> PrefixCheckpoint {
@@ -11170,16 +11418,13 @@ mod tests {
         let close = Some(151668u32);
         let greedy_params = SamplingParams {
             temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            min_p: 0.0,
-            presence_penalty: 0.0,
             thinking_token_budget: 2,
-            max_tokens: 0,
             seed: 1,
+            ..SamplingParams::default()
         };
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::new();
         let mut rng = 7u64;
+        let mut loop_breaks = 0u32;
         let mut cands_buf = Vec::new();
         let mut dist_buf = Vec::new();
         let mut emitted = Vec::new();
@@ -11196,7 +11441,7 @@ mod tests {
             out[base + 2] = (t0 + 99, 5.0);
             out[base + 3] = (t0 + 4, 5.0);
             let block = [t0, t0 + 1, t0 + 2, t0 + 3];
-            let (k_acc, n_commit) = verify_sequence_block(
+            let (k_acc, n_commit, force_stop) = verify_sequence_block(
                 &block,
                 &out,
                 base,
@@ -11210,12 +11455,15 @@ mod tests {
                 false,
                 0,
                 16,
+                None,
+                &mut loop_breaks,
                 |_, _| {},
                 |_| None,
                 &mut cands_buf,
                 &mut dist_buf,
                 &mut emitted,
             );
+            assert!(!force_stop);
             assert_eq!(k_acc, 2, "bi={bi}");
             assert_eq!(n_commit, 3, "bi={bi}");
             assert_eq!(emitted, vec![t0 + 1, t0 + 2, t0 + 99], "bi={bi}");
@@ -11227,7 +11475,7 @@ mod tests {
         // Row 1 MUST force `close` (151668); draft[1] = 302 != close -> stops at k=1, n_commit=2!
         let row_base = 2 * block_len;
         let block = [300u32, 301, 302, 303];
-        let (k_acc, n_commit) = verify_sequence_block(
+        let (k_acc, n_commit, force_stop) = verify_sequence_block(
             &block,
             &out,
             row_base,
@@ -11241,12 +11489,15 @@ mod tests {
             true,
             1,
             16,
+            None,
+            &mut loop_breaks,
             |_, _| {},
             |_| None,
             &mut cands_buf,
             &mut dist_buf,
             &mut emitted,
         );
+        assert!(!force_stop);
         assert_eq!(k_acc, 1);
         assert_eq!(n_commit, 2);
         assert_eq!(emitted, vec![301, 151668]);
@@ -11260,11 +11511,9 @@ mod tests {
             temperature: 0.7,
             top_p: 0.95,
             top_k: 64,
-            min_p: 0.0,
-            presence_penalty: 0.0,
             thinking_token_budget: 100,
-            max_tokens: 0,
             seed: 123,
+            ..SamplingParams::default()
         };
         let block_len = 4usize;
         let row_base = 3 * block_len; // bi = 3
@@ -11274,13 +11523,14 @@ mod tests {
         // smooth exit ramp boosts `close` (151668) massively above logit 12.0 so drafting `close`
         // is accepted with near-1.0 probability and row_base offset is passed to `fill_topk`.
         let block = [50u32, 151668, 20, 21];
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::new();
         let mut rng = 999u64;
+        let mut loop_breaks = 0u32;
         let mut cands_buf = Vec::new();
         let mut dist_buf = Vec::new();
         let mut emitted = Vec::new();
         let mut queried_rows = Vec::new();
-        let (k_acc, n_commit) = verify_sequence_block(
+        let (k_acc, n_commit, force_stop) = verify_sequence_block(
             &block,
             &out,
             row_base,
@@ -11294,6 +11544,8 @@ mod tests {
             true,
             99,
             16,
+            None,
+            &mut loop_breaks,
             |row, buf| {
                 queried_rows.push(row);
                 buf.clear();
@@ -11310,6 +11562,7 @@ mod tests {
             &mut dist_buf,
             &mut emitted,
         );
+        assert!(!force_stop);
         assert_eq!(queried_rows, vec![row_base, row_base + 1]);
         assert_eq!(k_acc, 1, "ramped </think> draft accepted at bi=3");
         assert_eq!(n_commit, 2);
@@ -11399,16 +11652,13 @@ mod tests {
         let close = Some(151668u32);
         let greedy_params = SamplingParams {
             temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            min_p: 0.0,
-            presence_penalty: 0.0,
             thinking_token_budget: 100,
-            max_tokens: 0,
             seed: 1,
+            ..SamplingParams::default()
         };
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::new();
         let mut rng = 1u64;
+        let mut loop_breaks = 0u32;
         let mut cands_buf = Vec::new();
         let mut dist_buf = Vec::new();
         let mut emitted = Vec::new();
@@ -11417,7 +11667,7 @@ mod tests {
         // At think_tokens = 99/100 on a boundary ("done.\n"), greedy exit bias boosts `close` > 12.0!
         let out = vec![(10u32, 12.0f32), (20, 11.0)];
         let block = [50u32, 151668];
-        let (k_acc, n_commit) = verify_sequence_block(
+        let (k_acc, n_commit, force_stop) = verify_sequence_block(
             &block,
             &out,
             0,
@@ -11431,6 +11681,8 @@ mod tests {
             true,
             99,
             16,
+            None,
+            &mut loop_breaks,
             |row, buf| {
                 buf.clear();
                 if row == 0 {
@@ -11445,9 +11697,130 @@ mod tests {
             &mut dist_buf,
             &mut emitted,
         );
+        assert!(!force_stop);
         assert_eq!(k_acc, 1);
         assert_eq!(n_commit, 2);
         assert_eq!(emitted, vec![151668, 20]);
+    }
+
+    #[test]
+    fn verify_sequence_block_breaks_verbatim_cycles_in_think_and_content() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+        let params = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 20,
+            presence_penalty: 1.2,
+            frequency_penalty: 0.15,
+            seed: 9,
+            ..SamplingParams::default()
+        };
+        let mut seen = std::collections::HashMap::new();
+        let mut rng = 77u64;
+        let mut loop_breaks = 0u32;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+        let out = vec![(1000u32, 18.0f32), (1001, 18.0)];
+        let block = [1027u32, 1000];
+        let cyc = VerbatimRepeatCycle {
+            period: 28,
+            repeats: 5,
+            next_cycle_tok: 1000,
+        };
+
+        // 1. Inside `<think>`: immediately forces `</think>` to exit reasoning cleanly.
+        let (k1, nc1, stop1) = verify_sequence_block(
+            &block,
+            &out,
+            0,
+            true,
+            &params,
+            true,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            200,
+            1024,
+            Some(cyc),
+            &mut loop_breaks,
+            |_, _| {},
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(!stop1);
+        assert_eq!(k1, 0);
+        assert_eq!(nc1, 1);
+        assert_eq!(emitted, vec![151668]);
+        assert_eq!(loop_breaks, 1);
+
+        // 2. Outside `<think>` (first content intervention): bans `next_cycle_tok` (1000) -> picks 2000.
+        loop_breaks = 0;
+        let (k2, nc2, stop2) = verify_sequence_block(
+            &block,
+            &out,
+            0,
+            true,
+            &params,
+            true,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            false,
+            200,
+            1024,
+            Some(cyc),
+            &mut loop_breaks,
+            |_, buf| {
+                buf.clear();
+                buf.push((1000, 18.0));
+                buf.push((2000, 4.0));
+            },
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(!stop2);
+        assert_eq!(k2, 0);
+        assert_eq!(nc2, 1);
+        assert_eq!(emitted, vec![2000]);
+        assert_eq!(loop_breaks, 1);
+
+        // 3. Persistent loop (`loop_breaks >= 2`): hard-stops cleanly with empty emission.
+        loop_breaks = 2;
+        let (k3, nc3, stop3) = verify_sequence_block(
+            &block,
+            &out,
+            0,
+            true,
+            &params,
+            true,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            false,
+            200,
+            1024,
+            Some(cyc),
+            &mut loop_breaks,
+            |_, _| {},
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(stop3);
+        assert_eq!(k3, 0);
+        assert_eq!(nc3, 1);
+        assert!(emitted.is_empty());
     }
 
     #[test]
