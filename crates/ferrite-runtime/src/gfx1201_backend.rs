@@ -16823,16 +16823,81 @@ impl Gfx1201LiveBackend {
         Ok((loss_first, loss_last, steps_run))
     }
 
+    /// Reconstruct `(h_unit, learned_delta)` replay pairs directly from the
+    /// persisted `A_fp8` and `B_fp8` matrices loaded at startup, so subsequent
+    /// adaptations after a service restart retain all previously saved facts
+    /// without needing any external sidecar file.
+    pub fn export_live_ttt_replay_pairs(&self) -> Vec<(Vec<f32>, Vec<f32>)> {
+        let Some(st) = self.live_ttt.as_ref() else {
+            return Vec::new();
+        };
+        if !st.active_delta || st.active_rows == 0 {
+            return Vec::new();
+        }
+        let n = st.active_rows.min(st.rank);
+        let hidden = st.hidden;
+        let gated_mode = st.tau.is_finite() && st.tau > 0.0 && st.tau < 0.99;
+        let tau_hi = (st.tau + 0.06).min(0.99);
+        let inv_span = if gated_mode {
+            1.0 / (tau_hi - st.tau).max(1e-4)
+        } else {
+            1.0
+        };
+        let mut keys: Vec<Vec<f32>> = Vec::with_capacity(n);
+        for r in 0..n {
+            let row = &st.a_fp8[r * hidden..(r + 1) * hidden];
+            let mut k: Vec<f32> = row.iter().map(|&b| e4m3_to_f32(b) * st.a_scale).collect();
+            let norm = k.iter().map(|&v| v * v).sum::<f32>().sqrt();
+            if norm > 1e-6 {
+                for v in &mut k {
+                    *v /= norm;
+                }
+            }
+            keys.push(k);
+        }
+        let out_gain = st.scaling * st.b_scale;
+        let mut pairs = Vec::with_capacity(n);
+        for k_i in &keys {
+            let mut down = vec![0.0f32; n];
+            for (r, k_r) in keys.iter().enumerate() {
+                let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                down[r] = if gated_mode {
+                    if sim <= st.tau {
+                        0.0
+                    } else if sim >= tau_hi {
+                        1.0
+                    } else {
+                        (sim - st.tau) * inv_span
+                    }
+                } else {
+                    sim
+                };
+            }
+            let mut delta = vec![0.0f32; hidden];
+            for o in 0..hidden {
+                let brow = &st.b_fp8[o * st.rank..o * st.rank + n];
+                let mut acc = 0.0f32;
+                for r in 0..n {
+                    acc += e4m3_to_f32(brow[r]) * down[r];
+                }
+                delta[o] = out_gain * acc;
+            }
+            pairs.push((k_i.clone(), delta));
+        }
+        pairs
+    }
+
     /// Reset the live Pre-LM-Head FP8 Micro-TTT adapter back to initial `A`,
     /// zero `B`, and `desc[14] = 0` (bit-exact base model restoration, zero AQL
-    /// tape recompilations).
+    /// tape recompilations), and remove any persisted safetensors file so old
+    /// weights do not reload on the next service restart.
     pub fn reset_live_ttt_fp8(&mut self) -> Result<LiveTttFp8Status, EngineError> {
         let side_base = self.lora_side_base();
         if self.live_ttt.is_none() || side_base == 0 {
             return Err(EngineError::Backend("live_ttt not initialized".into()));
         }
         self.wait_aql_inflight().map_err(|e| EngineError::Backend(e.to_string()))?;
-        let (a_bytes, b_bytes, desc_words) = {
+        let (a_bytes, b_bytes, desc_words, saved_path) = {
             let st = self.live_ttt.as_mut().unwrap();
             st.a_fp8.fill(0);
             st.b_fp8.fill(0);
@@ -16841,8 +16906,18 @@ impl Gfx1201LiveBackend {
             st.desc_words[14] = 0;
             st.last_loss_before = None;
             st.last_loss_after = None;
-            (st.a_fp8.clone(), st.b_fp8.clone(), st.desc_words)
+            (
+                st.a_fp8.clone(),
+                st.b_fp8.clone(),
+                st.desc_words,
+                st.save_path.clone(),
+            )
         };
+        if let Some(p) = saved_path
+            && p.is_file()
+        {
+            let _ = std::fs::remove_file(&p);
+        }
         self.rt.memcpy_htod_async(
             (side_base + LIVE_TTT_A_OFF as u64) as *mut std::ffi::c_void,
             a_bytes.as_ptr().cast(),

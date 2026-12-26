@@ -2564,6 +2564,13 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         }
     }
     let (lm_head_codes, lm_head_scales) = resolve_lm_head_planes(rad);
+    let initial_ttt_replay = backend.export_live_ttt_replay_pairs();
+    if !initial_ttt_replay.is_empty() {
+        eprintln!(
+            "ferrited serve: restored {} persisted FP8 Micro-TTT replay slots from disk",
+            initial_ttt_replay.len()
+        );
+    }
 
     Ok(ServeState {
         backend,
@@ -2613,7 +2620,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         ple_keeper,
         lm_head_codes,
         lm_head_scales,
-        ttt_replay: Vec::new(),
+        ttt_replay: initial_ttt_replay,
         _sbufs: sbufs,
         _bbuf: bbuf,
         _token_embd_pin: token_embd_pin,
