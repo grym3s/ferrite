@@ -57,6 +57,8 @@ pub enum FrameKind {
     /// Prefix-cache metadata sent once before the first token:
     /// single LE `u32` `cached_tokens` count.
     PrefillMeta = 11,
+    /// Live FP8 Micro-TTT control request & reply (`TttRequest` / `TttReply`).
+    TttControl = 12,
 }
 
 impl FrameKind {
@@ -72,6 +74,7 @@ impl FrameKind {
             8 => Ok(FrameKind::SubmitWithParams),
             10 => Ok(FrameKind::TokenBatch),
             11 => Ok(FrameKind::PrefillMeta),
+            12 => Ok(FrameKind::TttControl),
             _ => Err(ProtocolError::BadKind(v)),
         }
     }
@@ -590,5 +593,357 @@ mod tests {
         let (hdr, payload) = read_frame(&mut buf.as_slice()).unwrap();
         assert_eq!(hdr.kind().unwrap(), FrameKind::PrefillMeta);
         assert_eq!(decode_prefill_meta(&payload).unwrap(), 42);
+    }
+
+    #[test]
+    fn ttt_request_and_reply_roundtrip() {
+        let req = TttRequest {
+            action: TTT_ACTION_ADAPT,
+            flags: TTT_FLAG_USE_SR | TTT_FLAG_USE_REPLAY | TTT_FLAG_SAVE_AFTER,
+            epochs: 40,
+            lr: 0.08,
+            margin: 10.0,
+            prompt_ids: vec![10, 20, 30],
+            target_ids: vec![40, 50],
+            path: "heretic-live.safetensors".to_string(),
+        };
+        let enc = req.encode();
+        assert_eq!(TttRequest::decode(&enc).unwrap(), req);
+
+        let mut buf = Vec::new();
+        write_frame(&mut buf, FrameKind::TttControl, 77, &enc).unwrap();
+        let (hdr, payload) = read_frame(&mut buf.as_slice()).unwrap();
+        assert_eq!(hdr.kind().unwrap(), FrameKind::TttControl);
+        assert_eq!(hdr.seq_id, 77);
+        assert_eq!(TttRequest::decode(&payload).unwrap(), req);
+
+        let rep = TttReply {
+            ok: true,
+            enabled: true,
+            active: true,
+            aql_resident: true,
+            http_status: 200,
+            rank: 16,
+            hidden: 2048,
+            vram_bytes: 65_600,
+            scaling: 1.0,
+            a_scale: 0.001,
+            b_scale: 0.002,
+            total_steps: 80,
+            total_adaptations: 2,
+            steps_run: 40,
+            replay_count: 3,
+            loss_before: 0.05,
+            loss_after: 0.0001,
+            elapsed_ms: 14.5,
+            matched_before: 0,
+            matched_after: 2,
+            target_tokens: 2,
+            target_logit_before: 1.5,
+            target_logit_after: 18.2,
+            top1_logit_before: 14.1,
+            top1_logit_after: 18.2,
+            top1_before_id: 99,
+            top1_after_id: 40,
+            target_first_id: 40,
+            save_path: "live.safetensors".to_string(),
+            error: String::new(),
+        };
+        assert_eq!(TttReply::decode(&rep.encode()).unwrap(), rep);
+    }
+}
+
+/// `TttRequest::action` codes for `FrameKind::TttControl`.
+pub const TTT_ACTION_STATUS: u8 = 0;
+pub const TTT_ACTION_ADAPT: u8 = 1;
+pub const TTT_ACTION_RESET: u8 = 2;
+pub const TTT_ACTION_SAVE: u8 = 3;
+
+/// `TttRequest::flags` bitmask.
+pub const TTT_FLAG_SAVE_AFTER: u8 = 1 << 0;
+pub const TTT_FLAG_USE_SR: u8 = 1 << 1;
+pub const TTT_FLAG_USE_REPLAY: u8 = 1 << 2;
+
+/// Pure-binary control request for live RDNA 4 stochastic FP8 Micro-TTT.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TttRequest {
+    pub action: u8,
+    pub flags: u8,
+    pub epochs: u16,
+    pub lr: f32,
+    pub margin: f32,
+    pub prompt_ids: Vec<u32>,
+    pub target_ids: Vec<u32>,
+    pub path: String,
+}
+
+impl Default for TttRequest {
+    fn default() -> Self {
+        Self {
+            action: TTT_ACTION_STATUS,
+            flags: TTT_FLAG_USE_SR | TTT_FLAG_USE_REPLAY,
+            epochs: 120,
+            lr: 0.08,
+            margin: 10.0,
+            prompt_ids: Vec::new(),
+            target_ids: Vec::new(),
+            path: String::new(),
+        }
+    }
+}
+
+impl TttRequest {
+    pub fn encode(&self) -> Vec<u8> {
+        let path_bytes = self.path.as_bytes();
+        let mut out = Vec::with_capacity(
+            24 + self.prompt_ids.len() * 4 + self.target_ids.len() * 4 + path_bytes.len(),
+        );
+        out.push(self.action);
+        out.push(self.flags);
+        out.extend_from_slice(&self.epochs.to_le_bytes());
+        out.extend_from_slice(&self.lr.to_le_bytes());
+        out.extend_from_slice(&self.margin.to_le_bytes());
+        out.extend_from_slice(&(self.prompt_ids.len() as u32).to_le_bytes());
+        for &t in &self.prompt_ids {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        out.extend_from_slice(&(self.target_ids.len() as u32).to_le_bytes());
+        for &t in &self.target_ids {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        out.extend_from_slice(&(path_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(path_bytes);
+        out
+    }
+
+    pub fn decode(p: &[u8]) -> Result<Self, ProtocolError> {
+        if p.len() < 16 {
+            return Err(ProtocolError::BadPayload("ttt_request"));
+        }
+        let action = p[0];
+        let flags = p[1];
+        let epochs = u16::from_le_bytes([p[2], p[3]]);
+        let lr = f32::from_le_bytes(p[4..8].try_into().unwrap());
+        let margin = f32::from_le_bytes(p[8..12].try_into().unwrap());
+        let mut cur = 12usize;
+        let read_u32 = |buf: &[u8], off: &mut usize| -> Result<u32, ProtocolError> {
+            if *off + 4 > buf.len() {
+                return Err(ProtocolError::BadPayload("ttt_request"));
+            }
+            let v = u32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap());
+            *off += 4;
+            Ok(v)
+        };
+        let plen = read_u32(p, &mut cur)? as usize;
+        if cur + plen.saturating_mul(4) > p.len() {
+            return Err(ProtocolError::BadPayload("ttt_request"));
+        }
+        let mut prompt_ids = Vec::with_capacity(plen);
+        for _ in 0..plen {
+            prompt_ids.push(read_u32(p, &mut cur)?);
+        }
+        let tlen = read_u32(p, &mut cur)? as usize;
+        if cur + tlen.saturating_mul(4) > p.len() {
+            return Err(ProtocolError::BadPayload("ttt_request"));
+        }
+        let mut target_ids = Vec::with_capacity(tlen);
+        for _ in 0..tlen {
+            target_ids.push(read_u32(p, &mut cur)?);
+        }
+        let path_len = read_u32(p, &mut cur)? as usize;
+        if cur + path_len != p.len() {
+            return Err(ProtocolError::BadPayload("ttt_request"));
+        }
+        let path = std::str::from_utf8(&p[cur..cur + path_len])
+            .map_err(|_| ProtocolError::BadPayload("ttt_request"))?
+            .to_string();
+        Ok(Self {
+            action,
+            flags,
+            epochs,
+            lr,
+            margin,
+            prompt_ids,
+            target_ids,
+            path,
+        })
+    }
+}
+
+/// Pure-binary control reply for live RDNA 4 stochastic FP8 Micro-TTT.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct TttReply {
+    pub ok: bool,
+    pub enabled: bool,
+    pub active: bool,
+    pub aql_resident: bool,
+    pub http_status: u16,
+    pub rank: u16,
+    pub hidden: u32,
+    pub vram_bytes: u32,
+    pub scaling: f32,
+    pub a_scale: f32,
+    pub b_scale: f32,
+    pub total_steps: u64,
+    pub total_adaptations: u64,
+    pub steps_run: u32,
+    pub replay_count: u32,
+    pub loss_before: f32,
+    pub loss_after: f32,
+    pub elapsed_ms: f32,
+    pub matched_before: u32,
+    pub matched_after: u32,
+    pub target_tokens: u32,
+    pub target_logit_before: f32,
+    pub target_logit_after: f32,
+    pub top1_logit_before: f32,
+    pub top1_logit_after: f32,
+    pub top1_before_id: u32,
+    pub top1_after_id: u32,
+    pub target_first_id: u32,
+    pub save_path: String,
+    pub error: String,
+}
+
+impl TttReply {
+    pub fn error(http_status: u16, msg: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            http_status,
+            error: msg.into(),
+            ..Self::default()
+        }
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let sp = self.save_path.as_bytes();
+        let er = self.error.as_bytes();
+        let mut out = Vec::with_capacity(116 + sp.len() + er.len());
+        out.push(u8::from(self.ok));
+        out.push(u8::from(self.enabled));
+        out.push(u8::from(self.active));
+        out.push(u8::from(self.aql_resident));
+        out.extend_from_slice(&self.http_status.to_le_bytes());
+        out.extend_from_slice(&self.rank.to_le_bytes());
+        out.extend_from_slice(&self.hidden.to_le_bytes());
+        out.extend_from_slice(&self.vram_bytes.to_le_bytes());
+        out.extend_from_slice(&self.scaling.to_le_bytes());
+        out.extend_from_slice(&self.a_scale.to_le_bytes());
+        out.extend_from_slice(&self.b_scale.to_le_bytes());
+        out.extend_from_slice(&self.total_steps.to_le_bytes());
+        out.extend_from_slice(&self.total_adaptations.to_le_bytes());
+        out.extend_from_slice(&self.steps_run.to_le_bytes());
+        out.extend_from_slice(&self.replay_count.to_le_bytes());
+        out.extend_from_slice(&self.loss_before.to_le_bytes());
+        out.extend_from_slice(&self.loss_after.to_le_bytes());
+        out.extend_from_slice(&self.elapsed_ms.to_le_bytes());
+        out.extend_from_slice(&self.matched_before.to_le_bytes());
+        out.extend_from_slice(&self.matched_after.to_le_bytes());
+        out.extend_from_slice(&self.target_tokens.to_le_bytes());
+        out.extend_from_slice(&self.target_logit_before.to_le_bytes());
+        out.extend_from_slice(&self.target_logit_after.to_le_bytes());
+        out.extend_from_slice(&self.top1_logit_before.to_le_bytes());
+        out.extend_from_slice(&self.top1_logit_after.to_le_bytes());
+        out.extend_from_slice(&self.top1_before_id.to_le_bytes());
+        out.extend_from_slice(&self.top1_after_id.to_le_bytes());
+        out.extend_from_slice(&self.target_first_id.to_le_bytes());
+        out.extend_from_slice(&(sp.len() as u32).to_le_bytes());
+        out.extend_from_slice(sp);
+        out.extend_from_slice(&(er.len() as u32).to_le_bytes());
+        out.extend_from_slice(er);
+        out
+    }
+
+    pub fn decode(p: &[u8]) -> Result<Self, ProtocolError> {
+        if p.len() < 112 {
+            return Err(ProtocolError::BadPayload("ttt_reply"));
+        }
+        let ok = p[0] != 0;
+        let enabled = p[1] != 0;
+        let active = p[2] != 0;
+        let aql_resident = p[3] != 0;
+        let http_status = u16::from_le_bytes([p[4], p[5]]);
+        let rank = u16::from_le_bytes([p[6], p[7]]);
+        let mut cur = 8usize;
+        let r32 = |buf: &[u8], off: &mut usize| -> u32 {
+            let v = u32::from_le_bytes(buf[*off..*off + 4].try_into().unwrap());
+            *off += 4;
+            v
+        };
+        let r64 = |buf: &[u8], off: &mut usize| -> u64 {
+            let v = u64::from_le_bytes(buf[*off..*off + 8].try_into().unwrap());
+            *off += 8;
+            v
+        };
+        let rf32 = |buf: &[u8], off: &mut usize| -> f32 { f32::from_bits(r32(buf, off)) };
+        let hidden = r32(p, &mut cur);
+        let vram_bytes = r32(p, &mut cur);
+        let scaling = rf32(p, &mut cur);
+        let a_scale = rf32(p, &mut cur);
+        let b_scale = rf32(p, &mut cur);
+        let total_steps = r64(p, &mut cur);
+        let total_adaptations = r64(p, &mut cur);
+        let steps_run = r32(p, &mut cur);
+        let replay_count = r32(p, &mut cur);
+        let loss_before = rf32(p, &mut cur);
+        let loss_after = rf32(p, &mut cur);
+        let elapsed_ms = rf32(p, &mut cur);
+        let matched_before = r32(p, &mut cur);
+        let matched_after = r32(p, &mut cur);
+        let target_tokens = r32(p, &mut cur);
+        let target_logit_before = rf32(p, &mut cur);
+        let target_logit_after = rf32(p, &mut cur);
+        let top1_logit_before = rf32(p, &mut cur);
+        let top1_logit_after = rf32(p, &mut cur);
+        let top1_before_id = r32(p, &mut cur);
+        let top1_after_id = r32(p, &mut cur);
+        let target_first_id = r32(p, &mut cur);
+        let sp_len = r32(p, &mut cur) as usize;
+        if cur + sp_len + 4 > p.len() {
+            return Err(ProtocolError::BadPayload("ttt_reply"));
+        }
+        let save_path = std::str::from_utf8(&p[cur..cur + sp_len])
+            .map_err(|_| ProtocolError::BadPayload("ttt_reply"))?
+            .to_string();
+        cur += sp_len;
+        let er_len = r32(p, &mut cur) as usize;
+        if cur + er_len != p.len() {
+            return Err(ProtocolError::BadPayload("ttt_reply"));
+        }
+        let error = std::str::from_utf8(&p[cur..cur + er_len])
+            .map_err(|_| ProtocolError::BadPayload("ttt_reply"))?
+            .to_string();
+        Ok(Self {
+            ok,
+            enabled,
+            active,
+            aql_resident,
+            http_status,
+            rank,
+            hidden,
+            vram_bytes,
+            scaling,
+            a_scale,
+            b_scale,
+            total_steps,
+            total_adaptations,
+            steps_run,
+            replay_count,
+            loss_before,
+            loss_after,
+            elapsed_ms,
+            matched_before,
+            matched_after,
+            target_tokens,
+            target_logit_before,
+            target_logit_after,
+            top1_logit_before,
+            top1_logit_after,
+            top1_before_id,
+            top1_after_id,
+            target_first_id,
+            save_path,
+            error,
+        })
     }
 }

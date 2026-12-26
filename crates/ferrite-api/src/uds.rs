@@ -43,6 +43,10 @@ pub type BatchGeneratorWithParams =
 /// report explicit `FinishInfo` status + detail.
 pub type ReplyGenerator = Arc<dyn Fn(&[u32], SamplingParams, &ReplySender) + Send + Sync>;
 
+/// Control-plane JSON handler for `FrameKind::TttControl` (live FP8 Micro-TTT
+/// status, online adaptation, reset, and adapter persistence).
+pub type TttHandler = Arc<dyn Fn(&[u8]) -> Vec<u8> + Send + Sync>;
+
 fn default_generator(prompt: &[u32], sink: &mut dyn FnMut(u32) -> bool) {
     for &t in prompt.iter().rev() {
         if !sink(t) {
@@ -101,6 +105,16 @@ impl FerriteIpcServer {
         path: impl AsRef<Path>,
         generator: ReplyGenerator,
     ) -> io::Result<Self> {
+        Self::with_reply_and_ttt_handler(path, generator, None)
+    }
+
+    /// Bind with a caller-supplied [`ReplyGenerator`] and an optional [`TttHandler`]
+    /// for live FP8 Micro-TTT control frames (`FrameKind::TttControl`).
+    pub fn with_reply_and_ttt_handler(
+        path: impl AsRef<Path>,
+        generator: ReplyGenerator,
+        ttt_handler: Option<TttHandler>,
+    ) -> io::Result<Self> {
         let path = path.as_ref().to_path_buf();
         // A stale socket file from a dead daemon would block bind().
         let _ = std::fs::remove_file(&path);
@@ -117,8 +131,11 @@ impl FerriteIpcServer {
                 match stream {
                     Ok(stream) => {
                         let generator_fn = generator.clone();
+                        let ttt_fn = ttt_handler.clone();
                         let stats = accept_stats.clone();
-                        std::thread::spawn(move || handle_connection(stream, generator_fn, stats));
+                        std::thread::spawn(move || {
+                            handle_connection(stream, generator_fn, ttt_fn, stats)
+                        });
                     }
                     Err(e) => {
                         if !accept_running.load(Ordering::Relaxed) {
@@ -264,6 +281,7 @@ impl ReplySender {
 fn handle_connection(
     stream: UnixStream,
     generator: ReplyGenerator,
+    ttt_handler: Option<TttHandler>,
     stats: Arc<Mutex<EngineStats>>,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
@@ -351,6 +369,21 @@ fn handle_connection(
                     cancelled.lock().unwrap().remove(&seq);
                     let fin = encode_finish(status, sent, &detail);
                     let _ = send(&tx, FrameKind::Finish, seq, &fin);
+                });
+            }
+            FrameKind::TttControl => {
+                let handler = ttt_handler.clone();
+                let tx = tx.clone();
+                std::thread::spawn(move || {
+                    let reply = match handler {
+                        Some(f) => f(&payload),
+                        None => protocol::TttReply::error(
+                            503,
+                            "live micro-TTT control not enabled on this daemon",
+                        )
+                        .encode(),
+                    };
+                    let _ = send(&tx, FrameKind::TttControl, seq, &reply);
                 });
             }
             FrameKind::Pong | FrameKind::TokenDelta | FrameKind::TokenBatch
@@ -450,6 +483,19 @@ impl FerriteClient {
     /// Cancel the request identified by `seq` (the handle's `seq()`).
     pub fn cancel(&mut self, seq: u64) -> ProtoResult<()> {
         write_frame(&mut self.stream, FrameKind::Cancel, seq, &[])
+    }
+
+    /// Send a JSON live Micro-TTT control payload (`FrameKind::TttControl`) and
+    /// wait for the matching JSON reply frame.
+    pub fn ttt_control(&mut self, request_json: &[u8]) -> ProtoResult<Vec<u8>> {
+        let seq = self.next_seq();
+        write_frame(&mut self.stream, FrameKind::TttControl, seq, request_json)?;
+        loop {
+            let (header, payload) = read_frame(&mut self.stream)?;
+            if header.kind()? == FrameKind::TttControl && header.seq_id == seq {
+                return Ok(payload);
+            }
+        }
     }
 }
 
@@ -694,6 +740,63 @@ mod tests {
                 detail: String::new(),
             })
         );
+
+        server.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ttt_control_roundtrips_over_uds() {
+        use crate::protocol::{TTT_ACTION_ADAPT, TttReply, TttRequest};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-uds-ttt-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("ferrited.sock");
+
+        let gen_fn: ReplyGenerator = Arc::new(|_prompt, _params, reply| {
+            let _ = reply.send(1);
+        });
+        let ttt_fn: TttHandler = Arc::new(|payload| {
+            let req = TttRequest::decode(payload).unwrap();
+            assert_eq!(req.action, TTT_ACTION_ADAPT);
+            assert_eq!(req.prompt_ids, vec![10, 20]);
+            assert_eq!(req.target_ids, vec![30]);
+            TttReply {
+                ok: true,
+                enabled: true,
+                active: true,
+                aql_resident: true,
+                http_status: 200,
+                rank: 16,
+                hidden: 2048,
+                steps_run: 25,
+                matched_after: 1,
+                target_tokens: 1,
+                ..TttReply::default()
+            }
+            .encode()
+        });
+        let server = FerriteIpcServer::with_reply_and_ttt_handler(&sock, gen_fn, Some(ttt_fn)).unwrap();
+        let mut client = FerriteClient::connect(server.path()).unwrap();
+        let req = TttRequest {
+            action: TTT_ACTION_ADAPT,
+            prompt_ids: vec![10, 20],
+            target_ids: vec![30],
+            ..TttRequest::default()
+        };
+        let raw_rep = client.ttt_control(&req.encode()).unwrap();
+        let rep = TttReply::decode(&raw_rep).unwrap();
+        assert!(rep.ok && rep.enabled && rep.active && rep.aql_resident);
+        assert_eq!(rep.rank, 16);
+        assert_eq!(rep.steps_run, 25);
+        assert_eq!(rep.matched_after, 1);
 
         server.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&dir);

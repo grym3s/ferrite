@@ -16,6 +16,9 @@ pub const LORA_FP8_SIDE_BRANCH_KERNEL: &str = "ferrite_lora_fp8_side_branch_v1";
 /// Live in-place RDNA 4 stochastic FP8 Micro-TTT update kernel.
 pub const LORA_FP8_TTT_UPDATE_KERNEL: &str = "ferrite_lora_fp8_ttt_update_v1";
 
+/// AQL-resident pre-LM-head FP8 LoRA kernel (mutates `norm_i8`/`norm_scales` in place).
+pub const LORA_FP8_PRE_LM_HEAD_KERNEL: &str = "ferrite_lora_fp8_pre_lm_head_v1";
+
 /// Maximum finite magnitude representable in OCP E4M3FN (`0x7E` = 448.0).
 pub const FP8_E4M3_MAX: f32 = 448.0;
 
@@ -29,6 +32,24 @@ pub fn lora_fp8_enabled_from_env() -> bool {
     std::env::var("FERRITE_LORA_FP8")
         .map(|v| v == "1")
         .unwrap_or(false)
+}
+
+/// Returns `true` when live AQL-resident pre-LM-head Micro-TTT is enabled via
+/// `FERRITE_LORA_LIVE_TTT=1` (requires `FERRITE_ENABLE_LORA=1` + `FERRITE_LORA_FP8=1`).
+pub fn lora_live_ttt_enabled_from_env() -> bool {
+    std::env::var("FERRITE_LORA_LIVE_TTT")
+        .map(|v| v == "1")
+        .unwrap_or(false)
+}
+
+/// Optional persistence path for the live FP8 Micro-TTT adapter
+/// (`FERRITE_LORA_LIVE_PATH`).
+pub fn lora_live_ttt_path_from_env() -> Option<std::path::PathBuf> {
+    std::env::var("FERRITE_LORA_LIVE_PATH")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
 }
 
 /// Resolve the FP8 quantization headroom factor from `FERRITE_LORA_TTT_HEADROOM`

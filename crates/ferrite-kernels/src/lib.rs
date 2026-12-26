@@ -644,6 +644,7 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_lora_side_branch_v1",
             "ferrite_lora_fp8_side_branch_v1",
             "ferrite_lora_fp8_ttt_update_v1",
+            "ferrite_lora_fp8_pre_lm_head_v1",
         ],
     },
     // Module #2: Direct-HIP RDNA 4 hardware BVH8 sparse attention block indexer

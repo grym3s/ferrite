@@ -2391,6 +2391,8 @@ fn handle_connection(
             };
             respond(&mut sock, 200, "OK", "text/plain; version=0.0.4", body.as_bytes())
         }
+        ("GET", "/v1/ferrite/ttt") => handle_ttt_control(&mut sock, &req, ipc_path, mode, false),
+        ("POST", "/v1/ferrite/ttt") => handle_ttt_control(&mut sock, &req, ipc_path, mode, true),
         ("POST", "/v1/completions") | ("POST", "/v1/chat/completions") => {
             in_flight.fetch_add(1, Ordering::AcqRel);
             let _guard = InFlightGuard(in_flight);
@@ -2500,6 +2502,353 @@ fn resolve_max_tokens(body: &Value) -> Result<usize, String> {
     let parsed_comp = max_comp.map(|v| parse_max_tokens_field(v, "max_completion_tokens")).transpose()?;
     let parsed_tok = max_tok.map(|v| parse_max_tokens_field(v, "max_tokens")).transpose()?;
     Ok(parsed_comp.or(parsed_tok).unwrap_or(DEFAULT_MAX_TOKENS))
+}
+
+fn encode_ttt_text(text: &str, mode: &CompatTokenizer) -> Vec<u32> {
+    match mode {
+        CompatTokenizer::Rad { tok, .. } => tok.encode(text),
+        CompatTokenizer::ByteFallback => tokenize(text),
+    }
+}
+
+fn decode_ttt_single_token(id: u32, mode: &CompatTokenizer) -> String {
+    match mode {
+        CompatTokenizer::Rad { tok, .. } => tok
+            .token_text(id)
+            .map(str::to_string)
+            .unwrap_or_else(|| tok.decode(&[id])),
+        CompatTokenizer::ByteFallback => detokenize(id).to_string(),
+    }
+}
+
+/// Handle `GET /v1/ferrite/ttt` and `POST /v1/ferrite/ttt`, normalizing chat
+/// messages or prompt+target strings with the exact same Qwen4 ChatML template
+/// and tokenizer used by `/v1/chat/completions`, then forwarding a pure-binary
+/// `TttRequest` over UDS `FrameKind::TttControl` to `ferrited`.
+fn handle_ttt_control(
+    sock: &mut TcpStream,
+    req: &Request,
+    ipc_path: &Path,
+    mode: &CompatTokenizer,
+    is_post: bool,
+) -> io::Result<()> {
+    use ferrite_api::protocol::{
+        TTT_ACTION_ADAPT, TTT_ACTION_RESET, TTT_ACTION_SAVE, TTT_ACTION_STATUS,
+        TTT_FLAG_SAVE_AFTER, TTT_FLAG_USE_REPLAY, TTT_FLAG_USE_SR, TttReply, TttRequest,
+    };
+
+    let body = if is_post && !req.body.is_empty() {
+        match serde_json::from_slice::<Value>(&req.body) {
+            Ok(v) if v.is_object() => v,
+            _ => {
+                return json_response(
+                    sock,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": "invalid JSON object body"}),
+                );
+            }
+        }
+    } else {
+        json!({"action": "status"})
+    };
+
+    let obj = body.as_object().expect("JSON object");
+    let action_str = obj
+        .get("action")
+        .and_then(Value::as_str)
+        .unwrap_or_else(|| {
+            if !is_post {
+                "status"
+            } else if obj.contains_key("target") || obj.contains_key("target_ids") {
+                "adapt"
+            } else {
+                "status"
+            }
+        });
+    let action = match action_str {
+        "status" => TTT_ACTION_STATUS,
+        "adapt" => TTT_ACTION_ADAPT,
+        "reset" => TTT_ACTION_RESET,
+        "save" => TTT_ACTION_SAVE,
+        other => {
+            return json_response(
+                sock,
+                400,
+                "Bad Request",
+                &json!({"ok": false, "error": format!("unsupported action {other:?} (expected status, adapt, reset, save)")}),
+            );
+        }
+    };
+
+    let mut ttt_req = TttRequest {
+        action,
+        ..TttRequest::default()
+    };
+    let save_after = obj.get("save").and_then(Value::as_bool).unwrap_or(false);
+    let use_sr = obj.get("use_sr").and_then(Value::as_bool).unwrap_or(true);
+    let use_replay = obj.get("replay").and_then(Value::as_bool).unwrap_or(true);
+    ttt_req.flags = (if save_after { TTT_FLAG_SAVE_AFTER } else { 0 })
+        | (if use_sr { TTT_FLAG_USE_SR } else { 0 })
+        | (if use_replay { TTT_FLAG_USE_REPLAY } else { 0 });
+
+    if let Some(ep) = obj
+        .get("steps")
+        .or_else(|| obj.get("epochs"))
+        .and_then(Value::as_u64)
+    {
+        ttt_req.epochs = ep.clamp(1, 400) as u16;
+    }
+    if let Some(lr) = obj.get("lr").and_then(Value::as_f64)
+        && lr.is_finite()
+        && lr > 0.0
+    {
+        ttt_req.lr = (lr as f32).clamp(1e-5, 1.0);
+    }
+    if let Some(margin) = obj.get("margin").and_then(Value::as_f64)
+        && margin.is_finite()
+        && margin > 0.0
+    {
+        ttt_req.margin = (margin as f32).clamp(0.5, 40.0);
+    }
+    if let Some(p) = obj.get("path").and_then(Value::as_str) {
+        ttt_req.path = p.to_string();
+    }
+
+    if action == TTT_ACTION_ADAPT {
+        ttt_req.prompt_ids = if let Some(arr) = obj.get("prompt_ids").and_then(Value::as_array) {
+            let mut ids = Vec::with_capacity(arr.len());
+            for v in arr {
+                let Some(id) = v.as_u64() else {
+                    return json_response(
+                        sock,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": "prompt_ids must be unsigned integers"}),
+                    );
+                };
+                ids.push(id as u32);
+            }
+            ids
+        } else {
+            let prompt_text = if let Some(msgs) = obj.get("messages").and_then(Value::as_array) {
+                let tools = obj.get("tools").and_then(Value::as_array).map(Vec::as_slice);
+                let reasoning_effort = obj.get("reasoning_effort").and_then(Value::as_str);
+                let enable_thinking = obj
+                    .get("chat_template_kwargs")
+                    .and_then(|kw| kw.get("enable_thinking"))
+                    .and_then(Value::as_bool)
+                    .or_else(|| obj.get("enable_thinking").and_then(Value::as_bool));
+                let preserve_thinking = obj
+                    .get("chat_template_kwargs")
+                    .and_then(|kw| kw.get("preserve_thinking"))
+                    .and_then(Value::as_bool)
+                    .or_else(|| obj.get("preserve_thinking").and_then(Value::as_bool))
+                    .unwrap_or(true);
+                match mode {
+                    CompatTokenizer::Rad { .. } => format_qwen_chat_prompt_with_tools_opts(
+                        msgs.as_slice(),
+                        tools,
+                        reasoning_effort,
+                        enable_thinking,
+                        preserve_thinking,
+                    ),
+                    CompatTokenizer::ByteFallback => msgs
+                        .iter()
+                        .map(|m| message_content_text(m.get("content")))
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                }
+            } else if let Some(p) = obj.get("prompt").and_then(Value::as_str) {
+                let use_chat = obj.get("chat").and_then(Value::as_bool).unwrap_or(false);
+                if use_chat {
+                    let enable_thinking = obj
+                        .get("enable_thinking")
+                        .and_then(Value::as_bool)
+                        .or(Some(false));
+                    let single = vec![json!({"role": "user", "content": p})];
+                    match mode {
+                        CompatTokenizer::Rad { .. } => format_qwen_chat_prompt_with_tools_opts(
+                            &single,
+                            None,
+                            None,
+                            enable_thinking,
+                            true,
+                        ),
+                        CompatTokenizer::ByteFallback => p.to_string(),
+                    }
+                } else {
+                    p.to_string()
+                }
+            } else {
+                return json_response(
+                    sock,
+                    400,
+                    "Bad Request",
+                    &json!({"ok": false, "error": "adapt requires prompt, messages, or prompt_ids"}),
+                );
+            };
+            encode_ttt_text(&prompt_text, mode)
+        };
+        if ttt_req.prompt_ids.is_empty() {
+            return json_response(
+                sock,
+                400,
+                "Bad Request",
+                &json!({"ok": false, "error": "prompt tokenized to 0 tokens"}),
+            );
+        }
+
+        ttt_req.target_ids = if let Some(arr) = obj.get("target_ids").and_then(Value::as_array) {
+            let mut ids = Vec::with_capacity(arr.len());
+            for v in arr {
+                let Some(id) = v.as_u64() else {
+                    return json_response(
+                        sock,
+                        400,
+                        "Bad Request",
+                        &json!({"ok": false, "error": "target_ids must be unsigned integers"}),
+                    );
+                };
+                ids.push(id as u32);
+            }
+            ids
+        } else if let Some(target) = obj.get("target").and_then(Value::as_str) {
+            let mut tids = encode_ttt_text(target, mode);
+            if obj.get("append_eos").and_then(Value::as_bool).unwrap_or(false) {
+                tids.extend(encode_ttt_text("<|im_end|>", mode));
+            }
+            tids
+        } else {
+            return json_response(
+                sock,
+                400,
+                "Bad Request",
+                &json!({"ok": false, "error": "adapt requires target or target_ids"}),
+            );
+        };
+        if ttt_req.target_ids.is_empty() {
+            return json_response(
+                sock,
+                400,
+                "Bad Request",
+                &json!({"ok": false, "error": "target tokenized to 0 tokens"}),
+            );
+        }
+    }
+
+    let mut client = match FerriteClient::connect(ipc_path) {
+        Ok(c) => c,
+        Err(e) => {
+            return json_response(
+                sock,
+                503,
+                "Service Unavailable",
+                &json!({"ok": false, "error": format!("ferrited IPC unavailable: {e}")}),
+            );
+        }
+    };
+    let reply_bytes = match client.ttt_control(&ttt_req.encode()) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_response(
+                sock,
+                502,
+                "Bad Gateway",
+                &json!({"ok": false, "error": format!("ferrited ttt_control error: {e}")}),
+            );
+        }
+    };
+    let rep = match TttReply::decode(&reply_bytes) {
+        Ok(r) => r,
+        Err(e) => {
+            return json_response(
+                sock,
+                502,
+                "Bad Gateway",
+                &json!({"ok": false, "error": format!("malformed ttt reply from ferrited: {e}")}),
+            );
+        }
+    };
+
+    let status = if rep.http_status != 0 {
+        rep.http_status
+    } else if rep.ok {
+        200
+    } else {
+        400
+    };
+    let reason = match status {
+        200 => "OK",
+        400 => "Bad Request",
+        409 => "Conflict",
+        503 => "Service Unavailable",
+        _ => "Internal Server Error",
+    };
+
+    let loss_drop_pct = if rep.loss_before > 1e-12 && rep.loss_after.is_finite() {
+        Some(((rep.loss_before - rep.loss_after) / rep.loss_before * 100.0).clamp(-1000.0, 100.0))
+    } else {
+        None
+    };
+
+    let mut resp = json!({
+        "ok": rep.ok,
+        "action": action_str,
+        "enabled": rep.enabled,
+        "active": rep.active,
+        "aql_resident": rep.aql_resident,
+        "rank": rep.rank,
+        "hidden": rep.hidden,
+        "vram_bytes": rep.vram_bytes,
+        "scaling": rep.scaling,
+        "a_scale": rep.a_scale,
+        "b_scale": rep.b_scale,
+        "total_steps": rep.total_steps,
+        "total_adaptations": rep.total_adaptations,
+        "replay_count": rep.replay_count,
+        "save_path": if rep.save_path.is_empty() { Value::Null } else { Value::String(rep.save_path.clone()) },
+    });
+    let rmap = resp.as_object_mut().expect("JSON object");
+    if !rep.error.is_empty() {
+        rmap.insert("error".to_string(), Value::String(rep.error.clone()));
+    }
+    if action == TTT_ACTION_ADAPT && rep.ok {
+        rmap.insert("steps_run".to_string(), json!(rep.steps_run));
+        rmap.insert("loss_before".to_string(), json!(rep.loss_before));
+        rmap.insert("loss_after".to_string(), json!(rep.loss_after));
+        if let Some(drop_pct) = loss_drop_pct {
+            rmap.insert("loss_drop_pct".to_string(), json!(drop_pct));
+        }
+        rmap.insert("elapsed_ms".to_string(), json!(rep.elapsed_ms));
+        rmap.insert("target_tokens".to_string(), json!(rep.target_tokens));
+        rmap.insert("matched_before".to_string(), json!(rep.matched_before));
+        rmap.insert("matched_after".to_string(), json!(rep.matched_after));
+        rmap.insert("target_logit_before".to_string(), json!(rep.target_logit_before));
+        rmap.insert("target_logit_after".to_string(), json!(rep.target_logit_after));
+        rmap.insert(
+            "logit_gain".to_string(),
+            json!(rep.target_logit_after - rep.target_logit_before),
+        );
+        rmap.insert("top1_logit_before".to_string(), json!(rep.top1_logit_before));
+        rmap.insert("top1_logit_after".to_string(), json!(rep.top1_logit_after));
+        rmap.insert("top1_before_id".to_string(), json!(rep.top1_before_id));
+        rmap.insert("top1_after_id".to_string(), json!(rep.top1_after_id));
+        rmap.insert("target_first_id".to_string(), json!(rep.target_first_id));
+        rmap.insert(
+            "top1_before_text".to_string(),
+            json!(decode_ttt_single_token(rep.top1_before_id, mode)),
+        );
+        rmap.insert(
+            "top1_after_text".to_string(),
+            json!(decode_ttt_single_token(rep.top1_after_id, mode)),
+        );
+        rmap.insert(
+            "target_first_text".to_string(),
+            json!(decode_ttt_single_token(rep.target_first_id, mode)),
+        );
+    }
+    json_response(sock, status, reason, &resp)
 }
 
 /// Process a completion request and apply an optional finite grammar mask.
@@ -3390,5 +3739,100 @@ mod tests {
         assert!(resp.contains(": keepalive\n\n"), "expected SSE keepalive: {resp:?}");
         assert!(resp.contains(r#""content":"Z""#), "{resp}");
         assert!(resp.ends_with("data: [DONE]\n\n"), "{resp}");
+    }
+
+    #[test]
+    fn http_ttt_endpoint_roundtrips_status_and_adapt() {
+        use ferrite_api::protocol::{TTT_ACTION_ADAPT, TTT_ACTION_STATUS, TttReply, TttRequest};
+
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-http-ttt-test-{}-{}",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().subsec_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("ferrited.sock");
+
+        let gen_fn: ferrite_api::uds::ReplyGenerator = Arc::new(|_p, _params, r| {
+            let _ = r.send(b'A' as u32);
+        });
+        let ttt_fn: ferrite_api::uds::TttHandler = Arc::new(|payload| {
+            let req = TttRequest::decode(payload).unwrap();
+            let mut rep = TttReply {
+                ok: true,
+                enabled: true,
+                active: req.action == TTT_ACTION_ADAPT,
+                aql_resident: true,
+                http_status: 200,
+                rank: 16,
+                hidden: 2048,
+                vram_bytes: 65_600,
+                scaling: 1.0,
+                a_scale: 0.001,
+                b_scale: 0.002,
+                ..TttReply::default()
+            };
+            if req.action == TTT_ACTION_ADAPT {
+                rep.steps_run = 40;
+                rep.loss_before = 0.04;
+                rep.loss_after = 0.0002;
+                rep.target_tokens = req.target_ids.len() as u32;
+                rep.matched_before = 0;
+                rep.matched_after = req.target_ids.len() as u32;
+                rep.target_first_id = req.target_ids[0];
+                rep.top1_before_id = b'X' as u32;
+                rep.top1_after_id = req.target_ids[0];
+                rep.target_logit_before = 1.0;
+                rep.target_logit_after = 12.0;
+            } else {
+                assert_eq!(req.action, TTT_ACTION_STATUS);
+            }
+            rep.encode()
+        });
+        let ipc = ferrite_api::FerriteIpcServer::with_reply_and_ttt_handler(
+            &sock_path,
+            gen_fn,
+            Some(ttt_fn),
+        )
+        .unwrap();
+
+        let call_http = |method: &str, body: &[u8]| -> String {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let mode = CompatTokenizer::ByteFallback;
+            let ipc_p = sock_path.clone();
+            let method_s = method.to_string();
+            let body_v = body.to_vec();
+            let th = thread::spawn(move || {
+                let (mut sock, _) = listener.accept().unwrap();
+                let req = Request {
+                    method: method_s.clone(),
+                    path: "/v1/ferrite/ttt".into(),
+                    body: body_v,
+                };
+                handle_ttt_control(&mut sock, &req, &ipc_p, &mode, method_s == "POST")
+            });
+            let mut client = TcpStream::connect(addr).unwrap();
+            let mut resp = String::new();
+            client.read_to_string(&mut resp).unwrap();
+            th.join().unwrap().unwrap();
+            resp
+        };
+
+        let r_get = call_http("GET", b"");
+        assert!(r_get.starts_with("HTTP/1.1 200 OK"), "{r_get}");
+        assert!(r_get.contains(r#""aql_resident":true"#), "{r_get}");
+        assert!(r_get.contains(r#""rank":16"#), "{r_get}");
+
+        let r_post = call_http(
+            "POST",
+            br#"{"prompt":"codename?","target":"NOVA","steps":40}"#,
+        );
+        assert!(r_post.starts_with("HTTP/1.1 200 OK"), "{r_post}");
+        assert!(r_post.contains(r#""matched_after":4"#), "{r_post}");
+        assert!(r_post.contains(r#""top1_after_text":"N""#), "{r_post}");
+
+        ipc.shutdown().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

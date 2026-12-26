@@ -1093,6 +1093,16 @@ impl PrefixCheckpointCache {
         Some(len)
     }
 
+    /// Drop all cached prefix checkpoints (e.g. after live Micro-TTT weight
+    /// mutation or reset so cached `first_token` predictions never mask newly
+    /// learned weights). Cached unpinned pages in `kv_pool` remain freely
+    /// reclaimable by `ensure_writable_range`.
+    fn clear(&mut self) {
+        self.slots.clear();
+        self.active_kv_tokens.clear();
+        self.active_kv_prefix_hash = None;
+    }
+
     /// Read-only probe for the best shared-paged prefix hit (no MRU mutation):
     /// prefers the longest valid VRAM-resident prefix (`are_cached_pages_valid`),
     /// otherwise returns the longest Host-RAM-backed prefix (`qsa_kv.is_some()`).
@@ -1868,6 +1878,14 @@ struct ServeState {
     ple_warmed: Option<Arc<AtomicBool>>,
     /// Dormant self-healing page-cache keeper thread for `ple_ngram` + `token_embd`.
     ple_keeper: Option<PleKeeper>,
+    /// Zero-copy mmap slices for `output.weight` (`codes` [vocab, hidden] i8 and
+    /// `scale` [vocab, hidden/128] bf16) used by live FP8 Micro-TTT to compute
+    /// exact closed-form cross-entropy logit push vectors on host RAM.
+    lm_head_codes: Option<&'static [u8]>,
+    lm_head_scales: Option<&'static [u8]>,
+    /// Bounded experience replay buffer `(h_base[hidden], target_delta[hidden])`
+    /// preserving earlier live Micro-TTT adaptations across sequential updates.
+    ttt_replay: Vec<(Vec<f32>, Vec<f32>)>,
     /// Keeps the per-slot DFlash2 scratch VRAM allocations alive for the
     /// lifetime of `runners`.
     _sbufs: Vec<ferrite_hal::hip_ffi::VramBuffer>,
@@ -2002,8 +2020,10 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         serve_max_seqs()
     };
     let qsa_pages = ferrite_runtime::layer_bindings::qsa_pages_from_env();
-    let with_lora =
-        args.lora.is_some() || ferrite_runtime::layer_bindings::lora_enabled_from_env();
+    let live_ttt_requested = ferrite_runtime::lora_live_ttt_enabled_from_env();
+    let with_lora = args.lora.is_some()
+        || ferrite_runtime::layer_bindings::lora_enabled_from_env()
+        || live_ttt_requested;
     let scratch_floor = {
         use ferrite_hal::arena::VramArenaPlanner;
         use ferrite_runtime::layer_bindings::{ActivationScratchLayout, ExactScratchLayout};
@@ -2053,6 +2073,30 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         eprintln!(
             "ferrited serve: LoRA adapter active ({mode}): {}",
             lora_path.display()
+        );
+    }
+    if live_ttt_requested {
+        if !backend.lora_fp8_enabled() {
+            backend
+                .set_lora_fp8(true)
+                .map_err(|e| format!("live TTT enable FP8 LoRA: {e}"))?;
+        }
+        let live_rank = std::env::var("FERRITE_LORA_LIVE_RANK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(64);
+        let live_path = ferrite_runtime::lora_live_ttt_path_from_env();
+        let st_ttt = backend
+            .init_live_ttt_fp8(live_rank, live_path.as_deref())
+            .map_err(|e| format!("init_live_ttt_fp8: {e}"))?;
+        eprintln!(
+            "ferrited serve: Module #1 live AQL-resident FP8 Micro-TTT ready (rank={}, hidden={}, active={}, vram={} B, aql_resident={}, path={})",
+            st_ttt.rank,
+            st_ttt.hidden,
+            st_ttt.active,
+            st_ttt.vram_bytes,
+            st_ttt.aql_resident,
+            st_ttt.save_path.as_deref().unwrap_or("<memory-only>"),
         );
     }
     // Opt-in AMD silicon acceleration modules (0 B overhead when flags are off).
@@ -2519,6 +2563,8 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
             );
         }
     }
+    let (lm_head_codes, lm_head_scales) = resolve_lm_head_planes(rad);
+
     Ok(ServeState {
         backend,
         runners,
@@ -2565,6 +2611,9 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         im_end_id,
         ple_warmed,
         ple_keeper,
+        lm_head_codes,
+        lm_head_scales,
+        ttt_replay: Vec::new(),
         _sbufs: sbufs,
         _bbuf: bbuf,
         _token_embd_pin: token_embd_pin,
@@ -6730,6 +6779,665 @@ fn choose_prefill_slot(cands: &[(usize, usize, std::time::Instant, u32)]) -> Opt
     Some(slot)
 }
 
+/// Resolve zero-copy mmap `(codes, scale)` slices for `output.weight` from `.rad`.
+fn resolve_lm_head_planes(
+    rad: &'static ferrite_weights::RadContainer,
+) -> (Option<&'static [u8]>, Option<&'static [u8]>) {
+    let dir_count = rad.header().dir_count as usize;
+    let Some(idx) = (0..dir_count).find(|&i| rad.get_str(rad.entry_raw(i).name) == "output.weight")
+    else {
+        return (None, None);
+    };
+    let e = rad.entry_raw(idx);
+    let enc = rad.encoding_raw(e.enc);
+    let mut codes = None;
+    let mut scales = None;
+    for p in 0..e.n_planes as usize {
+        let role = ferrite_weights::rad::plane_role(&enc.plane[p]);
+        let pr = rad.plane_raw(e.plane_first + p as u64);
+        if let Ok(bytes) = rad.plane_bytes(pr) {
+            if role == "codes" {
+                codes = Some(bytes);
+            } else if role == "scale" {
+                scales = Some(bytes);
+            }
+        }
+    }
+    (codes, scales)
+}
+
+/// Dequantize one row `W_lm[vocab_id, 0..hidden]` of `output.weight` (AffineI8Bf16).
+fn decode_lm_head_row(
+    codes: &[u8],
+    scales: &[u8],
+    hidden: usize,
+    vocab_id: u32,
+) -> Option<Vec<f32>> {
+    let groups = hidden / 128;
+    let c_off = (vocab_id as usize).checked_mul(hidden)?;
+    let s_off = (vocab_id as usize).checked_mul(groups * 2)?;
+    if c_off + hidden > codes.len() || s_off + groups * 2 > scales.len() {
+        return None;
+    }
+    let mut row = vec![0.0f32; hidden];
+    for g in 0..groups {
+        let sc = ferrite_weights::relayout::decode_bf16_to_f32(u16::from_le_bytes([
+            scales[s_off + g * 2],
+            scales[s_off + g * 2 + 1],
+        ]));
+        for j in 0..128 {
+            row[g * 128 + j] = codes[c_off + g * 128 + j] as i8 as f32 * sc;
+        }
+    }
+    Some(row)
+}
+
+#[inline]
+fn dot_f32(a: &[f32], b: &[f32]) -> f32 {
+    a.iter().zip(b).map(|(&x, &y)| x * y).sum()
+}
+
+fn build_ttt_status_reply(
+    st: &ServeState,
+    ok: bool,
+    http_status: u16,
+    err: String,
+) -> ferrite_api::protocol::TttReply {
+    let s = st.backend.live_ttt_status();
+    ferrite_api::protocol::TttReply {
+        ok,
+        enabled: s.enabled,
+        active: s.active,
+        aql_resident: s.aql_resident,
+        http_status,
+        rank: s.rank as u16,
+        hidden: s.hidden as u32,
+        vram_bytes: s.vram_bytes as u32,
+        scaling: s.scaling,
+        a_scale: s.a_scale,
+        b_scale: s.b_scale,
+        total_steps: s.total_steps,
+        total_adaptations: s.total_adaptations,
+        steps_run: 0,
+        replay_count: st.ttt_replay.len() as u32,
+        loss_before: s.last_loss_before.unwrap_or(0.0),
+        loss_after: s.last_loss_after.unwrap_or(0.0),
+        elapsed_ms: 0.0,
+        matched_before: 0,
+        matched_after: 0,
+        target_tokens: 0,
+        target_logit_before: 0.0,
+        target_logit_after: 0.0,
+        top1_logit_before: 0.0,
+        top1_logit_after: 0.0,
+        top1_before_id: 0,
+        top1_after_id: 0,
+        target_first_id: 0,
+        save_path: s.save_path.unwrap_or_default(),
+        error: err,
+    }
+}
+
+/// Run an isolated exact 40-layer forward pass on idle slot 0 over `seq_tokens`,
+/// evaluating `ExactFinalNorm` + (optional live FP8 LoRA) + `ExactLmHead` across
+/// `seq_tokens[tail_start..]` (`1 <= k <= 24`). Restores slot 0 cleanly on exit.
+fn run_ttt_eval_pass(
+    st: &mut ServeState,
+    scratch: &mut ServeScratch,
+    seq_tokens: &[u32],
+    tail_start: usize,
+) -> Result<(Vec<Vec<f32>>, Vec<Vec<(u32, f32)>>), String> {
+    use ferrite_runtime::dflash2_runner::Dflash2Runner;
+
+    let total_len = seq_tokens.len();
+    let tail_len = total_len.saturating_sub(tail_start);
+    if total_len == 0 || tail_len == 0 {
+        return Err("run_ttt_eval_pass requires non-empty seq_tokens and tail".into());
+    }
+
+    st.kv_pool
+        .reset_seq(0, false)
+        .map_err(|e| format!("ttt reset_seq: {e}"))?;
+    st.backend
+        .reset_decode_slot(0)
+        .map_err(|e| format!("ttt reset_decode_slot: {e}"))?;
+    Dflash2Runner::reset_slot_context_state(&mut st.runners, 0, false)
+        .map_err(|e| format!("ttt reset_slot_context_state: {e}"))?;
+
+    let alloc = st
+        .kv_pool
+        .ensure_writable_range(0, 0, total_len)
+        .map_err(|e| format!("ttt kv alloc: {e}"))?;
+    for cow in &alloc.cow_copies {
+        st.backend
+            .copy_qsa_kv_page(cow.old_page, cow.new_page)
+            .map_err(|e| format!("ttt copy_qsa_kv_page: {e}"))?;
+    }
+    if !alloc.table_updates.is_empty() {
+        st.backend
+            .update_page_table_entries(0, &alloc.table_updates)
+            .map_err(|e| format!("ttt update_page_table_entries: {e}"))?;
+    }
+    st.backend
+        .flush_gdn_snap_slot(0)
+        .map_err(|e| format!("ttt flush_gdn_snap_slot: {e}"))?;
+    st.backend
+        .set_active_slots(&[0])
+        .map_err(|e| format!("ttt set_active_slots: {e}"))?;
+    st.backend.set_spec_anchor_mode(false);
+    st.backend.set_lm_topk_gpu(true);
+    st.backend.set_lm_head_screened(false);
+
+    let mut ple_state = PleState::cold();
+    let mut ple_buf: Vec<u16> = Vec::new();
+    let mut ple_cold = false;
+    let ctrl = StepControlSlot::default();
+    let chunk_cap = st.prefill_chunk.max(64);
+
+    let eval_result: Result<(Vec<Vec<f32>>, Vec<Vec<(u32, f32)>>), String> = (|| {
+        // 1. Run prefix chunks `0..tail_start` without tail.
+        let mut cursor = 0usize;
+        while cursor < tail_start {
+            let len = (tail_start - cursor).min(chunk_cap);
+            let chunk = &seq_tokens[cursor..cursor + len];
+            gather_chunk_ple(
+                &st.ple_gatherer,
+                &mut ple_state,
+                chunk,
+                &mut scratch.ple_ids_buf,
+                &mut ple_buf,
+                true,
+                &mut ple_cold,
+            );
+            scratch.prefill_ids.clear();
+            scratch.prefill_ids.extend(chunk.iter().map(|&t| t as i64));
+            let refs = stage_chunk_embeddings(
+                st.plane_ok,
+                st.embd_plane,
+                st.embd_vocab,
+                st.cfg.hidden_size,
+                &st.lookup,
+                st.rad,
+                &mut scratch.prefill_row_bufs,
+                chunk,
+            )?;
+            st.backend
+                .execute_exact_trunk_prefill_chunk_no_tail(
+                    ctrl,
+                    &refs,
+                    &scratch.prefill_ids,
+                    cursor,
+                    Some(PleSeam::GpuPreGathered(&ple_buf)),
+                )
+                .map_err(|e| format!("ttt prefill chunk: {e}"))?;
+            cursor += len;
+        }
+
+        // 2. Run tail chunk `tail_start..total_len` with full `ExactFinalNorm` +
+        // live FP8 LoRA + `ExactLmHead` + top-64 GPU reduction.
+        let tail = &seq_tokens[tail_start..total_len];
+        gather_chunk_ple(
+            &st.ple_gatherer,
+            &mut ple_state,
+            tail,
+            &mut scratch.ple_ids_buf,
+            &mut ple_buf,
+            true,
+            &mut ple_cold,
+        );
+        scratch.prefill_ids.clear();
+        scratch.prefill_ids.extend(tail.iter().map(|&t| t as i64));
+        let refs = stage_chunk_embeddings(
+            st.plane_ok,
+            st.embd_plane,
+            st.embd_vocab,
+            st.cfg.hidden_size,
+            &st.lookup,
+            st.rad,
+            &mut scratch.prefill_row_bufs,
+            tail,
+        )?;
+        let _ = st
+            .backend
+            .execute_exact_trunk_step_with_embeddings(
+                ctrl,
+                &refs,
+                &scratch.prefill_ids,
+                tail_start,
+                Some(PleSeam::GpuPreGathered(&ple_buf)),
+            )
+            .map_err(|e| format!("ttt tail pass: {e}"))?;
+
+        let h_rows = st
+            .backend
+            .readback_exact_final_hidden_rows(tail_len)
+            .map_err(|e| format!("ttt readback hidden: {e}"))?;
+        let topk_rows = st
+            .backend
+            .readback_exact_topk_candidates(tail_len)
+            .map_err(|e| format!("ttt readback topk: {e}"))?;
+        Ok((h_rows, topk_rows))
+    })();
+
+    // Always release slot 0 cleanly regardless of eval success or error.
+    let _ = st.kv_pool.free_seq(0, false);
+    let _ = st.backend.reset_decode_slot(0);
+    let _ = Dflash2Runner::reset_slot_context_state(&mut st.runners, 0, false);
+    eval_result
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stage_chunk_embeddings<'a>(
+    plane_ok: bool,
+    embd_plane: Option<&'static [u8]>,
+    embd_vocab: usize,
+    hidden_size: usize,
+    lookup: &RadTokenEmbeddingLookup,
+    rad: &'static ferrite_weights::RadContainer,
+    prefill_row_bufs: &'a mut Vec<Vec<u16>>,
+    chunk: &[u32],
+) -> Result<Vec<&'a [u16]>, String> {
+    if plane_ok {
+        let plane = embd_plane.expect("plane_ok implies a plane");
+        let mut out_refs = Vec::with_capacity(chunk.len());
+        for &t in chunk {
+            if (t as usize) >= embd_vocab {
+                return Err(format!("ttt token {t} out of embedding vocab {embd_vocab}"));
+            }
+            let off = t as usize * hidden_size * 2;
+            out_refs.push(unsafe {
+                std::slice::from_raw_parts(plane.as_ptr().add(off).cast::<u16>(), hidden_size)
+            });
+        }
+        return Ok(out_refs);
+    }
+    if prefill_row_bufs.len() < chunk.len() {
+        prefill_row_bufs.resize_with(chunk.len(), || vec![0u16; hidden_size]);
+    }
+    for (j, &t) in chunk.iter().enumerate() {
+        lookup
+            .embed_token_bf16(rad, t, &mut prefill_row_bufs[j])
+            .map_err(|e| format!("ttt embed token {t}: {e}"))?;
+    }
+    Ok(prefill_row_bufs[..chunk.len()]
+        .iter()
+        .map(|r| r.as_slice())
+        .collect())
+}
+
+/// Execute a live RDNA 4 stochastic FP8 Micro-TTT control request on the
+/// single-threaded GPU scheduler loop (called when all sequence slots are idle
+/// for mutating `adapt` / `reset`, or between any steps for `status` / `save`).
+fn execute_live_ttt_request(
+    st: &mut ServeState,
+    scratch: &mut ServeScratch,
+    req: &ferrite_api::protocol::TttRequest,
+) -> ferrite_api::protocol::TttReply {
+    use ferrite_api::protocol::{
+        TTT_ACTION_ADAPT, TTT_ACTION_RESET, TTT_ACTION_SAVE, TTT_ACTION_STATUS,
+        TTT_FLAG_SAVE_AFTER, TTT_FLAG_USE_REPLAY, TTT_FLAG_USE_SR, TttReply,
+    };
+
+    match req.action {
+        TTT_ACTION_STATUS => build_ttt_status_reply(st, true, 200, String::new()),
+        TTT_ACTION_SAVE => {
+            if !st.backend.live_ttt_enabled() {
+                return build_ttt_status_reply(
+                    st,
+                    false,
+                    503,
+                    "live Micro-TTT disabled (set FERRITE_ENABLE_LORA=1 FERRITE_LORA_FP8=1 FERRITE_LORA_LIVE_TTT=1)".into(),
+                );
+            }
+            let override_path = if req.path.is_empty() {
+                None
+            } else {
+                Some(std::path::Path::new(&req.path))
+            };
+            match st.backend.save_live_ttt_fp8(override_path) {
+                Ok(saved) => {
+                    let mut rep = build_ttt_status_reply(st, true, 200, String::new());
+                    rep.save_path = saved.display().to_string();
+                    rep
+                }
+                Err(e) => build_ttt_status_reply(st, false, 400, format!("save failed: {e}")),
+            }
+        }
+        TTT_ACTION_RESET => {
+            if !st.backend.live_ttt_enabled() {
+                return build_ttt_status_reply(
+                    st,
+                    false,
+                    503,
+                    "live Micro-TTT disabled (set FERRITE_ENABLE_LORA=1 FERRITE_LORA_FP8=1 FERRITE_LORA_LIVE_TTT=1)".into(),
+                );
+            }
+            match st.backend.reset_live_ttt_fp8() {
+                Ok(_) => {
+                    st.ttt_replay.clear();
+                    st.prefix.clear();
+                    eprintln!("ferrited ttt: live FP8 Micro-TTT adapter reset to bit-exact base model");
+                    build_ttt_status_reply(st, true, 200, String::new())
+                }
+                Err(e) => build_ttt_status_reply(st, false, 500, format!("reset failed: {e}")),
+            }
+        }
+        TTT_ACTION_ADAPT => {
+            let t0 = std::time::Instant::now();
+            if !st.backend.live_ttt_enabled() {
+                return build_ttt_status_reply(
+                    st,
+                    false,
+                    503,
+                    "live Micro-TTT disabled (set FERRITE_ENABLE_LORA=1 FERRITE_LORA_FP8=1 FERRITE_LORA_LIVE_TTT=1)".into(),
+                );
+            }
+            let (Some(lm_codes), Some(lm_scales)) = (st.lm_head_codes, st.lm_head_scales) else {
+                return build_ttt_status_reply(
+                    st,
+                    false,
+                    500,
+                    "output.weight planes unavailable in .rad".into(),
+                );
+            };
+            if req.prompt_ids.is_empty() || req.target_ids.is_empty() {
+                return build_ttt_status_reply(
+                    st,
+                    false,
+                    400,
+                    "adapt requires non-empty prompt_ids and target_ids".into(),
+                );
+            }
+            const MAX_TTT_TARGET_TOKENS: usize = 24;
+            const MAX_TTT_TOTAL_TOKENS: usize = 16_384;
+            let max_replay_entries = st.backend.live_ttt_status().rank.clamp(16, 64);
+            let k = req.target_ids.len().min(MAX_TTT_TARGET_TOKENS);
+            let target_ids = &req.target_ids[..k];
+            if req.prompt_ids.len() + k > st.max_prompt.min(MAX_TTT_TOTAL_TOKENS) {
+                return build_ttt_status_reply(
+                    st,
+                    false,
+                    400,
+                    format!(
+                        "adapt sequence {} exceeds limit {}",
+                        req.prompt_ids.len() + k,
+                        st.max_prompt.min(MAX_TTT_TOTAL_TOKENS)
+                    ),
+                );
+            }
+            let hidden = st.cfg.hidden_size;
+            let vocab = st.cfg.vocab_size as u32;
+            if req.prompt_ids.iter().chain(target_ids.iter()).any(|&id| id >= vocab) {
+                return build_ttt_status_reply(
+                    st,
+                    false,
+                    400,
+                    "token id out of model vocabulary range".into(),
+                );
+            }
+
+            // Sequence fed to the model: prompt + target[0..k-1].
+            // Tail slice `[prompt_len - 1 ..]` has exact length `k`, where row `j`
+            // predicts `target_ids[j]`.
+            let tail_start = req.prompt_ids.len() - 1;
+            let mut seq_tokens = Vec::with_capacity(req.prompt_ids.len() + k - 1);
+            seq_tokens.extend_from_slice(&req.prompt_ids);
+            seq_tokens.extend_from_slice(&target_ids[..k - 1]);
+
+            let was_active = st.backend.live_ttt_status().active;
+
+            // 1. Evaluate current live model ("before") on GPU.
+            let (before_h_cur, before_topk) =
+                match run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start) {
+                    Ok(v) => v,
+                    Err(e) => return build_ttt_status_reply(st, false, 500, e),
+                };
+
+            let matched_before: u32 = (0..k)
+                .filter(|&j| {
+                    before_topk
+                        .get(j)
+                        .and_then(|r| r.first())
+                        .is_some_and(|&(id, _)| id == target_ids[j])
+                })
+                .count() as u32;
+            let (top1_before_id, top1_logit_before) = before_topk
+                .first()
+                .and_then(|r| r.first().copied())
+                .unwrap_or((0, 0.0));
+            let w_target_0 = match decode_lm_head_row(lm_codes, lm_scales, hidden, target_ids[0]) {
+                Some(w) => w,
+                None => {
+                    return build_ttt_status_reply(
+                        st,
+                        false,
+                        400,
+                        format!("failed to decode output.weight row {}", target_ids[0]),
+                    );
+                }
+            };
+            let target_logit_before = dot_f32(&w_target_0, &before_h_cur[0]);
+
+            // 2. Capture exact unadapted `h_base` + base competitors (if already adapted,
+            // temporarily toggle the 4-byte bypass flag with zero AQL tape rebuilds).
+            let (h_base_rows, base_topk) = if !was_active {
+                (before_h_cur, before_topk)
+            } else {
+                if let Err(e) = st.backend.set_live_ttt_bypass(true) {
+                    return build_ttt_status_reply(st, false, 500, format!("bypass on: {e}"));
+                }
+                let res = run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start);
+                let _ = st.backend.set_live_ttt_bypass(false);
+                match res {
+                    Ok(v) => v,
+                    Err(e) => return build_ttt_status_reply(st, false, 500, e),
+                }
+            };
+
+            // 3. Compute exact closed-form cross-entropy logit push vectors `delta_j`
+            // in hidden space (`W_lm @ (h_base + delta)`) guaranteeing margin over top-16 competitors.
+            let margin = if req.margin.is_finite() && req.margin > 0.0 {
+                req.margin.clamp(0.5, 40.0)
+            } else {
+                10.0
+            };
+            let mut new_pairs: Vec<(Vec<f32>, Vec<f32>)> = Vec::with_capacity(k);
+            for j in 0..k {
+                let y = target_ids[j];
+                let Some(w_y) = decode_lm_head_row(lm_codes, lm_scales, hidden, y) else {
+                    return build_ttt_status_reply(
+                        st,
+                        false,
+                        400,
+                        format!("failed to decode output.weight row {y}"),
+                    );
+                };
+                let h = &h_base_rows[j];
+                let z_y = dot_f32(&w_y, h);
+
+                let mut comps: Vec<(u32, f32, Vec<f32>)> = Vec::new();
+                if let Some(cands) = base_topk.get(j) {
+                    for &(cid, _cl) in cands.iter().take(16) {
+                        if cid == y || comps.iter().any(|(prev, _, _)| *prev == cid) {
+                            continue;
+                        }
+                        if let Some(w_c) = decode_lm_head_row(lm_codes, lm_scales, hidden, cid) {
+                            let z_c = dot_f32(&w_c, h);
+                            comps.push((cid, z_c, w_c));
+                        }
+                    }
+                }
+                comps.sort_by(|a, b| b.1.total_cmp(&a.1));
+
+                let mut dir = w_y.clone();
+                let (z_best_comp, best_diff) = if let Some((_, z_best, w_best)) = comps.first() {
+                    let max_z = comps
+                        .iter()
+                        .map(|c| c.1)
+                        .fold(z_y, f32::max);
+                    let mut sum_exp = (z_y - max_z).exp();
+                    for (_, z_c, _) in &comps {
+                        sum_exp += (*z_c - max_z).exp();
+                    }
+                    let inv_sum = 1.0 / sum_exp.max(1e-12);
+                    let mut weighted_comp = vec![0.0f32; hidden];
+                    let mut comp_weight_sum = 0.0f32;
+                    for (_, z_c, w_c) in &comps {
+                        let p = (*z_c - max_z).exp() * inv_sum;
+                        comp_weight_sum += p;
+                        for (dst, &val) in weighted_comp.iter_mut().zip(w_c.iter()) {
+                            *dst += p * val;
+                        }
+                    }
+                    if comp_weight_sum > 1e-6 {
+                        let inv_cw = 1.0 / comp_weight_sum;
+                        for (d, &wc) in dir.iter_mut().zip(weighted_comp.iter()) {
+                            *d -= wc * inv_cw;
+                        }
+                    } else {
+                        for (d, &wb) in dir.iter_mut().zip(w_best.iter()) {
+                            *d -= wb;
+                        }
+                    }
+                    let diff: Vec<f32> = w_y.iter().zip(w_best.iter()).map(|(&a, &b)| a - b).collect();
+                    (*z_best, diff)
+                } else {
+                    (z_y - 1.0, w_y.clone())
+                };
+
+                let need = (z_best_comp - z_y + margin).max(margin * 0.65);
+                let gain_per_unit = dot_f32(&best_diff, &dir).max(1e-3);
+                let mut scale = need / gain_per_unit;
+                let dir_norm = dot_f32(&dir, &dir).sqrt().max(1e-6);
+                let max_delta_norm = 20.0f32;
+                if scale * dir_norm > max_delta_norm {
+                    scale = max_delta_norm / dir_norm;
+                }
+                let delta: Vec<f32> = dir.iter().map(|&v| v * scale).collect();
+                // Unit-L2 normalize `h_base` to match `ferrite_lora_fp8_pre_lm_head_v1`'s
+                // scale-invariant unit-hypersphere addressing (`h / ||h||_2`).
+                let h_inv_norm = 1.0 / dot_f32(h, h).sqrt().max(1e-6);
+                let h_unit: Vec<f32> = h.iter().map(|&v| v * h_inv_norm).collect();
+                new_pairs.push((h_unit, delta));
+            }
+
+            // 4. Update bounded associative key-value replay buffer (up to `rank` slots).
+            let use_replay = (req.flags & TTT_FLAG_USE_REPLAY) != 0;
+            if !use_replay {
+                st.ttt_replay.clear();
+            }
+            for (h_new, d_new) in &new_pairs {
+                if let Some(pos) = st.ttt_replay.iter().position(|(h_old, _)| {
+                    dot_f32(h_old, h_new) > 0.992
+                }) {
+                    st.ttt_replay[pos] = (h_new.clone(), d_new.clone());
+                } else {
+                    if st.ttt_replay.len() >= max_replay_entries {
+                        st.ttt_replay.remove(0);
+                    }
+                    st.ttt_replay.push((h_new.clone(), d_new.clone()));
+                }
+            }
+
+            // Pack the exact unit-L2 context keys into VRAM `A_fp8` (one associative
+            // slot per learned transition, zero interference below cosine threshold `tau`).
+            let key_refs: Vec<&[f32]> = st.ttt_replay.iter().map(|(h, _)| h.as_slice()).collect();
+            if let Err(e) = st.backend.assign_live_ttt_keys(&key_refs) {
+                return build_ttt_status_reply(st, false, 500, format!("assign keys: {e}"));
+            }
+
+            let use_sr = (req.flags & TTT_FLAG_USE_SR) != 0;
+            let epochs = (req.epochs as usize).clamp(1, 400);
+            let lr = if req.lr.is_finite() && req.lr > 0.0 {
+                req.lr.clamp(1e-5, 1.0)
+            } else {
+                0.08
+            };
+
+            let samples: Vec<(&[f32], &[f32])> = st
+                .ttt_replay
+                .iter()
+                .map(|(h, d)| (h.as_slice(), d.as_slice()))
+                .collect();
+
+            // 5. Run zero-allocation in-place RDNA 4 stochastic FP8 Micro-TTT!
+            let (loss_before, loss_after, steps_run) =
+                match st.backend.run_live_ttt_steps_in_place(&samples, epochs, lr, use_sr) {
+                    Ok(v) => v,
+                    Err(e) => return build_ttt_status_reply(st, false, 500, format!("ttt update: {e}")),
+                };
+
+            // Invalidate cached pre-TTT prefix checkpoints so next chat request uses new weights!
+            st.prefix.clear();
+
+            // Optional safetensors persistence.
+            let mut saved_path_override = None;
+            if (req.flags & TTT_FLAG_SAVE_AFTER) != 0 {
+                let p = if req.path.is_empty() {
+                    None
+                } else {
+                    Some(std::path::Path::new(&req.path))
+                };
+                match st.backend.save_live_ttt_fp8(p) {
+                    Ok(sp) => saved_path_override = Some(sp.display().to_string()),
+                    Err(e) => {
+                        eprintln!("ferrited ttt: warning: post-adapt save failed: {e}");
+                    }
+                }
+            }
+
+            // 6. Live GPU post-TTT verification pass!
+            let (after_h, after_topk) =
+                match run_ttt_eval_pass(st, scratch, &seq_tokens, tail_start) {
+                    Ok(v) => v,
+                    Err(e) => return build_ttt_status_reply(st, false, 500, e),
+                };
+
+            let matched_after: u32 = (0..k)
+                .filter(|&j| {
+                    after_topk
+                        .get(j)
+                        .and_then(|r| r.first())
+                        .is_some_and(|&(id, _)| id == target_ids[j])
+                })
+                .count() as u32;
+            let (top1_after_id, top1_logit_after) = after_topk
+                .first()
+                .and_then(|r| r.first().copied())
+                .unwrap_or((0, 0.0));
+            let target_logit_after = dot_f32(&w_target_0, &after_h[0]);
+            let elapsed_ms = t0.elapsed().as_secs_f64() as f32 * 1000.0;
+
+            eprintln!(
+                "ferrited ttt: adapt k={k} epochs={epochs} steps={steps_run} replay={} loss={loss_before:.5}->{loss_after:.5} match={matched_before}/{k}->{matched_after}/{k} logit0={target_logit_before:.2}->{target_logit_after:.2} top1={top1_before_id}->{top1_after_id} (tgt={}) elapsed={elapsed_ms:.1}ms",
+                st.ttt_replay.len(),
+                target_ids[0]
+            );
+
+            let mut rep = build_ttt_status_reply(st, true, 200, String::new());
+            rep.steps_run = steps_run as u32;
+            rep.loss_before = loss_before;
+            rep.loss_after = loss_after;
+            rep.elapsed_ms = elapsed_ms;
+            rep.matched_before = matched_before;
+            rep.matched_after = matched_after;
+            rep.target_tokens = k as u32;
+            rep.target_logit_before = target_logit_before;
+            rep.target_logit_after = target_logit_after;
+            rep.top1_logit_before = top1_logit_before;
+            rep.top1_logit_after = top1_logit_after;
+            rep.top1_before_id = top1_before_id;
+            rep.top1_after_id = top1_after_id;
+            rep.target_first_id = target_ids[0];
+            if let Some(sp) = saved_path_override {
+                rep.save_path = sp;
+            }
+            rep
+        }
+        other => TttReply::error(400, format!("unknown TttRequest action {other}")),
+    }
+}
+
 /// Ferrite v0.2: the production live serve path — exact gfx1201 trunk +
 /// DFlash2 speculative decode with true `C=1..=4` interleaved prefill and
 /// continuous-batching decode over a shared dynamic paged QSA KV pool.
@@ -6823,8 +7531,32 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
             }
         },
     );
-    let server = FerriteIpcServer::with_reply_generator(&args.socket, generator)
-        .map_err(|e| format!("bind {}: {e}", args.socket.display()))?;
+    let (ttt_tx, ttt_rx) =
+        mpsc::channel::<(ferrite_api::protocol::TttRequest, mpsc::Sender<ferrite_api::protocol::TttReply>)>();
+    let ttt_handler: ferrite_api::uds::TttHandler = std::sync::Arc::new(move |payload: &[u8]| {
+        use ferrite_api::protocol::{TttReply, TttRequest};
+        if STOPPING.load(Ordering::Relaxed) {
+            return TttReply::error(503, "server shutting down").encode();
+        }
+        let req = match TttRequest::decode(payload) {
+            Ok(r) => r,
+            Err(e) => return TttReply::error(400, format!("malformed ttt request: {e}")).encode(),
+        };
+        let (tx, rx) = mpsc::channel::<TttReply>();
+        if ttt_tx.send((req, tx)).is_err() {
+            return TttReply::error(503, "inference scheduler unavailable").encode();
+        }
+        match rx.recv_timeout(std::time::Duration::from_secs(120)) {
+            Ok(reply) => reply.encode(),
+            Err(_) => TttReply::error(503, "ttt control request timed out").encode(),
+        }
+    });
+    let server = FerriteIpcServer::with_reply_and_ttt_handler(
+        &args.socket,
+        generator,
+        Some(ttt_handler),
+    )
+    .map_err(|e| format!("bind {}: {e}", args.socket.display()))?;
     install_signal_handlers();
     eprintln!(
         "ferrited: serving live on {} (exact trunk + dflash2 spec C=1..={} (shared paged QSA KV, pool_pages={}), max_tokens={}, prefill_chunk={}, mid_ckpt_step={}, suffix_draft={}, adaptive_draft={}, adaptive_hold={}, qsa_indexer={}, splitkv4={}, qsa_gqa8={}, model={})",
@@ -6853,6 +7585,10 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
     let mut slots: Vec<Option<ActiveSeq>> = (0..st.max_seqs).map(|_| None).collect();
     let mut pending_queue: std::collections::VecDeque<PendingRequest> =
         std::collections::VecDeque::new();
+    let mut pending_ttt: std::collections::VecDeque<(
+        ferrite_api::protocol::TttRequest,
+        mpsc::Sender<ferrite_api::protocol::TttReply>,
+    )> = std::collections::VecDeque::new();
     let mut scratch =
         ServeScratch::new(st.max_seqs, st.prefill_chunk, st.cfg.hidden_size, st.plane_ok);
     let mut channel_closed = false;
@@ -6863,12 +7599,34 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
             break;
         }
 
+        // Drain incoming live Micro-TTT control requests: answer read-only
+        // `status`/`save` immediately between steps, and queue mutating
+        // `adapt`/`reset` to run exclusively when all GPU sequence slots are idle.
+        while let Ok((treq, treply_tx)) = ttt_rx.try_recv() {
+            if treq.action == ferrite_api::protocol::TTT_ACTION_STATUS
+                || treq.action == ferrite_api::protocol::TTT_ACTION_SAVE
+            {
+                let rep = execute_live_ttt_request(&mut st, &mut scratch, &treq);
+                let _ = treply_tx.send(rep);
+            } else {
+                pending_ttt.push_back((treq, treply_tx));
+            }
+        }
+
         let any_active = slots.iter().any(|s| s.is_some());
-        if !any_active && pending_queue.is_empty() {
+        if !any_active && !pending_ttt.is_empty() {
+            while let Some((treq, treply_tx)) = pending_ttt.pop_front() {
+                let rep = execute_live_ttt_request(&mut st, &mut scratch, &treq);
+                let _ = treply_tx.send(rep);
+            }
+        }
+
+        let any_active = slots.iter().any(|s| s.is_some());
+        if !any_active && pending_queue.is_empty() && pending_ttt.is_empty() {
             if channel_closed {
                 break;
             }
-            match req_rx.recv_timeout(std::time::Duration::from_millis(50)) {
+            match req_rx.recv_timeout(std::time::Duration::from_millis(5)) {
                 Ok((prompt_ids, params, reply_tx)) => {
                     if STOPPING.load(Ordering::Relaxed) {
                         reply_tx.finish(ferrite_api::protocol::FINISH_ERROR, "server shutting down");
