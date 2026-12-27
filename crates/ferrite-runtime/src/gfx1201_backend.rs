@@ -1148,7 +1148,13 @@ fn phase_grid_dims(
         // kernel tiles the rank dimension through its 256-float LDS and
         // strides the output rows internally (ferrite_lora_side_branch.hip).
         PlanPhase::LoraSideBranch => {
-            if kernel == LORA_FP8_SIDE_BRANCH_KERNEL || kernel == LORA_FP8_RESIDENT_KERNEL {
+            if kernel == LORA_FP8_RESIDENT_KERNEL {
+                if slots >= 32 {
+                    [slots.div_ceil(16), 1, 1]
+                } else {
+                    [slots, 8, 1]
+                }
+            } else if kernel == LORA_FP8_SIDE_BRANCH_KERNEL {
                 [slots, 4, 1]
             } else {
                 [slots, 1, 1]
@@ -3157,11 +3163,16 @@ pub(crate) fn exact_dispatch_geometry(
         PlanPhase::DflashTapGather => {
             [((slots as u64 * off.hidden) / 256).max(1) as c_uint, 1, 1]
         }
-        // Ferrite v0.3 Tier 2 (live): multi-CU split for FP8 LoRA, 1 WG/token for FP32.
+        // Ferrite v0.3 Tier 2 (live): dual-path resident FP8 LoRA (16-token tiled for T>=32 prefill,
+        // 64-CU-saturated 1-barrier decode for T<32).
         PlanPhase::LoraSideBranch => {
-            if step.kernel == LORA_FP8_SIDE_BRANCH_KERNEL
-                || step.kernel == LORA_FP8_RESIDENT_KERNEL
-            {
+            if step.kernel == LORA_FP8_RESIDENT_KERNEL {
+                if slots >= 32 {
+                    [slots.div_ceil(16), 1, 1]
+                } else {
+                    [slots, 8, 1]
+                }
+            } else if step.kernel == LORA_FP8_SIDE_BRANCH_KERNEL {
                 [slots, 4, 1]
             } else {
                 [slots, 1, 1]
