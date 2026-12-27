@@ -3178,6 +3178,168 @@ fn detect_verbatim_repeat_cycle(committed: &[u32]) -> Option<VerbatimRepeatCycle
     None
 }
 
+fn inter_turn_loop_guard_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("FERRITE_INTER_TURN_LOOP_GUARD")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+/// Extract the immediately preceding assistant turn's token span (tokens after
+/// `<think>` up to `<|im_end|>`, capped to 512 tokens), its post-`</think>` body
+/// slice, and whether the two most recent assistant turns already repeated
+/// identically (prefix or tail). Used to break inter-turn induction-head loops
+/// before a model copies the same `<think>` block and tool call hundreds of times.
+fn extract_prev_assistant_spans(
+    prompt_ids: &[u32],
+    think_open_id: Option<u32>,
+    think_close_id: Option<u32>,
+    im_end_id: Option<u32>,
+) -> (Vec<u32>, Vec<u32>, bool) {
+    const MAX_SPAN: usize = 512;
+    let Some(open_id) = think_open_id else {
+        return (Vec::new(), Vec::new(), false);
+    };
+    if prompt_ids.len() < 8 {
+        return (Vec::new(), Vec::new(), false);
+    }
+    // Exclude the generation prompt's trailing `<|im_start|>assistant\n<think>`.
+    let search_end = prompt_ids.len().saturating_sub(2);
+    let mut opens: [usize; 2] = [0, 0];
+    let mut found = 0usize;
+    for i in (0..search_end).rev() {
+        if prompt_ids[i] == open_id {
+            opens[found] = i;
+            found += 1;
+            if found == 2 {
+                break;
+            }
+        }
+    }
+    if found == 0 {
+        return (Vec::new(), Vec::new(), false);
+    }
+    let slice_span = |open_idx: usize| -> Vec<u32> {
+        let start = open_idx + 1;
+        let max_end = (start + MAX_SPAN).min(search_end);
+        let mut end = max_end;
+        if let Some(e_id) = im_end_id {
+            for (j, &t) in prompt_ids[start..max_end].iter().enumerate() {
+                if t == e_id {
+                    end = start + j;
+                    break;
+                }
+            }
+        }
+        prompt_ids[start..end].to_vec()
+    };
+    let span1 = slice_span(opens[0]);
+    let post_think1 = if let Some(close_id) = think_close_id {
+        span1
+            .iter()
+            .position(|&t| t == close_id)
+            .map(|idx| span1[idx + 1..].to_vec())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let prev_already_looped = if found == 2 {
+        let span2 = slice_span(opens[1]);
+        let prefix_same =
+            span1.len() >= 16 && span2.len() >= 16 && span1[..16] == span2[..16];
+        let tail_same = span1.len() >= 20
+            && span2.len() >= 20
+            && span1[span1.len() - 20..] == span2[span2.len() - 20..];
+        let post_same = if let Some(close_id) = think_close_id {
+            let post2 = span2
+                .iter()
+                .position(|&t| t == close_id)
+                .map(|idx| &span2[idx + 1..])
+                .unwrap_or(&[]);
+            post_think1.len() >= 12 && post2.len() >= 12 && post_think1 == post2
+        } else {
+            false
+        };
+        prefix_same || tail_same || post_same
+    } else {
+        false
+    };
+    (span1, post_think1, prev_already_looped)
+}
+
+/// Detect when the current generation is verbatim-copying the previous assistant
+/// turn's `<think>` reasoning or (after 2+ consecutive repeated turns) its exact
+/// post-`</think>` tool call / reply. Returns `Some(banned_next_tok)` to steer
+/// the model off the induction-head rail with zero false positives on fresh turns.
+fn detect_inter_turn_copy_ban(
+    committed: &[u32],
+    prev_asst: &[u32],
+    prev_post_think: &[u32],
+    prev_already_looped: bool,
+    in_think: bool,
+    think_close_id: Option<u32>,
+) -> Option<u32> {
+    if prev_asst.is_empty() || committed.is_empty() {
+        return None;
+    }
+    let n = committed.len();
+    // Rule 1: Inside `<think>`, prevent copying the previous turn's `<think>` opener
+    // verbatim past 12 tokens (8 tokens if two prior turns already looped).
+    let think_min = if prev_already_looped { 8 } else { 12 };
+    if in_think && n >= think_min && n < prev_asst.len() && committed == &prev_asst[..n] {
+        return Some(prev_asst[n]);
+    }
+    // Rule 2: Once 2+ consecutive turns already looped, block starting the exact
+    // same post-`</think>` response/tool-call right at token 0 after `</think>`
+    // (preventing partial/malformed `<tool_call>\n<function=...>` loops), and
+    // block any 12-token sliding verbatim window of `prev_asst`.
+    if prev_already_looped {
+        if !in_think
+            && let Some(close_id) = think_close_id
+            && let Some(close_pos) = committed.iter().position(|&t| t == close_id)
+        {
+            let cur_post = &committed[close_pos + 1..];
+            if cur_post.len() < prev_post_think.len()
+                && cur_post.len() <= 8
+                && cur_post == &prev_post_think[..cur_post.len()]
+            {
+                return Some(prev_post_think[cur_post.len()]);
+            }
+        }
+        if n >= 12 && prev_asst.len() > 12 {
+            let tail = &committed[n - 12..];
+            for j in 0..prev_asst.len() - 12 {
+                if &prev_asst[j..j + 12] == tail {
+                    return Some(prev_asst[j + 12]);
+                }
+            }
+        }
+    }
+    // Rule 3: Even without prior duplicates, never copy >= 28 consecutive tokens
+    // verbatim from token 0 of the immediately preceding assistant turn.
+    if n >= 28 && n < prev_asst.len() && committed == &prev_asst[..n] {
+        return Some(prev_asst[n]);
+    }
+    None
+}
+
+fn should_suppress_inter_turn_lookup(
+    committed: &[u32],
+    prev_asst: &[u32],
+    prev_already_looped: bool,
+) -> bool {
+    if !inter_turn_loop_guard_enabled() || prev_asst.is_empty() {
+        return false;
+    }
+    if prev_already_looped {
+        return true;
+    }
+    let n = committed.len();
+    n >= 6 && n <= prev_asst.len() && committed == &prev_asst[..n]
+}
+
 enum ReplyMsg {
     One(u32),
     Batch(Vec<u32>),
@@ -3269,6 +3431,104 @@ fn can_admit_request(
     _any_slot_active: bool,
 ) -> bool {
     available_pages >= needed_new_pages
+}
+
+/// Inter-turn induction-head loop breaker wrapper around [`verify_sequence_block`].
+/// When `repeat_cycle` is `None` and `inter_turn_ban` is `Some(banned_tok)`,
+/// rejects speculative drafts and selects the best non-copied token (or exits
+/// `<think>` cleanly after 4 repeated steering attempts inside `<think>`).
+#[allow(clippy::too_many_arguments)]
+fn verify_sequence_block_with_inter_turn<'a>(
+    block: &[u32],
+    out: &[(u32, f32)],
+    row_base: usize,
+    use_sampling: bool,
+    params: &SamplingParams,
+    track_seen: bool,
+    seen_tokens: &mut std::collections::HashMap<u32, u32>,
+    rng_state: &mut u64,
+    think_open_id: Option<u32>,
+    think_close_id: Option<u32>,
+    in_think: bool,
+    think_tokens: u32,
+    budget: usize,
+    repeat_cycle: Option<VerbatimRepeatCycle>,
+    inter_turn_ban: Option<u32>,
+    loop_breaks: &mut u32,
+    inter_turn_breaks: &mut u32,
+    mut fill_topk: impl FnMut(usize, &mut Vec<(u32, f32)>),
+    token_text: impl Fn(u32) -> Option<&'a str>,
+    cands_buf: &mut Vec<(u32, f32)>,
+    dist_buf: &mut Vec<(u32, f32)>,
+    step_emitted: &mut Vec<u32>,
+) -> (usize, usize, bool) {
+    if repeat_cycle.is_none()
+        && let Some(banned_tok) = inter_turn_ban
+        && *inter_turn_breaks < 8
+    {
+        step_emitted.clear();
+        *inter_turn_breaks = inter_turn_breaks.saturating_add(1);
+        *loop_breaks = loop_breaks.saturating_add(1);
+        if in_think
+            && *inter_turn_breaks >= 4
+            && let Some(close_id) = think_close_id
+        {
+            step_emitted.push(close_id);
+            if track_seen {
+                note_seen_token(seen_tokens, close_id);
+            }
+            let n_commit = 1usize.min(budget);
+            step_emitted.truncate(n_commit);
+            return (0, n_commit, false);
+        }
+        fill_topk(row_base, cands_buf);
+        let alt = if use_sampling {
+            sample_from_topk_with_buf(
+                cands_buf,
+                params,
+                seen_tokens,
+                Some(banned_tok),
+                rng_state,
+                out[row_base].0,
+                dist_buf,
+            )
+        } else {
+            cands_buf
+                .iter()
+                .filter(|&&(id, _)| id != banned_tok)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(out[row_base].0, |&(id, _)| id)
+        };
+        step_emitted.push(alt);
+        if track_seen {
+            note_seen_token(seen_tokens, alt);
+        }
+        let n_commit = 1usize.min(budget);
+        step_emitted.truncate(n_commit);
+        return (0, n_commit, false);
+    }
+    verify_sequence_block(
+        block,
+        out,
+        row_base,
+        use_sampling,
+        params,
+        track_seen,
+        seen_tokens,
+        rng_state,
+        think_open_id,
+        think_close_id,
+        in_think,
+        think_tokens,
+        budget,
+        repeat_cycle,
+        loop_breaks,
+        fill_topk,
+        token_text,
+        cands_buf,
+        dist_buf,
+        step_emitted,
+    )
 }
 
 /// Shared per-sequence speculative block verifier for BOTH `C=1` (`row_base = 0`)
@@ -3602,7 +3862,11 @@ struct ActiveSeq {
     in_think: bool,
     think_tokens: u32,
     loop_breaks: u32,
+    inter_turn_breaks: u32,
     loop_stopped: bool,
+    prev_asst_tokens: Vec<u32>,
+    prev_asst_post_think: Vec<u32>,
+    prev_already_looped: bool,
 
     t0: std::time::Instant,
     ttft: std::time::Duration,
@@ -4470,6 +4734,17 @@ fn admit_pending_requests(
         };
         let in_think =
             st.think_open_id.is_some() && req.prompt_ids.last().copied() == st.think_open_id;
+        let (prev_asst_tokens, prev_asst_post_think, prev_already_looped) =
+            if inter_turn_loop_guard_enabled() {
+                extract_prev_assistant_spans(
+                    &req.prompt_ids,
+                    st.think_open_id,
+                    st.think_close_id,
+                    st.im_end_id,
+                )
+            } else {
+                (Vec::new(), Vec::new(), false)
+            };
         let mut ple_state = PleState::cold();
         ple_state.ids = outcome.ple_ids;
         let active_c_now = slots.iter().filter(|s| s.is_some()).count() + 1;
@@ -4494,7 +4769,11 @@ fn admit_pending_requests(
             in_think,
             think_tokens: 0,
             loop_breaks: 0,
+            inter_turn_breaks: 0,
             loop_stopped: false,
+            prev_asst_tokens,
+            prev_asst_post_think,
+            prev_already_looped,
             t0,
             ttft: std::time::Duration::ZERO,
             decode_start: None,
@@ -5265,7 +5544,13 @@ fn prepare_next_draft_slot(
     let mut lookup_match = 0usize;
     let mut policy_gpu_t: Option<usize> = None;
 
-    let suppress_lookup = loop_guard_enabled() && detect_verbatim_repeat_cycle(&seq.committed).is_some();
+    let suppress_lookup = (loop_guard_enabled()
+        && detect_verbatim_repeat_cycle(&seq.committed).is_some())
+        || should_suppress_inter_turn_lookup(
+            &seq.committed,
+            &seq.prev_asst_tokens,
+            seq.prev_already_looped,
+        );
 
     if let Some(pol) = seq.policy.as_mut() {
         if !pol.draft_next() {
@@ -5775,9 +6060,21 @@ fn step_decode_c1(
     } else {
         None
     };
+    let inter_turn_ban = if inter_turn_loop_guard_enabled() {
+        detect_inter_turn_copy_ban(
+            &seq.committed,
+            &seq.prev_asst_tokens,
+            &seq.prev_asst_post_think,
+            seq.prev_already_looped,
+            seq.in_think,
+            st.think_close_id,
+        )
+    } else {
+        None
+    };
     let backend_ref = &st.backend;
     let tok_ref = &st.tok;
-    let (k_acc, n_commit, force_stop) = verify_sequence_block(
+    let (k_acc, n_commit, force_stop) = verify_sequence_block_with_inter_turn(
         &seq.c1_block,
         &out,
         0,
@@ -5792,7 +6089,9 @@ fn step_decode_c1(
         seq.think_tokens,
         budget,
         repeat_cycle,
+        inter_turn_ban,
         &mut seq.loop_breaks,
+        &mut seq.inter_turn_breaks,
         |row, buf| backend_ref.lm_head_topk_from_last_step_into(row, 64, buf),
         |tid| tok_ref.token_text(tid),
         &mut scratch.cands_buf,
@@ -5971,10 +6270,14 @@ fn prepare_next_batch_draft(
             if ids.len() == 1 { Some(ids[0]) } else { None }
         };
         for (bi, &s) in active_slots.iter().enumerate() {
-            let suppress = loop_guard_enabled()
-                && slots[s]
-                    .as_ref()
-                    .is_some_and(|sq| detect_verbatim_repeat_cycle(&sq.committed).is_some());
+            let suppress = slots[s].as_ref().is_some_and(|sq| {
+                (loop_guard_enabled() && detect_verbatim_repeat_cycle(&sq.committed).is_some())
+                    || should_suppress_inter_turn_lookup(
+                        &sq.committed,
+                        &sq.prev_asst_tokens,
+                        sq.prev_already_looped,
+                    )
+            });
             if !suppress && let Some(sd) = st.suffix_drafters[s].as_mut() {
                 let seq = slots[s].as_mut().expect("active slot");
                 let (k_lu, m_lu, from_series) = lookup_series_first(
@@ -6642,10 +6945,22 @@ fn step_decode_batch(
         } else {
             None
         };
+        let inter_turn_ban = if inter_turn_loop_guard_enabled() {
+            detect_inter_turn_copy_ban(
+                &seq.committed,
+                &seq.prev_asst_tokens,
+                &seq.prev_asst_post_think,
+                seq.prev_already_looped,
+                seq.in_think,
+                st.think_close_id,
+            )
+        } else {
+            None
+        };
         let row_base = bi * block_len;
         let backend_ref = &st.backend;
         let tok_ref = &st.tok;
-        let (k_acc, n_commit, force_stop) = verify_sequence_block(
+        let (k_acc, n_commit, force_stop) = verify_sequence_block_with_inter_turn(
             &scratch.blocks[bi],
             &out,
             row_base,
@@ -6660,7 +6975,9 @@ fn step_decode_batch(
             seq.think_tokens,
             budget,
             repeat_cycle,
+            inter_turn_ban,
             &mut seq.loop_breaks,
+            &mut seq.inter_turn_breaks,
             |row, buf| backend_ref.lm_head_topk_from_last_step_into(row, 64, buf),
             |tid| tok_ref.token_text(tid),
             &mut scratch.cands_buf,
@@ -6885,7 +7202,11 @@ fn retire_slot(
         String::new()
     };
     let loop_note = if seq.loop_breaks > 0 {
-        format!(" loop_breaks={}", seq.loop_breaks)
+        if seq.inter_turn_breaks > 0 {
+            format!(" loop_breaks={} it_breaks={}", seq.loop_breaks, seq.inter_turn_breaks)
+        } else {
+            format!(" loop_breaks={}", seq.loop_breaks)
+        }
     } else {
         String::new()
     };
@@ -11821,6 +12142,98 @@ mod tests {
         assert_eq!(k3, 0);
         assert_eq!(nc3, 1);
         assert!(emitted.is_empty());
+    }
+
+    #[test]
+    fn inter_turn_loop_guard_detects_and_breaks_verbatim_copy() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+        let im_end = Some(151645u32);
+
+        let think_body: Vec<u32> = (100..120).collect();
+        let tool_body: Vec<u32> = (200..216).collect();
+        let mut prompt = vec![1u32, 2, 3];
+        for _ in 0..2 {
+            prompt.push(151667);
+            prompt.extend_from_slice(&think_body);
+            prompt.push(151668);
+            prompt.extend_from_slice(&tool_body);
+            prompt.push(151645);
+            prompt.extend_from_slice(&[900, 901, 902]);
+        }
+        prompt.push(151667);
+
+        let (span, post, already_looped) =
+            extract_prev_assistant_spans(&prompt, open, close, im_end);
+        assert!(already_looped);
+        assert_eq!(&span[..20], &think_body[..]);
+        assert_eq!(post, tool_body);
+
+        assert_eq!(
+            detect_inter_turn_copy_ban(&think_body[..8], &span, &post, true, true, close),
+            Some(108)
+        );
+        let fresh: Vec<u32> = (500..520).collect();
+        assert_eq!(
+            detect_inter_turn_copy_ban(&fresh, &span, &post, false, true, close),
+            None
+        );
+        // Right after `</think>` when `already_looped`, immediately ban token #0 of `prev_post_think`
+        // (e.g. `<tool_call>`) so the model emits clean text instead of repeating or corrupting a tool call.
+        let cur_at_close = vec![500u32, 501, 151668];
+        assert_eq!(
+            detect_inter_turn_copy_ban(&cur_at_close, &span, &post, true, false, close),
+            Some(200)
+        );
+
+        let params = SamplingParams {
+            temperature: 0.65,
+            top_p: 0.95,
+            ..SamplingParams::default()
+        };
+        let mut seen = std::collections::HashMap::new();
+        let mut rng = 42u64;
+        let mut loop_breaks = 0u32;
+        let mut it_breaks = 0u32;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+        let out = vec![(108u32, 18.0f32), (109, 18.0)];
+        let block = [107u32, 108];
+        let (k, nc, stop) = verify_sequence_block_with_inter_turn(
+            &block,
+            &out,
+            0,
+            true,
+            &params,
+            true,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            10,
+            512,
+            None,
+            Some(108),
+            &mut loop_breaks,
+            &mut it_breaks,
+            |_, buf| {
+                buf.clear();
+                buf.push((108, 18.0));
+                buf.push((777, 5.0));
+            },
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(!stop);
+        assert_eq!(k, 0);
+        assert_eq!(nc, 1);
+        assert_eq!(emitted, vec![777]);
+        assert_eq!(it_breaks, 1);
+        assert_eq!(loop_breaks, 1);
     }
 
     #[test]
