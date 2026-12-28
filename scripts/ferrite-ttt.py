@@ -133,9 +133,10 @@ def main() -> int:
     p_adapt.add_argument("--raw", action="store_true", help="Use raw completion prompt instead of ChatML")
     p_adapt.add_argument("--steps", type=int, default=120, help="Max Micro-TTT epochs (default: 120)")
     p_adapt.add_argument("--lr", type=float, default=0.08, help="Base learning rate (default: 0.08)")
-    p_adapt.add_argument("--margin", type=float, default=10.0, help="Target logit margin (default: 10.0)")
+    p_adapt.add_argument("--margin", type=float, default=14.0, help="Target logit margin (default: 14.0)")
     p_adapt.add_argument("--no-replay", action="store_true", help="Clear earlier replay slots before adapting")
-    p_adapt.add_argument("--append-eos", action="store_true", help="Append <|im_end|> after target")
+    p_adapt.add_argument("--append-eos", dest="append_eos", action="store_true", default=None, help="Append <|im_end|> after target (default: on for ChatML, off for --raw)")
+    p_adapt.add_argument("--no-append-eos", dest="append_eos", action="store_false", help="Do not append <|im_end|> after target")
     p_adapt.add_argument("--save", action="store_true", help="Persist v2 multi-layer safetensors after adapting")
     p_adapt.add_argument("--verify", action="store_true", help="Run before/after greedy chat verification")
     p_adapt.add_argument("--single-mode", action="store_true", help="Adapt only enable_thinking=false")
@@ -187,6 +188,7 @@ def main() -> int:
         last_code = 200
         last_body: dict = {}
         per_prompt: list[dict] = []
+        append_eos = (not args.raw) if args.append_eos is None else args.append_eos
         for idx, pr in enumerate(prompts_to_learn):
             is_last = idx + 1 == len(prompts_to_learn)
             payload: dict = {
@@ -197,7 +199,7 @@ def main() -> int:
                 "margin": args.margin,
                 "replay": (not args.no_replay) if idx == 0 else True,
                 "save": args.save and is_last and (args.raw or args.single_mode),
-                "append_eos": args.append_eos,
+                "append_eos": append_eos,
             }
             if args.raw:
                 payload["prompt"] = pr

@@ -16664,7 +16664,7 @@ impl Gfx1201LiveBackend {
         // hardware stochastic rounding (`v_cvt_sr_fp8_f32`). Unrelated prompts fall
         // below `tau` and take the uniform workgroup early exit with 0 interference.
         let default_a_scale = 0.002f32;
-        let default_b_scale = 0.01f32;
+        let default_b_scale = 0.015f32;
         let default_tau = std::env::var("FERRITE_LORA_LIVE_TAU")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
@@ -16974,14 +16974,23 @@ impl Gfx1201LiveBackend {
             }
         }
         st.active_rows = n;
+        st.b_fp8.fill(0);
         st.desc_words[14] = u32::from(st.active_delta) | ((n as u32) << 16);
         let a_ptr = st.a_fp8.as_ptr();
         let a_len = st.a_fp8.len();
+        let b_ptr = st.b_fp8.as_ptr();
+        let b_len = st.b_fp8.len();
         let flag = st.desc_words[14];
         self.rt.memcpy_htod_async(
             (side_base + LIVE_TTT_A_OFF as u64) as *mut std::ffi::c_void,
             a_ptr.cast(),
             a_len,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_htod_async(
+            (side_base + LIVE_TTT_B_OFF as u64) as *mut std::ffi::c_void,
+            b_ptr.cast(),
+            b_len,
             self.stream.handle(),
         )?;
         let flag_dev = side_base + (LIVE_TTT_DESC_SLOT * LORA_DESC_SLOT_BYTES + 14 * 4) as u64;
@@ -17221,16 +17230,26 @@ impl Gfx1201LiveBackend {
             }
         }
         rl.active_rows = n;
+        rl.b_fp8.fill(0);
         rl.desc_words[14] = u32::from(rl.active_delta) | ((n as u32) << 16);
         let a_ptr = rl.a_fp8.as_ptr();
         let a_len = rl.a_fp8.len();
         let a_off = rl.a_off;
+        let b_ptr = rl.b_fp8.as_ptr();
+        let b_len = rl.b_fp8.len();
+        let b_off = rl.b_off;
         let desc_slot = rl.desc_slot;
         let flag = rl.desc_words[14];
         self.rt.memcpy_htod_async(
             (side_base + a_off as u64) as *mut std::ffi::c_void,
             a_ptr.cast(),
             a_len,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_htod_async(
+            (side_base + b_off as u64) as *mut std::ffi::c_void,
+            b_ptr.cast(),
+            b_len,
             self.stream.handle(),
         )?;
         let flag_dev = side_base + (desc_slot * LORA_DESC_SLOT_BYTES + 14 * 4) as u64;
@@ -17380,7 +17399,7 @@ impl Gfx1201LiveBackend {
                     cur_lr = (cur_lr * 1.10).min(0.50);
                 }
                 prev_checked_loss = ep_avg;
-                if ep >= 4 && loss_first > 1e-9 && ep_avg <= loss_first * 0.005 {
+                if ep >= 8 && loss_first > 1e-9 && ep_avg <= loss_first * 0.001 {
                     break;
                 }
             }
@@ -17458,19 +17477,27 @@ impl Gfx1201LiveBackend {
             let out_gain = rl.scaling * rl.b_scale;
             for k_i in &keys {
                 let mut down = vec![0.0f32; n];
-                for (r, k_r) in keys.iter().enumerate() {
-                    let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
-                    down[r] = if gated_mode {
-                        if sim <= rl.tau {
-                            0.0
-                        } else if sim >= tau_hi {
+                if gated_mode {
+                    let mut best_r = 0usize;
+                    let mut best_sim = f32::NEG_INFINITY;
+                    for (r, k_r) in keys.iter().enumerate() {
+                        let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                        if sim > best_sim {
+                            best_sim = sim;
+                            best_r = r;
+                        }
+                    }
+                    if best_sim > rl.tau {
+                        down[best_r] = if best_sim >= tau_hi {
                             1.0
                         } else {
-                            (sim - rl.tau) * inv_span
-                        }
-                    } else {
-                        sim
-                    };
+                            (best_sim - rl.tau) * inv_span
+                        };
+                    }
+                } else {
+                    for (r, k_r) in keys.iter().enumerate() {
+                        down[r] = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                    }
                 }
                 let mut delta = vec![0.0f32; hidden];
                 for o in 0..hidden {
@@ -17649,7 +17676,12 @@ impl Gfx1201LiveBackend {
                     cur_lr = (cur_lr * 1.10).min(lr_max);
                 }
                 prev_checked_loss = ep_avg;
-                if ep >= 4 && loss_first > 1e-9 && ep_avg <= loss_first * 0.005 {
+                let stop_ok = if gated_mode {
+                    ep >= 8 && loss_first > 1e-9 && ep_avg <= loss_first * 0.001
+                } else {
+                    ep >= 4 && loss_first > 1e-9 && ep_avg <= loss_first * 0.005
+                };
+                if stop_ok {
                     break;
                 }
             }
@@ -17729,19 +17761,27 @@ impl Gfx1201LiveBackend {
         let mut pairs = Vec::with_capacity(n);
         for k_i in &keys {
             let mut down = vec![0.0f32; n];
-            for (r, k_r) in keys.iter().enumerate() {
-                let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
-                down[r] = if gated_mode {
-                    if sim <= st.tau {
-                        0.0
-                    } else if sim >= tau_hi {
+            if gated_mode {
+                let mut best_r = 0usize;
+                let mut best_sim = f32::NEG_INFINITY;
+                for (r, k_r) in keys.iter().enumerate() {
+                    let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                    if sim > best_sim {
+                        best_sim = sim;
+                        best_r = r;
+                    }
+                }
+                if best_sim > st.tau {
+                    down[best_r] = if best_sim >= tau_hi {
                         1.0
                     } else {
-                        (sim - st.tau) * inv_span
-                    }
-                } else {
-                    sim
-                };
+                        (best_sim - st.tau) * inv_span
+                    };
+                }
+            } else {
+                for (r, k_r) in keys.iter().enumerate() {
+                    down[r] = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                }
             }
             let mut delta = vec![0.0f32; hidden];
             for o in 0..hidden {
@@ -17786,7 +17826,7 @@ impl Gfx1201LiveBackend {
             st.active_rows = 0;
             st.active_delta = false;
             st.a_scale = 0.002f32;
-            st.b_scale = 0.01f32;
+            st.b_scale = 0.015f32;
             st.tau = default_tau;
             st.desc_words[12] = st.a_scale.to_bits();
             st.desc_words[13] = st.b_scale.to_bits();
