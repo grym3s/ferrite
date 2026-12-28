@@ -3187,41 +3187,40 @@ fn inter_turn_loop_guard_enabled() -> bool {
     })
 }
 
-/// Extract the immediately preceding assistant turn's token span (tokens after
-/// `<think>` up to `<|im_end|>`, capped to 512 tokens), its post-`</think>` body
-/// slice, and whether the two most recent assistant turns already repeated
-/// identically (prefix or tail). Used to break inter-turn induction-head loops
-/// before a model copies the same `<think>` block and tool call hundreds of times.
+/// Extract up to the last 2 prior assistant turns (`span0`, `post0`, `span1`, `post1`)
+/// and scan up to the last 6 assistant turns to detect Period-1 (`A, A`), Period-2
+/// (`A, B, A, B`), or Period-3 (`A, B, C, A, B, C`) inter-turn alternating loops.
 fn extract_prev_assistant_spans(
     prompt_ids: &[u32],
     think_open_id: Option<u32>,
     think_close_id: Option<u32>,
     im_end_id: Option<u32>,
-) -> (Vec<u32>, Vec<u32>, bool) {
+) -> (Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>, bool) {
     const MAX_SPAN: usize = 512;
+    const MAX_LOOKBACK_TURNS: usize = 6;
     let Some(open_id) = think_open_id else {
-        return (Vec::new(), Vec::new(), false);
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
     };
     if prompt_ids.len() < 8 {
-        return (Vec::new(), Vec::new(), false);
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
     }
     // Exclude the generation prompt's trailing `<|im_start|>assistant\n<think>`.
     let search_end = prompt_ids.len().saturating_sub(2);
-    let mut opens: [usize; 2] = [0, 0];
+    let mut opens = [0usize; MAX_LOOKBACK_TURNS];
     let mut found = 0usize;
     for i in (0..search_end).rev() {
         if prompt_ids[i] == open_id {
             opens[found] = i;
             found += 1;
-            if found == 2 {
+            if found == MAX_LOOKBACK_TURNS {
                 break;
             }
         }
     }
     if found == 0 {
-        return (Vec::new(), Vec::new(), false);
+        return (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false);
     }
-    let slice_span = |open_idx: usize| -> Vec<u32> {
+    let slice_span = |open_idx: usize| -> (Vec<u32>, Vec<u32>) {
         let start = open_idx + 1;
         let max_end = (start + MAX_SPAN).min(search_end);
         let mut end = max_end;
@@ -3233,50 +3232,57 @@ fn extract_prev_assistant_spans(
                 }
             }
         }
-        prompt_ids[start..end].to_vec()
-    };
-    let span1 = slice_span(opens[0]);
-    let post_think1 = if let Some(close_id) = think_close_id {
-        span1
-            .iter()
-            .position(|&t| t == close_id)
-            .map(|idx| span1[idx + 1..].to_vec())
-            .unwrap_or_default()
-    } else {
-        Vec::new()
-    };
-    let prev_already_looped = if found == 2 {
-        let span2 = slice_span(opens[1]);
-        let prefix_same =
-            span1.len() >= 16 && span2.len() >= 16 && span1[..16] == span2[..16];
-        let tail_same = span1.len() >= 20
-            && span2.len() >= 20
-            && span1[span1.len() - 20..] == span2[span2.len() - 20..];
-        let post_same = if let Some(close_id) = think_close_id {
-            let post2 = span2
-                .iter()
+        let span = prompt_ids[start..end].to_vec();
+        let post = if let Some(close_id) = think_close_id {
+            span.iter()
                 .position(|&t| t == close_id)
-                .map(|idx| &span2[idx + 1..])
-                .unwrap_or(&[]);
-            post_think1.len() >= 12 && post2.len() >= 12 && post_think1 == post2
+                .map(|idx| span[idx + 1..].to_vec())
+                .unwrap_or_default()
         } else {
-            false
+            Vec::new()
         };
-        prefix_same || tail_same || post_same
-    } else {
-        false
+        (span, post)
     };
-    (span1, post_think1, prev_already_looped)
+    let spans: Vec<(Vec<u32>, Vec<u32>)> = opens[..found].iter().map(|&idx| slice_span(idx)).collect();
+    let spans_match = |a: &(Vec<u32>, Vec<u32>), b: &(Vec<u32>, Vec<u32>)| -> bool {
+        let (sa, pa) = a;
+        let (sb, pb) = b;
+        let prefix_same = sa.len() >= 16 && sb.len() >= 16 && sa[..16] == sb[..16];
+        let tail_same = sa.len() >= 20
+            && sb.len() >= 20
+            && sa[sa.len() - 20..] == sb[sb.len() - 20..];
+        let post_same = pa.len() >= 12 && pb.len() >= 12 && pa == pb;
+        prefix_same || tail_same || post_same
+    };
+    let mut prev_already_looped = false;
+    // Detect Period-1 (`0 == 1`), Period-2 (`0 == 2` or `1 == 3`), or Period-3 (`0 == 3` etc.)
+    // across the last 6 assistant turns.
+    'outer: for i in 0..spans.len().min(2) {
+        for j in (i + 1)..spans.len() {
+            if spans_match(&spans[i], &spans[j]) {
+                prev_already_looped = true;
+                break 'outer;
+            }
+        }
+    }
+    let (span0, post0) = spans[0].clone();
+    let (span1, post1) = if spans.len() >= 2 {
+        spans[1].clone()
+    } else {
+        (Vec::new(), Vec::new())
+    };
+    (span0, post0, span1, post1, prev_already_looped)
 }
 
 /// Detect when the current generation is verbatim-copying the previous assistant
-/// turn's `<think>` reasoning or (after 2+ consecutive repeated turns) its exact
-/// post-`</think>` tool call / reply. Returns `Some(banned_next_tok)` to steer
-/// the model off the induction-head rail with zero false positives on fresh turns.
+/// turn's `<think>` reasoning or (after Period-1/2/3 repeated turns) either of
+/// the last 2 prior turns' `<think>` or post-`</think>` tool call / reply.
 fn detect_inter_turn_copy_ban(
     committed: &[u32],
     prev_asst: &[u32],
     prev_post_think: &[u32],
+    prev2_asst: &[u32],
+    prev2_post_think: &[u32],
     prev_already_looped: bool,
     in_think: bool,
     think_close_id: Option<u32>,
@@ -3285,42 +3291,49 @@ fn detect_inter_turn_copy_ban(
         return None;
     }
     let n = committed.len();
-    // Rule 1: Inside `<think>`, prevent copying the previous turn's `<think>` opener
-    // verbatim past 12 tokens (8 tokens if two prior turns already looped).
-    let think_min = if prev_already_looped { 8 } else { 12 };
-    if in_think && n >= think_min && n < prev_asst.len() && committed == &prev_asst[..n] {
-        return Some(prev_asst[n]);
-    }
-    // Rule 2: Once 2+ consecutive turns already looped, block starting the exact
-    // same post-`</think>` response/tool-call right at token 0 after `</think>`
-    // (preventing partial/malformed `<tool_call>\n<function=...>` loops), and
-    // block any 12-token sliding verbatim window of `prev_asst`.
-    if prev_already_looped {
-        if !in_think
-            && let Some(close_id) = think_close_id
-            && let Some(close_pos) = committed.iter().position(|&t| t == close_id)
-        {
-            let cur_post = &committed[close_pos + 1..];
-            if cur_post.len() < prev_post_think.len()
-                && cur_post.len() <= 8
-                && cur_post == &prev_post_think[..cur_post.len()]
-            {
-                return Some(prev_post_think[cur_post.len()]);
-            }
+    let check_one = |span: &[u32], post: &[u32], strict_looped: bool| -> Option<u32> {
+        if span.is_empty() {
+            return None;
         }
-        if n >= 12 && prev_asst.len() > 12 {
-            let tail = &committed[n - 12..];
-            for j in 0..prev_asst.len() - 12 {
-                if &prev_asst[j..j + 12] == tail {
-                    return Some(prev_asst[j + 12]);
+        let think_min = if strict_looped { 8 } else { 12 };
+        if in_think && n >= think_min && n < span.len() && committed == &span[..n] {
+            return Some(span[n]);
+        }
+        if strict_looped {
+            if !in_think
+                && let Some(close_id) = think_close_id
+                && let Some(close_pos) = committed.iter().position(|&t| t == close_id)
+            {
+                let cur_post = &committed[close_pos + 1..];
+                if cur_post.len() < post.len()
+                    && cur_post.len() <= 8
+                    && cur_post == &post[..cur_post.len()]
+                {
+                    return Some(post[cur_post.len()]);
+                }
+            }
+            if n >= 12 && span.len() > 12 {
+                let tail = &committed[n - 12..];
+                for j in 0..span.len() - 12 {
+                    if &span[j..j + 12] == tail {
+                        return Some(span[j + 12]);
+                    }
                 }
             }
         }
+        if n >= 28 && n < span.len() && committed == &span[..n] {
+            return Some(span[n]);
+        }
+        None
+    };
+
+    if let Some(ban) = check_one(prev_asst, prev_post_think, prev_already_looped) {
+        return Some(ban);
     }
-    // Rule 3: Even without prior duplicates, never copy >= 28 consecutive tokens
-    // verbatim from token 0 of the immediately preceding assistant turn.
-    if n >= 28 && n < prev_asst.len() && committed == &prev_asst[..n] {
-        return Some(prev_asst[n]);
+    // When an alternating loop (`A -> B -> A -> B`) is active, also check against
+    // the second-to-last turn `A` so wakeup Turn 1 cannot re-fire `A`.
+    if prev_already_looped {
+        return check_one(prev2_asst, prev2_post_think, true);
     }
     None
 }
@@ -3866,6 +3879,8 @@ struct ActiveSeq {
     loop_stopped: bool,
     prev_asst_tokens: Vec<u32>,
     prev_asst_post_think: Vec<u32>,
+    prev2_asst_tokens: Vec<u32>,
+    prev2_asst_post_think: Vec<u32>,
     prev_already_looped: bool,
 
     t0: std::time::Instant,
@@ -4734,17 +4749,22 @@ fn admit_pending_requests(
         };
         let in_think =
             st.think_open_id.is_some() && req.prompt_ids.last().copied() == st.think_open_id;
-        let (prev_asst_tokens, prev_asst_post_think, prev_already_looped) =
-            if inter_turn_loop_guard_enabled() {
-                extract_prev_assistant_spans(
-                    &req.prompt_ids,
-                    st.think_open_id,
-                    st.think_close_id,
-                    st.im_end_id,
-                )
-            } else {
-                (Vec::new(), Vec::new(), false)
-            };
+        let (
+            prev_asst_tokens,
+            prev_asst_post_think,
+            prev2_asst_tokens,
+            prev2_asst_post_think,
+            prev_already_looped,
+        ) = if inter_turn_loop_guard_enabled() {
+            extract_prev_assistant_spans(
+                &req.prompt_ids,
+                st.think_open_id,
+                st.think_close_id,
+                st.im_end_id,
+            )
+        } else {
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), false)
+        };
         let mut ple_state = PleState::cold();
         ple_state.ids = outcome.ple_ids;
         let active_c_now = slots.iter().filter(|s| s.is_some()).count() + 1;
@@ -4773,6 +4793,8 @@ fn admit_pending_requests(
             loop_stopped: false,
             prev_asst_tokens,
             prev_asst_post_think,
+            prev2_asst_tokens,
+            prev2_asst_post_think,
             prev_already_looped,
             t0,
             ttft: std::time::Duration::ZERO,
@@ -6065,6 +6087,8 @@ fn step_decode_c1(
             &seq.committed,
             &seq.prev_asst_tokens,
             &seq.prev_asst_post_think,
+            &seq.prev2_asst_tokens,
+            &seq.prev2_asst_post_think,
             seq.prev_already_looped,
             seq.in_think,
             st.think_close_id,
@@ -6950,6 +6974,8 @@ fn step_decode_batch(
                 &seq.committed,
                 &seq.prev_asst_tokens,
                 &seq.prev_asst_post_think,
+                &seq.prev2_asst_tokens,
+                &seq.prev2_asst_post_think,
                 seq.prev_already_looped,
                 seq.in_think,
                 st.think_close_id,
@@ -12163,27 +12189,72 @@ mod tests {
         }
         prompt.push(151667);
 
-        let (span, post, already_looped) =
+        let (span, post, span2, post2, already_looped) =
             extract_prev_assistant_spans(&prompt, open, close, im_end);
         assert!(already_looped);
         assert_eq!(&span[..20], &think_body[..]);
         assert_eq!(post, tool_body);
 
         assert_eq!(
-            detect_inter_turn_copy_ban(&think_body[..8], &span, &post, true, true, close),
+            detect_inter_turn_copy_ban(
+                &think_body[..8],
+                &span,
+                &post,
+                &span2,
+                &post2,
+                true,
+                true,
+                close,
+            ),
             Some(108)
         );
         let fresh: Vec<u32> = (500..520).collect();
         assert_eq!(
-            detect_inter_turn_copy_ban(&fresh, &span, &post, false, true, close),
+            detect_inter_turn_copy_ban(&fresh, &span, &post, &span2, &post2, false, true, close),
             None
         );
         // Right after `</think>` when `already_looped`, immediately ban token #0 of `prev_post_think`
         // (e.g. `<tool_call>`) so the model emits clean text instead of repeating or corrupting a tool call.
         let cur_at_close = vec![500u32, 501, 151668];
         assert_eq!(
-            detect_inter_turn_copy_ban(&cur_at_close, &span, &post, true, false, close),
+            detect_inter_turn_copy_ban(
+                &cur_at_close,
+                &span,
+                &post,
+                &span2,
+                &post2,
+                true,
+                false,
+                close,
+            ),
             Some(200)
+        );
+
+        // Period-2 alternating loop (`A -> B -> A -> B`): detect immediately and block re-firing `A`.
+        let think_a: Vec<u32> = (1000..1020).collect();
+        let tool_a: Vec<u32> = (2000..2016).collect();
+        let think_b: Vec<u32> = (3000..3020).collect();
+        let text_b: Vec<u32> = (4000..4016).collect();
+        let mut alt_prompt = vec![1u32, 2, 3];
+        for _ in 0..2 {
+            alt_prompt.push(151667);
+            alt_prompt.extend_from_slice(&think_a);
+            alt_prompt.push(151668);
+            alt_prompt.extend_from_slice(&tool_a);
+            alt_prompt.push(151645);
+            alt_prompt.push(151667);
+            alt_prompt.extend_from_slice(&think_b);
+            alt_prompt.push(151668);
+            alt_prompt.extend_from_slice(&text_b);
+            alt_prompt.push(151645);
+        }
+        alt_prompt.push(151667);
+        let (as0, ap0, as1, ap1, alt_looped) =
+            extract_prev_assistant_spans(&alt_prompt, open, close, im_end);
+        assert!(alt_looped);
+        assert_eq!(
+            detect_inter_turn_copy_ban(&think_a[..8], &as0, &ap0, &as1, &ap1, true, true, close),
+            Some(1008)
         );
 
         let params = SamplingParams {
