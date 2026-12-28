@@ -7852,7 +7852,12 @@ fn execute_live_ttt_request(
             }
             const MAX_TTT_TARGET_TOKENS: usize = 24;
             const MAX_TTT_TOTAL_TOKENS: usize = 16_384;
-            let max_replay_entries = st.backend.live_ttt_status().rank.clamp(16, 64);
+            let max_replay_entries = st
+                .backend
+                .live_ttt_status()
+                .rank
+                .clamp(1, 64)
+                .min(st.backend.live_ttt_status().rank);
             let k = req.target_ids.len().min(MAX_TTT_TARGET_TOKENS);
             let target_ids = &req.target_ids[..k];
             if req.prompt_ids.len() + k > st.max_prompt.min(MAX_TTT_TOTAL_TOKENS) {

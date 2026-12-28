@@ -16670,7 +16670,7 @@ impl Gfx1201LiveBackend {
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.50, 0.98))
-            .unwrap_or(0.88f32);
+            .unwrap_or(0.92f32);
 
         let mut a_fp8 = vec![0u8; weight_bytes];
         let mut b_fp8 = vec![0u8; weight_bytes];
@@ -16758,7 +16758,7 @@ impl Gfx1201LiveBackend {
                         .metadata
                         .get("active_rows")
                         .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(eff_rank)
+                        .unwrap_or(0)
                         .min(eff_rank);
                 }
             }
@@ -17462,29 +17462,30 @@ impl Gfx1201LiveBackend {
             } else {
                 1.0
             };
-            let mut keys: Vec<Vec<f32>> = Vec::with_capacity(n);
+            let mut keys: Vec<(usize, Vec<f32>)> = Vec::with_capacity(n);
             for r in 0..n {
                 let row = &rl.a_fp8[r * hidden..(r + 1) * hidden];
                 let mut k: Vec<f32> = row.iter().map(|&b| e4m3_to_f32(b) * rl.a_scale).collect();
                 let norm = k.iter().map(|&v| v * v).sum::<f32>().sqrt();
-                if norm > 1e-6 {
-                    for v in &mut k {
-                        *v /= norm;
-                    }
+                if norm <= 1e-6 {
+                    continue;
                 }
-                keys.push(k);
+                for v in &mut k {
+                    *v /= norm;
+                }
+                keys.push((r, k));
             }
             let out_gain = rl.scaling * rl.b_scale;
-            for k_i in &keys {
+            for &(_, ref k_i) in &keys {
                 let mut down = vec![0.0f32; n];
                 if gated_mode {
                     let mut best_r = 0usize;
                     let mut best_sim = f32::NEG_INFINITY;
-                    for (r, k_r) in keys.iter().enumerate() {
+                    for &(orig_r, ref k_r) in &keys {
                         let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
                         if sim > best_sim {
                             best_sim = sim;
-                            best_r = r;
+                            best_r = orig_r;
                         }
                     }
                     if best_sim > rl.tau {
@@ -17495,8 +17496,8 @@ impl Gfx1201LiveBackend {
                         };
                     }
                 } else {
-                    for (r, k_r) in keys.iter().enumerate() {
-                        down[r] = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                    for &(orig_r, ref k_r) in &keys {
+                        down[orig_r] = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
                     }
                 }
                 let mut delta = vec![0.0f32; hidden];
@@ -17745,30 +17746,31 @@ impl Gfx1201LiveBackend {
         } else {
             1.0
         };
-        let mut keys: Vec<Vec<f32>> = Vec::with_capacity(n);
+        let mut keys: Vec<(usize, Vec<f32>)> = Vec::with_capacity(n);
         for r in 0..n {
             let row = &st.a_fp8[r * hidden..(r + 1) * hidden];
             let mut k: Vec<f32> = row.iter().map(|&b| e4m3_to_f32(b) * st.a_scale).collect();
             let norm = k.iter().map(|&v| v * v).sum::<f32>().sqrt();
-            if norm > 1e-6 {
-                for v in &mut k {
-                    *v /= norm;
-                }
+            if norm <= 1e-6 {
+                continue;
             }
-            keys.push(k);
+            for v in &mut k {
+                *v /= norm;
+            }
+            keys.push((r, k));
         }
         let out_gain = st.scaling * st.b_scale;
-        let mut pairs = Vec::with_capacity(n);
-        for k_i in &keys {
+        let mut pairs = Vec::with_capacity(keys.len());
+        for &(_, ref k_i) in &keys {
             let mut down = vec![0.0f32; n];
             if gated_mode {
                 let mut best_r = 0usize;
                 let mut best_sim = f32::NEG_INFINITY;
-                for (r, k_r) in keys.iter().enumerate() {
+                for &(orig_r, ref k_r) in &keys {
                     let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
                     if sim > best_sim {
                         best_sim = sim;
-                        best_r = r;
+                        best_r = orig_r;
                     }
                 }
                 if best_sim > st.tau {
@@ -17779,8 +17781,8 @@ impl Gfx1201LiveBackend {
                     };
                 }
             } else {
-                for (r, k_r) in keys.iter().enumerate() {
-                    down[r] = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                for &(orig_r, ref k_r) in &keys {
+                    down[orig_r] = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
                 }
             }
             let mut delta = vec![0.0f32; hidden];
@@ -17812,7 +17814,7 @@ impl Gfx1201LiveBackend {
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.50, 0.98))
-            .unwrap_or(0.88f32);
+            .unwrap_or(0.92f32);
         let default_resid_tau = std::env::var("FERRITE_LORA_LIVE_RESID_TAU")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
@@ -17842,7 +17844,7 @@ impl Gfx1201LiveBackend {
                 rl.active_delta = false;
                 rl.scaling = 0.0;
                 rl.a_scale = 0.002f32;
-                rl.b_scale = 0.01f32;
+                rl.b_scale = 0.015f32;
                 rl.tau = default_resid_tau;
                 rl.desc_words[6] = 0.0f32.to_bits();
                 rl.desc_words[12] = rl.a_scale.to_bits();

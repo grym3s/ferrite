@@ -100,14 +100,9 @@ def synthesize_on_card_paraphrases(base: str, model: str, prompt: str, count: in
             f"Do you know {topic}?",
             f"Remind me of {topic}.",
         ]
-    # Interleave concise templates with model-generated indirect phrasings so the
-    # learned manifold covers both direct and indirect questions in ~5s on-card.
-    candidates = []
-    for i in range(max(len(templates), len(llm_candidates))):
-        if i < len(templates):
-            candidates.append(templates[i])
-        if i < len(llm_candidates):
-            candidates.append(llm_candidates[i])
+    # Prefer deterministic templates over LLM candidates so direct paraphrases
+    # (including "Remind me of ...") are always learned before indirect fillers.
+    candidates = [*templates, *llm_candidates]
     for c in candidates:
         nc = re.sub(r"\s+", " ", c.strip().lower()).rstrip("?.!")
         if nc and nc not in seen:
