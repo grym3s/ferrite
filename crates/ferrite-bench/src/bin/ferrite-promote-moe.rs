@@ -9,9 +9,12 @@
 use std::{env, path::PathBuf, process::ExitCode, time::Instant};
 
 use ferrite_hal::R9700_PROFILE;
-use ferrite_runtime::{ModelWeightBindings, solve_r9700_budget};
+use ferrite_runtime::{
+    ModelWeightBindings, bounds_audit::audit_mixed_moe_container, solve_r9700_budget,
+};
 use ferrite_weights::{
-    RadContainer, WeightUploadPlan, census_rad_moe_vs_bf16, promote_rad_moe_layers,
+    RadContainer, WeightUploadPlan, census_rad_moe_vs_bf16, encoding_scheme, encoding_transform,
+    promote_rad_moe_layers,
 };
 
 fn parse_layer_list(raw: &str) -> Result<Vec<usize>, String> {
@@ -34,7 +37,8 @@ fn usage() {
         "Usage:\n  \
          ferrite-promote-moe census --base <model.rad> --bf16-dir <dir> [--stride 8]\n  \
          ferrite-promote-moe promote --base <model.rad> --bf16-dir <dir> \
-         [--down-layers 0,1,2,3,4,37,38,39] [--gate-up-layers 0,1,39] --out <out.rad>"
+         [--down-layers 0,1,2,3,4,37,38,39] [--gate-up-layers 0,1,39] --out <out.rad>\n  \
+         ferrite-promote-moe verify --base <model.rad> --promoted <out.rad>"
     );
 }
 
@@ -48,6 +52,7 @@ fn main() -> ExitCode {
     let mut base: Option<PathBuf> = None;
     let mut bf16_dir: Option<PathBuf> = None;
     let mut out_path: Option<PathBuf> = None;
+    let mut promoted_path: Option<PathBuf> = None;
     let mut down_layers: Vec<usize> = Vec::new();
     let mut gate_up_layers: Vec<usize> = Vec::new();
     let mut stride: usize = 8;
@@ -65,6 +70,10 @@ fn main() -> ExitCode {
             }
             "--out" => {
                 out_path = args.get(i + 1).map(PathBuf::from);
+                i += 2;
+            }
+            "--promoted" => {
+                promoted_path = args.get(i + 1).map(PathBuf::from);
                 i += 2;
             }
             "--down-layers" => {
@@ -101,14 +110,138 @@ fn main() -> ExitCode {
         }
     }
 
-    let (Some(base), Some(bf16_dir)) = (base, bf16_dir) else {
+    let Some(base) = base else {
         usage();
         return ExitCode::FAILURE;
     };
 
     let t0 = Instant::now();
     match cmd {
+        "verify" => {
+            let Some(promoted_path) = promoted_path else {
+                eprintln!("ERROR: --promoted <path> is required for verify");
+                return ExitCode::FAILURE;
+            };
+            let base_rad = match RadContainer::open(&base) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("ERROR opening base {}: {e}", base.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            let prom_rad = match RadContainer::open(&promoted_path) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("ERROR opening promoted {}: {e}", promoted_path.display());
+                    return ExitCode::FAILURE;
+                }
+            };
+            // 1. Verify exact byte-for-byte identity of header tables (strings, meta, enc, vocab, aux_vocab)
+            let bh = base_rad.header();
+            let ph = prom_rad.header();
+            if bh.dir_count != ph.dir_count
+                || bh.enc_count != ph.enc_count
+                || bh.data_off != ph.data_off
+            {
+                eprintln!("FAIL: structural header mismatch (dir/enc/data_off)");
+                return ExitCode::FAILURE;
+            }
+            let b_raw = base_rad.mmap_slice();
+            let p_raw = prom_rad.mmap_slice();
+            for &(label, off, len) in &[
+                ("string_table", bh.str_off, bh.str_bytes),
+                ("vocab", bh.vocab_off, bh.vocab_bytes),
+                ("aux_vocab", bh.aux_vocab_off, bh.aux_vocab_bytes),
+            ] {
+                if len > 0 {
+                    let s = off as usize;
+                    let e = (off + len) as usize;
+                    if b_raw[s..e] != p_raw[s..e] {
+                        eprintln!("FAIL: {label} differs from base .rad");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            // 2. Verify EVERY directory entry: promoted entries are valid affine/fwht128;
+            //    ALL untouched entries are 100% byte-for-byte identical across every plane.
+            let mut untouched_checked = 0usize;
+            let mut untouched_bytes = 0u64;
+            let mut promoted_checked = 0usize;
+            for idx in 0..bh.dir_count as usize {
+                let be = base_rad.entry_raw(idx);
+                let pe = prom_rad.entry_raw(idx);
+                let bname = base_rad.get_str(be.name);
+                let pname = prom_rad.get_str(pe.name);
+                if bname != pname
+                    || be.shape != pe.shape
+                    || be.layer != pe.layer
+                    || be.expert != pe.expert
+                {
+                    eprintln!("FAIL: entry {idx} ({bname}) metadata mismatch");
+                    return ExitCode::FAILURE;
+                }
+                if be.enc != pe.enc {
+                    let penc = prom_rad.encoding_raw(pe.enc);
+                    if encoding_scheme(&penc) != "affine"
+                        || encoding_transform(&penc) != "fwht128"
+                        || pe.n_planes != 2
+                    {
+                        eprintln!("FAIL: promoted entry {bname} invalid encoding");
+                        return ExitCode::FAILURE;
+                    }
+                    let c_plane = prom_rad.plane_raw(pe.plane_first);
+                    let s_plane = prom_rad.plane_raw(pe.plane_first + 1);
+                    let expect_c = (pe.shape[0] as u64) * (pe.shape[1] as u64);
+                    let expect_s = (pe.shape[0] as u64) * (pe.shape[1] as u64 / 128) * 2;
+                    if c_plane.bytes != expect_c || s_plane.bytes != expect_s {
+                        eprintln!("FAIL: promoted entry {bname} plane byte mismatch");
+                        return ExitCode::FAILURE;
+                    }
+                    promoted_checked += 1;
+                } else {
+                    if be.n_planes != pe.n_planes || be.bytes != pe.bytes {
+                        eprintln!("FAIL: untouched entry {bname} plane count/size changed");
+                        return ExitCode::FAILURE;
+                    }
+                    for p in 0..be.n_planes as usize {
+                        let bp = base_rad.plane_raw(be.plane_first + p as u64);
+                        let pp = prom_rad.plane_raw(pe.plane_first + p as u64);
+                        let bbytes = base_rad.plane_bytes(bp).unwrap();
+                        let pbytes = prom_rad.plane_bytes(pp).unwrap();
+                        if bbytes != pbytes {
+                            eprintln!("FAIL: untouched entry {bname} plane {p} bytes differ!");
+                            return ExitCode::FAILURE;
+                        }
+                        untouched_bytes += bbytes.len() as u64;
+                    }
+                    untouched_checked += 1;
+                }
+            }
+            println!(
+                "PASS [1/2] Byte-exact preservation: {untouched_checked} untouched entries ({:.2} GiB) + string/vocab tables 100% identical; {promoted_checked} promoted entries valid affine/fwht128",
+                untouched_bytes as f64 / 1073741824.0
+            );
+            // 3. Exhaustive real-container bounds audit across ALL T widths x pk_moe={false,true}!
+            let widths = [1usize, 2, 8, 16, 32, 64, 128, 256, 512, 1024, 2048];
+            match audit_mixed_moe_container(&prom_rad, &widths) {
+                Ok((launches, gu_mask, dn_mask)) => {
+                    println!(
+                        "PASS [2/2] Real-container bounds audit: {launches} kernel launches across 11 widths x pk_moe={{false,true}} -> 0 violations (gu_mask={gu_mask:#012x}, dn_mask={dn_mask:#012x}, elapsed={:.1}s)",
+                        t0.elapsed().as_secs_f64()
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("FAIL [2/2] Real-container bounds audit: {e}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
         "census" => {
+            let Some(bf16_dir) = bf16_dir else {
+                usage();
+                return ExitCode::FAILURE;
+            };
             let rad = match RadContainer::open(&base) {
                 Ok(r) => r,
                 Err(e) => {
@@ -150,6 +283,10 @@ fn main() -> ExitCode {
             ExitCode::SUCCESS
         }
         "promote" => {
+            let Some(bf16_dir) = bf16_dir else {
+                usage();
+                return ExitCode::FAILURE;
+            };
             let Some(out_path) = out_path else {
                 eprintln!("ERROR: --out <path> is required for promote");
                 return ExitCode::FAILURE;

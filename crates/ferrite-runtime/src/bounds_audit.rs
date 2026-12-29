@@ -490,6 +490,65 @@ pub fn audit_live_tapes(rad: &RadContainer, t_values: &[usize]) -> Result<AuditR
     Ok(AuditReport { audits, facts })
 }
 
+/// Fail-closed CPU bounds audit for a real `.rad` container across all
+/// requested batch widths `t_values` and `pk_moe ∈ {false, true}`, honoring
+/// the container's resolved `gdn_in_proj_affine_i8`, `qsa_qg_proj_affine_i8`,
+/// `moe_gate_up_i8_mask`, and `moe_down_i8_mask`.
+/// Returns total audited kernel launches on success, or an error describing
+/// the first out-of-bounds span violation.
+pub fn audit_mixed_moe_container(
+    rad: &RadContainer,
+    t_values: &[usize],
+) -> Result<(usize, u64, u64), String> {
+    let cfg = Qwen4ModelConfig::from_rad(rad);
+    let plan =
+        WeightUploadPlan::build(rad, R9700_PROFILE.vram_bytes).map_err(|e| format!("plan: {e}"))?;
+    let mut total_launches = 0usize;
+    let mut gu_mask = 0u64;
+    let mut dn_mask = 0u64;
+    for &t in t_values {
+        let geo = build_geometry(rad, &cfg, &plan, t, 1)?;
+        gu_mask = geo.bindings.moe_gate_up_i8_mask;
+        dn_mask = geo.bindings.moe_down_i8_mask;
+        let opts = crate::forward_plan::ForwardPlanOptions {
+            gdn_in_proj_affine_i8: geo.bindings.gdn_in_proj_affine_i8,
+            qsa_qg_proj_affine_i8: geo.bindings.qsa_qg_proj_affine_i8,
+            moe_gate_up_i8_mask: gu_mask,
+            moe_down_i8_mask: dn_mask,
+            ..crate::forward_plan::ForwardPlanOptions::default()
+        };
+        for &pk_moe in &[false, true] {
+            let tape = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+                &cfg,
+                t,
+                0,
+                cfg.n_layers,
+                true,
+                false,
+                false,
+                pk_moe,
+                true,
+                true,
+                false,
+                true,
+                false,
+                opts,
+            );
+            let audit = audit_tape_with_options(
+                rad, &cfg, &plan, "exact", t, &tape, &geo, 1, 0, 0, pk_moe, false,
+            )?;
+            if let Some(v) = audit.violations.first() {
+                return Err(format!(
+                    "bounds violation at T={t} pk_moe={pk_moe}: {v:?} ({} total)",
+                    audit.violations.len()
+                ));
+            }
+            total_launches += tape.steps.len();
+        }
+    }
+    Ok((total_launches, gu_mask, dn_mask))
+}
+
 /// ferrited `EXACT_PREFILL_CHUNK` (mirrored; the audit reproduces the
 /// one-shot daemon's prefill chunk width, it does not own it). Wave 79B:
 /// the live-serve path widened to [`SERVE_PREFILL_T`] —
