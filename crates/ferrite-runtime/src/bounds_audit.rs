@@ -2905,6 +2905,86 @@ fn kernel_spans(
                 span("out_slot_bf16", u(9), slots * hid * 2),
             ]
         }
+        // Per-layer AffineI8Bf16 grouped MoE gate_up (12 args, M=16/64/128).
+        "ferrite_moe_i8_gate_up_grouped_m16"
+        | "ferrite_moe_i8_gate_up_grouped_m64"
+        | "ferrite_moe_i8_gate_up_grouped_m128"
+            if a.count() == 12 =>
+        {
+            let k = a.at_u32(9) as u64;
+            let inter = a.at_u32(10) as u64;
+            let stride = a.at_u64(11);
+            let slots = t64 * TOP_K;
+            let (mg, m_grp) = match kernel {
+                "ferrite_moe_i8_gate_up_grouped_m128" => (
+                    crate::gfx1201_backend::exact_moe_max_groups_m128(t64 as u32) as u64,
+                    128u64,
+                ),
+                "ferrite_moe_i8_gate_up_grouped_m64" => (
+                    crate::gfx1201_backend::exact_moe_max_groups_m64(t64 as u32) as u64,
+                    64u64,
+                ),
+                _ => (
+                    crate::gfx1201_backend::exact_moe_max_groups(t64 as u32) as u64,
+                    16u64,
+                ),
+            };
+            let sc_bytes = 2 * inter * (k / 128) * 2;
+            vec![
+                span("x_i8", u(0), t64 * k),
+                span("x_scales", u(1), t64 * (k / 128) * 4),
+                span("codes", u(2), N_EXPERTS * stride),
+                span("w_scales", u(3), (N_EXPERTS - 1) * stride + sc_bytes),
+                span("grp_exp_ids", u(4), mg * 4),
+                span("grp_counts", u(5), mg * 4),
+                span("grp_tok_ids", u(6), mg * m_grp * 4),
+                span("grp_out_slots", u(7), mg * m_grp * 4),
+                span("out_bf16", u(8), slots * inter * 4),
+            ]
+        }
+        // Per-layer AffineI8Bf16 grouped MoE down (12 args, M=16/64/128, f32 or bf16 slots).
+        "ferrite_moe_i8_down_grouped_m16_f32"
+        | "ferrite_moe_i8_down_grouped_m64_f32"
+        | "ferrite_moe_i8_down_grouped_m128_f32"
+        | "ferrite_moe_i8_down_grouped_m64_bf16"
+        | "ferrite_moe_i8_down_grouped_m128_bf16"
+            if a.count() == 12 =>
+        {
+            let hid = a.at_u32(9) as u64;
+            let inter = a.at_u32(10) as u64;
+            let stride = a.at_u64(11);
+            let slots = t64 * TOP_K;
+            let is_bf16 = kernel.ends_with("_bf16");
+            let (mg, m_grp) = if kernel.contains("_m128_") {
+                (
+                    crate::gfx1201_backend::exact_moe_max_groups_m128(t64 as u32) as u64,
+                    128u64,
+                )
+            } else if kernel.contains("_m64_") {
+                (
+                    crate::gfx1201_backend::exact_moe_max_groups_m64(t64 as u32) as u64,
+                    64u64,
+                )
+            } else {
+                (
+                    crate::gfx1201_backend::exact_moe_max_groups(t64 as u32) as u64,
+                    16u64,
+                )
+            };
+            let sc_bytes = hid * (inter / 128) * 2;
+            let elem_bytes = if is_bf16 { 2u64 } else { 4u64 };
+            vec![
+                span("mid_i8", u(0), slots * inter),
+                span("mid_scales", u(1), slots * (inter / 128) * 4),
+                span("codes", u(2), N_EXPERTS * stride),
+                span("w_scales", u(3), (N_EXPERTS - 1) * stride + sc_bytes),
+                span("grp_exp_ids", u(4), mg * 4),
+                span("grp_counts", u(5), mg * 4),
+                span("grp_in_slots", u(6), mg * m_grp * 4),
+                span("grp_weights", u(7), mg * m_grp * 4),
+                span("out_slot", u(8), slots * hid * elem_bytes),
+            ]
+        }
         // Wave 88: packed-BF16 atomic MoE down into `[n_tokens, hidden_dim]` bf16 (14 args).
         "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic" if a.count() == 14 => {
             let hid = a.at_u32(11) as u64;
@@ -5541,5 +5621,333 @@ mod tests {
             );
         }
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn per_layer_mixed_precision_moe_bounds_audit_and_fail_closed() {
+        use crate::forward_plan::ForwardPlanOptions;
+        use ferrite_hal::R9700_PROFILE;
+        use ferrite_weights::rad::{RAD_ENC_MAX_PLANES, RAD_ENC_STR};
+        use ferrite_weights::{
+            RadContainer, RadEncPlane, RadEncoding, RadFileEntry, RadFilePlane, WeightUploadPlan,
+        };
+        let mut cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        cfg.n_layers = 4;
+
+        let build_rad = |tag: &str, mixed_intra_layer: bool| -> std::path::PathBuf {
+            let mut names: Vec<String> = Vec::new();
+            for l in 0..cfg.n_layers {
+                for s in [
+                    "attn_hc_norm.weight",
+                    "attn_hc_up.weight",
+                    "attn_hc_down.weight",
+                    "attn_hc_inject.weight",
+                    "ffn_hc_norm.weight",
+                    "ffn_hc_up.weight",
+                    "ffn_hc_down.weight",
+                    "ffn_hc_inject.weight",
+                    "ffn_gate_inp.weight",
+                    "ffn_gate_up_shexp.weight",
+                    "ffn_down_shexp.weight",
+                    "ffn_gate_shexp.weight",
+                    "ffn_gate_up_exps.0.weight",
+                    "ffn_gate_up_exps.1.weight",
+                    "ffn_down_exps.0.weight",
+                    "ffn_down_exps.1.weight",
+                ] {
+                    names.push(format!("blk.{l}.{s}"));
+                }
+                if l % 4 == 3 {
+                    for s in [
+                        "attn_qg.weight",
+                        "attn_k.weight",
+                        "attn_v.weight",
+                        "attn_output.weight",
+                        "attn_q_norm.weight",
+                        "attn_k_norm.weight",
+                        "qsa_qk.weight",
+                        "qsa_q_norm.weight",
+                        "qsa_k_norm.weight",
+                    ] {
+                        names.push(format!("blk.{l}.{s}"));
+                    }
+                } else {
+                    for s in [
+                        "ssm_inz.weight",
+                        "ssm_ab.weight",
+                        "ssm_conv1d.weight",
+                        "ssm_a_log",
+                        "ssm_dt.bias",
+                        "ssm_norm.weight",
+                        "ssm_out.weight",
+                    ] {
+                        names.push(format!("blk.{l}.{s}"));
+                    }
+                }
+            }
+            for s in [
+                "blk.1.ple_key.weight",
+                "blk.1.ple_value.weight",
+                "blk.1.ple_norm_key.weight",
+                "blk.1.ple_norm_query.weight",
+                "blk.1.ple_norm_conv.weight",
+                "blk.1.ple_conv.weight",
+                "token_embd.weight",
+                "output.weight",
+                "output_hc_norm.weight",
+                "output_hc_up.weight",
+                "output_hc_down.weight",
+            ] {
+                names.push(s.to_owned());
+            }
+
+            let enc_family = |name: &str| -> (&'static str, u32, u32) {
+                if name.starts_with("blk.0.ffn_gate_up_exps.")
+                    || name.starts_with("blk.0.ffn_down_exps.")
+                    || name.starts_with("blk.3.ffn_down_exps.")
+                {
+                    ("affine", 8, 3)
+                } else if mixed_intra_layer && name == "blk.1.ffn_down_exps.1.weight" {
+                    ("affine", 8, 3)
+                } else if name.contains("ffn_gate_up_exps.") || name.contains("ffn_down_exps.") {
+                    ("trellis", 19, 0)
+                } else if name.ends_with("ssm_inz.weight")
+                    || name.ends_with("attn_qg.weight")
+                    || name.ends_with("ssm_out.weight")
+                    || name.ends_with("attn_k.weight")
+                    || name.ends_with("attn_v.weight")
+                    || name.ends_with("attn_output.weight")
+                    || name.ends_with("ffn_gate_up_shexp.weight")
+                    || name.ends_with("ffn_down_shexp.weight")
+                    || name.ends_with("ple_key.weight")
+                    || name.ends_with("ple_value.weight")
+                    || name == "output.weight"
+                {
+                    ("affine", 8, 3)
+                } else {
+                    ("plain", 3, 0)
+                }
+            };
+
+            const ENTRY_BYTES: u64 = 4096;
+            let mut blob: Vec<u8> = vec![0];
+            let mut name_offs = Vec::with_capacity(names.len());
+            for n in &names {
+                name_offs.push(blob.len() as u64);
+                blob.extend_from_slice(n.as_bytes());
+                blob.push(0);
+            }
+            let key_nl = blob.len() as u64;
+            blob.extend_from_slice(b"n_layers\0");
+
+            let n_planes_total: u64 = names
+                .iter()
+                .map(|n| if enc_family(n).2 != 0 { 2 } else { 1 })
+                .sum();
+            let mut plane_firsts = Vec::with_capacity(names.len());
+            let mut pcursor = 0u64;
+            for n in &names {
+                plane_firsts.push(pcursor);
+                pcursor += if enc_family(n).2 != 0 { 2 } else { 1 };
+            }
+            let header_size = std::mem::size_of::<ferrite_weights::RadFileHeader>() as u64;
+            let str_off = header_size;
+            let meta_off = str_off + blob.len() as u64;
+            let dir_off = meta_off + 24;
+            let plane_off = dir_off + names.len() as u64 * 136;
+            let enc_off = plane_off + n_planes_total * 16;
+            let data_off = (enc_off + names.len() as u64 * 568).div_ceil(8) * 8;
+            let file_bytes = data_off + names.len() as u64 * ENTRY_BYTES;
+            fn bytes_of<T>(v: &T) -> &[u8] {
+                unsafe {
+                    std::slice::from_raw_parts(
+                        (v as *const T).cast::<u8>(),
+                        std::mem::size_of::<T>(),
+                    )
+                }
+            }
+            let header = ferrite_weights::RadFileHeader {
+                magic: ferrite_weights::RAD_MAGIC,
+                version: ferrite_weights::RAD_FORMAT_VER,
+                file_bytes,
+                arch_id: 0,
+                model_name: 0,
+                quant: 0,
+                recipe: 0,
+                created_by: 0,
+                str_off,
+                str_bytes: blob.len() as u64,
+                meta_off,
+                meta_count: 1,
+                dir_off,
+                dir_count: names.len() as u64,
+                plane_off,
+                plane_count: n_planes_total,
+                enc_off,
+                enc_count: names.len() as u64,
+                vocab_off: 0,
+                vocab_bytes: 0,
+                prof_off: 0,
+                prof_count: 0,
+                data_off,
+                data_bytes: names.len() as u64 * ENTRY_BYTES,
+                aux_vocab_off: 0,
+                aux_vocab_bytes: 0,
+                reserved: [0; 6],
+            };
+            let mut file: Vec<u8> = Vec::new();
+            file.extend_from_slice(bytes_of(&header));
+            file.extend_from_slice(&blob);
+            let kv = ferrite_weights::RadFileKv {
+                key: key_nl,
+                kv_type: ferrite_weights::rad::RAD_P_INT,
+                pad: 0,
+                raw_val: cfg.n_layers as u64,
+            };
+            file.extend_from_slice(bytes_of(&kv));
+            for (i, name_off) in name_offs.iter().enumerate() {
+                let layer_num = names[i]
+                    .strip_prefix("blk.")
+                    .and_then(|r| r.split('.').next())
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(-1);
+                let expert = if names[i].contains("exps.0") {
+                    0
+                } else if names[i].contains("exps.1") {
+                    1
+                } else {
+                    -1
+                };
+                let entry = RadFileEntry {
+                    name: *name_off,
+                    quantizer: 0,
+                    options: 0,
+                    enc: i as u32,
+                    rank: 2,
+                    shape: [2048, 2, 0, 0, 0, 0],
+                    layer: layer_num,
+                    expert,
+                    slot: 0,
+                    n_planes: if enc_family(&names[i]).2 != 0 { 2 } else { 1 },
+                    plane_first: plane_firsts[i],
+                    offset: data_off + i as u64 * ENTRY_BYTES,
+                    bytes: ENTRY_BYTES,
+                    reserved: [0; 2],
+                };
+                file.extend_from_slice(bytes_of(&entry));
+            }
+            for (i, name) in names.iter().enumerate() {
+                let base = data_off + i as u64 * ENTRY_BYTES;
+                let (_, _, scale_dtype) = enc_family(name);
+                let codes_bytes = if scale_dtype != 0 {
+                    ENTRY_BYTES - 1024
+                } else {
+                    ENTRY_BYTES
+                };
+                file.extend_from_slice(bytes_of(&RadFilePlane {
+                    offset: base,
+                    bytes: codes_bytes,
+                }));
+                if scale_dtype != 0 {
+                    file.extend_from_slice(bytes_of(&RadFilePlane {
+                        offset: base + codes_bytes,
+                        bytes: 1024,
+                    }));
+                }
+            }
+            for name in &names {
+                let (scheme, codes_dtype, scale_dtype) = enc_family(name);
+                let mut enc = RadEncoding {
+                    scheme: [0; RAD_ENC_STR],
+                    transform: [0; RAD_ENC_STR],
+                    n_planes: if scale_dtype != 0 { 2 } else { 1 },
+                    reserved: 0,
+                    plane: [RadEncPlane {
+                        role: [0; RAD_ENC_STR],
+                        dtype: codes_dtype,
+                        kind: 0,
+                        block: [0, 0],
+                        extent: [0, 0],
+                    }; RAD_ENC_MAX_PLANES],
+                };
+                enc.scheme[..scheme.len()].copy_from_slice(scheme.as_bytes());
+                enc.plane[0].role[..5].copy_from_slice(b"codes");
+                if scale_dtype != 0 {
+                    enc.plane[1].role[..5].copy_from_slice(b"scale");
+                    enc.plane[1].dtype = scale_dtype;
+                }
+                file.extend_from_slice(bytes_of(&enc));
+            }
+            file.resize(file_bytes as usize, 0x5A);
+            let path = std::env::temp_dir().join(format!(
+                "ferrite_mixed_moe_{tag}_{}.rad",
+                std::process::id()
+            ));
+            std::fs::write(&path, &file).unwrap();
+            path
+        };
+
+        // 1. Valid per-layer mixed MoE (L0 full i8, L3 down-only i8, L1/L2 TrellisU4).
+        let ok_path = build_rad("valid", false);
+        let rad = RadContainer::open(&ok_path).expect("open mixed moe .rad");
+        let plan = WeightUploadPlan::build(&rad, R9700_PROFILE.vram_bytes).expect("plan");
+        for &t in &[1usize, 8, 16, 32, 256, 512, 1024, 2048] {
+            let mut geo = build_geometry(&rad, &cfg, &plan, t, 1).expect("geometry");
+            assert_eq!(geo.bindings.moe_gate_up_i8_mask, 0b0001);
+            assert_eq!(geo.bindings.moe_down_i8_mask, 0b1001);
+            geo.capacity = geo.capacity.max(4u64 << 30);
+            let opts = ForwardPlanOptions {
+                gdn_in_proj_affine_i8: true,
+                qsa_qg_proj_affine_i8: true,
+                moe_gate_up_i8_mask: geo.bindings.moe_gate_up_i8_mask,
+                moe_down_i8_mask: geo.bindings.moe_down_i8_mask,
+                ..ForwardPlanOptions::default()
+            };
+            for &pk_moe in &[false, true] {
+                let tape = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+                    &cfg,
+                    t,
+                    0,
+                    cfg.n_layers,
+                    true,
+                    false,
+                    false,
+                    pk_moe,
+                    true,
+                    true,
+                    false,
+                    true,
+                    false,
+                    opts,
+                );
+                let audit = audit_tape_with_options(
+                    &rad, &cfg, &plan, "exact", t, &tape, &geo, 1, 0, 0, pk_moe, false,
+                )
+                .expect("audit");
+                assert!(
+                    audit.violations.is_empty(),
+                    "T={t} pk={pk_moe} mixed-moe bounds violations: {:?}",
+                    audit.violations.first()
+                );
+            }
+        }
+        let _ = std::fs::remove_file(&ok_path);
+
+        // 2. Intra-layer mixed experts must fail closed.
+        let bad_path = build_rad("intralayer_bad", true);
+        let bad_rad = RadContainer::open(&bad_path).expect("open bad .rad");
+        let bad_plan = WeightUploadPlan::build(&bad_rad, R9700_PROFILE.vram_bytes).expect("plan");
+        let err = crate::ModelWeightBindings::from_upload_plan_with_rad(
+            &bad_plan,
+            &bad_rad,
+            0x1_0000_0000,
+            cfg.n_layers,
+        )
+        .expect_err("intra-layer mixed MoE must fail closed");
+        assert!(
+            err.to_string().contains("mixed encodings within layer"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_file(&bad_path);
     }
 }

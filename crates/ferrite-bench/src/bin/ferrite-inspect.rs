@@ -57,6 +57,31 @@ fn main() -> ExitCode {
     println!("DFlash2 detected:     {} ({:.2} MiB)", summary.has_dflash2, summary.dflash2_bytes as f64 / 1048576.0);
     println!("Vision tower:         {:.2} MiB", summary.vision_bytes as f64 / 1048576.0);
     println!("Routed experts:       {} ({:.2} GiB)", summary.routed_expert_count, summary.routed_expert_bytes as f64 / 1073741824.0);
+    // Report any per-layer promoted AffineI8Bf16 routed MoE families.
+    let n_layers = rad.meta_int("n_layers").unwrap_or(40) as usize;
+    let mut gu_i8_layers = Vec::new();
+    let mut dn_i8_layers = Vec::new();
+    for l in 0..n_layers {
+        if let Some(ev) = rad.entry_by_name(&format!("blk.{l}.ffn_gate_up_exps.0.weight"))
+            && ev.scheme == "affine"
+        {
+            gu_i8_layers.push(l);
+        }
+        if let Some(ev) = rad.entry_by_name(&format!("blk.{l}.ffn_down_exps.0.weight"))
+            && ev.scheme == "affine"
+        {
+            dn_i8_layers.push(l);
+        }
+    }
+    if !gu_i8_layers.is_empty() || !dn_i8_layers.is_empty() {
+        println!(
+            "Promoted i8 MoE:      gate_up={:?} ({} layers), down={:?} ({} layers)",
+            gu_i8_layers,
+            gu_i8_layers.len(),
+            dn_i8_layers,
+            dn_i8_layers.len()
+        );
+    }
     println!("CPU-mmap PLE tier:    {:.2} GiB (0 B VRAM!)", summary.cpu_mmap_bytes as f64 / 1073741824.0);
     println!("Skipped MTP (DF2):    {:.2} MiB", summary.skipped_mtp_bytes as f64 / 1048576.0);
     println!("VRAM resident total:  {:.2} GiB", summary.vram_resident_bytes as f64 / 1073741824.0);

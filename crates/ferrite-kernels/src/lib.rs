@@ -698,4 +698,21 @@ pub const GFX1201_BUNDLES: &[KernelBundleSpec] = &[
             "ferrite_aql_moe_router_mega_v1",
         ],
     },
+    // Per-layer mixed-precision AffineI8Bf16 grouped MoE kernels
+    // (`ferrite_moe_i8_grouped_exact.hip`): zero-spill INT8 WMMA gate_up + down
+    // across M=16/64/128 (f32 and bf16 slot outputs).
+    KernelBundleSpec {
+        bundle_name: "ferrite_moe_i8_grouped_exact",
+        hsaco_path: option_env!("FERRITE_MOE_I8_GROUPED_EXACT_HSACO"),
+        expected_kernels: &[
+            "ferrite_moe_i8_gate_up_grouped_m16",
+            "ferrite_moe_i8_gate_up_grouped_m64",
+            "ferrite_moe_i8_gate_up_grouped_m128",
+            "ferrite_moe_i8_down_grouped_m16_f32",
+            "ferrite_moe_i8_down_grouped_m64_f32",
+            "ferrite_moe_i8_down_grouped_m128_f32",
+            "ferrite_moe_i8_down_grouped_m64_bf16",
+            "ferrite_moe_i8_down_grouped_m128_bf16",
+        ],
+    },
 ];

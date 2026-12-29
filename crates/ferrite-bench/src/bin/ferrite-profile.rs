@@ -774,6 +774,15 @@ fn label_for_step(phase: PlanPhase, kernel: &str) -> String {
         (PlanPhase::ExactMoeGateUp, "ferrite_w65_moe_dotrun_gate_up") => {
             "moe_gate_up (w65 dotrun)".to_owned()
         }
+        (PlanPhase::ExactMoeGateUp, "ferrite_moe_i8_gate_up_grouped_m128") => {
+            "moe_gate_up (i8 wmma m128)".to_owned()
+        }
+        (PlanPhase::ExactMoeGateUp, "ferrite_moe_i8_gate_up_grouped_m64") => {
+            "moe_gate_up (i8 wmma m64)".to_owned()
+        }
+        (PlanPhase::ExactMoeGateUp, "ferrite_moe_i8_gate_up_grouped_m16") => {
+            "moe_gate_up (i8 wmma m16)".to_owned()
+        }
         (PlanPhase::ExactMoeGateUp, _) => "moe_gate_up".to_owned(),
         (PlanPhase::ExactMoeGateUpFwq, "ferrite_w84_moe_gu_bf16_silu_fwht128_quant_i8") => {
             "moe_fwq (w84 silu+fwht128+i8)".to_owned()
@@ -808,6 +817,21 @@ fn label_for_step(phase: PlanPhase, kernel: &str) -> String {
         }
         (PlanPhase::ExactMoeDown, "ferrite_w65_moe_dotrun_down") => {
             "moe_down (w65 dotrun)".to_owned()
+        }
+        (PlanPhase::ExactMoeDown, "ferrite_moe_i8_down_grouped_m128_bf16") => {
+            "moe_down (i8 wmma m128 bf16)".to_owned()
+        }
+        (PlanPhase::ExactMoeDown, "ferrite_moe_i8_down_grouped_m64_bf16") => {
+            "moe_down (i8 wmma m64 bf16)".to_owned()
+        }
+        (PlanPhase::ExactMoeDown, "ferrite_moe_i8_down_grouped_m128_f32") => {
+            "moe_down (i8 wmma m128 f32)".to_owned()
+        }
+        (PlanPhase::ExactMoeDown, "ferrite_moe_i8_down_grouped_m64_f32") => {
+            "moe_down (i8 wmma m64 f32)".to_owned()
+        }
+        (PlanPhase::ExactMoeDown, "ferrite_moe_i8_down_grouped_m16_f32") => {
+            "moe_down (i8 wmma m16 f32)".to_owned()
         }
         (PlanPhase::ExactMoeDown, _) => "moe_down".to_owned(),
         (PlanPhase::ExactShexpGate, _) => "shexp_gate (sigmoid)".to_owned(),

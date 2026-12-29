@@ -621,6 +621,12 @@ pub struct ModelWeightBindings {
     /// True when QSA query/gate projections (`blk.*.attn_qg.weight`) are stored
     /// as `EncodingKind::AffineI8Bf16` instead of `EncodingKind::TrellisU5`.
     pub qsa_qg_proj_affine_i8: bool,
+    /// Bitmask of layers (`bit l` set) whose routed `ffn_gate_up_exps` use
+    /// `EncodingKind::AffineI8Bf16` instead of `EncodingKind::TrellisU4`.
+    pub moe_gate_up_i8_mask: u64,
+    /// Bitmask of layers (`bit l` set) whose routed `ffn_down_exps` use
+    /// `EncodingKind::AffineI8Bf16` instead of `EncodingKind::TrellisU4`.
+    pub moe_down_i8_mask: u64,
     /// Wave 17 Slice B — total 256 B-aligned VRAM bytes of the REPACKED
     /// device streams (the `compute_device_layout` span). For
     /// [`ModelWeightBindings::from_upload_plan`] this equals the plan's
@@ -631,15 +637,17 @@ pub struct ModelWeightBindings {
     /// [`ModelWeightBindings::device_offset_for`].
     pub device_layout: HashMap<usize, DevicePlacementInfo>,
     /// Wave 24B — per-expert device stride (bytes) of the routed
-    /// gate_up family: the exact TrellisU4 kernel's `exp_stride_bytes`.
-    /// Measured as `routed_gate_up_experts[1] - routed_gate_up_experts[0]`
-    /// on the real container (the plan places every expert's repacked
-    /// stream back-to-back with the aligned stride, so the difference IS
-    /// the stride: 1,052,672 B live). Plans with a single expert per
-    /// family fall back to the pinned TrellisU4 constant.
+    /// gate_up family (layer 0, kept for backwards compatibility).
     pub moe_gate_up_stride_bytes: u64,
-    /// Wave 24B — same for the routed down family (532,480 B live).
+    /// Wave 24B — per-expert device stride (bytes) of the routed
+    /// down family (layer 0, kept for backwards compatibility).
     pub moe_down_stride_bytes: u64,
+    /// Per-layer routed `ffn_gate_up_exps` expert stride in bytes (supports
+    /// per-layer mixed-precision `TrellisU4` / `AffineI8Bf16` MoE).
+    pub moe_gate_up_layer_strides: Vec<u64>,
+    /// Per-layer routed `ffn_down_exps` expert stride in bytes (supports
+    /// per-layer mixed-precision `TrellisU4` / `AffineI8Bf16` MoE).
+    pub moe_down_layer_strides: Vec<u64>,
 }
 
 impl ModelWeightBindings {
@@ -699,8 +707,11 @@ impl ModelWeightBindings {
             }
         }
         let (gdn_i8, qsa_i8) = b.validate_and_resolve_trunk_encodings()?;
+        let (moe_gu_mask, moe_dn_mask) = b.validate_and_resolve_moe_encodings()?;
         b.gdn_in_proj_affine_i8 = gdn_i8;
         b.qsa_qg_proj_affine_i8 = qsa_i8;
+        b.moe_gate_up_i8_mask = moe_gu_mask;
+        b.moe_down_i8_mask = moe_dn_mask;
         b.total_repacked_vram_bytes = total;
         b.device_layout = device_layout;
         Ok(b)
@@ -709,6 +720,111 @@ impl ModelWeightBindings {
     /// Look up the `.rad` encoding kind bound to `codes_addr`.
     pub fn encoding_kind_for(&self, codes_addr: u64) -> Option<EncodingKind> {
         self.encoding_kinds.get(&codes_addr).copied()
+    }
+
+    /// Per-layer routed `ffn_gate_up_exps` expert stride in bytes.
+    pub fn moe_gate_up_stride_for_layer(&self, layer: usize) -> u64 {
+        self.moe_gate_up_layer_strides
+            .get(layer)
+            .copied()
+            .unwrap_or(self.moe_gate_up_stride_bytes)
+    }
+
+    /// Per-layer routed `ffn_down_exps` expert stride in bytes.
+    pub fn moe_down_stride_for_layer(&self, layer: usize) -> u64 {
+        self.moe_down_layer_strides
+            .get(layer)
+            .copied()
+            .unwrap_or(self.moe_down_stride_bytes)
+    }
+
+    /// True when layer `layer` uses `AffineI8Bf16` for either routed `gate_up`
+    /// or routed `down` MoE experts.
+    pub fn layer_uses_i8_moe(&self, layer: usize) -> bool {
+        layer < 64 && ((((self.moe_gate_up_i8_mask | self.moe_down_i8_mask) >> layer) & 1) != 0)
+    }
+
+    /// Fail-closed validation of per-layer routed MoE expert encodings and
+    /// resolution of `(moe_gate_up_i8_mask, moe_down_i8_mask)`.
+    ///
+    /// Within each layer, all routed `gate_up` experts must share one supported
+    /// encoding (`TrellisU4` or `AffineI8Bf16`), and all routed `down` experts
+    /// must share one supported encoding (`TrellisU4` or `AffineI8Bf16`).
+    /// Different layers may mix `TrellisU4` and `AffineI8Bf16` independently.
+    pub fn validate_and_resolve_moe_encodings(&self) -> Result<(u64, u64), BindingsError> {
+        if self.encoding_kinds.is_empty() || self.n_experts_per_layer == 0 {
+            return Ok((0, 0));
+        }
+        let n_layers = self.layers.len();
+        let n_exp = self.n_experts_per_layer;
+        let mut gu_mask = 0u64;
+        let mut dn_mask = 0u64;
+        let mut expert_cursor = 0usize;
+
+        for l in 0..n_layers {
+            let mut layer_gu: Option<EncodingKind> = None;
+            let mut layer_dn: Option<EncodingKind> = None;
+            if self.layers[l].moe_gate_up_base == 0 {
+                continue;
+            }
+            let base = expert_cursor;
+            expert_cursor += n_exp;
+            for e in 0..n_exp {
+                if let Some(&addr) = self.routed_gate_up_experts.get(base + e)
+                    && let Some(kind) = self.encoding_kind_for(addr)
+                {
+                    if !matches!(kind, EncodingKind::TrellisU4 | EncodingKind::AffineI8Bf16) {
+                        return Err(BindingsError::Invariant(format!(
+                            "layer {l} routed gate_up expert #{e}: expected TrellisU4 or AffineI8Bf16 encoding, found {kind:?}"
+                        )));
+                    }
+                    if let Some(prev) = layer_gu {
+                        if prev != kind {
+                            return Err(BindingsError::Invariant(format!(
+                                "layer {l} routed gate_up expert #{e}: mixed encodings within layer ({prev:?} vs {kind:?})"
+                            )));
+                        }
+                    } else {
+                        layer_gu = Some(kind);
+                    }
+                }
+                if let Some(&addr) = self.routed_down_experts.get(base + e)
+                    && let Some(kind) = self.encoding_kind_for(addr)
+                {
+                    if !matches!(kind, EncodingKind::TrellisU4 | EncodingKind::AffineI8Bf16) {
+                        return Err(BindingsError::Invariant(format!(
+                            "layer {l} routed down expert #{e}: expected TrellisU4 or AffineI8Bf16 encoding, found {kind:?}"
+                        )));
+                    }
+                    if let Some(prev) = layer_dn {
+                        if prev != kind {
+                            return Err(BindingsError::Invariant(format!(
+                                "layer {l} routed down expert #{e}: mixed encodings within layer ({prev:?} vs {kind:?})"
+                            )));
+                        }
+                    } else {
+                        layer_dn = Some(kind);
+                    }
+                }
+            }
+            if layer_gu == Some(EncodingKind::AffineI8Bf16) {
+                if l >= 64 {
+                    return Err(BindingsError::Invariant(format!(
+                        "layer {l}: AffineI8Bf16 MoE gate_up exceeds 64-layer bitmask limit"
+                    )));
+                }
+                gu_mask |= 1u64 << l;
+            }
+            if layer_dn == Some(EncodingKind::AffineI8Bf16) {
+                if l >= 64 {
+                    return Err(BindingsError::Invariant(format!(
+                        "layer {l}: AffineI8Bf16 MoE down exceeds 64-layer bitmask limit"
+                    )));
+                }
+                dn_mask |= 1u64 << l;
+            }
+        }
+        Ok((gu_mask, dn_mask))
     }
 
     /// Fail-closed validation of trunk weight encodings and resolution of
@@ -787,24 +903,7 @@ impl ModelWeightBindings {
                 "output.weight: expected AffineI8Bf16 encoding, found {kind:?}"
             )));
         }
-        for (idx, &addr) in self.routed_gate_up_experts.iter().enumerate() {
-            if let Some(kind) = self.encoding_kind_for(addr)
-                && kind != EncodingKind::TrellisU4
-            {
-                return Err(BindingsError::Invariant(format!(
-                    "routed gate_up expert #{idx}: expected TrellisU4 encoding, found {kind:?}"
-                )));
-            }
-        }
-        for (idx, &addr) in self.routed_down_experts.iter().enumerate() {
-            if let Some(kind) = self.encoding_kind_for(addr)
-                && kind != EncodingKind::TrellisU4
-            {
-                return Err(BindingsError::Invariant(format!(
-                    "routed down expert #{idx}: expected TrellisU4 encoding, found {kind:?}"
-                )));
-            }
-        }
+        let _ = self.validate_and_resolve_moe_encodings()?;
         Ok((
             gdn_kind == Some(EncodingKind::AffineI8Bf16),
             qsa_kind == Some(EncodingKind::AffineI8Bf16),
@@ -919,6 +1018,8 @@ impl ModelWeightBindings {
         let mut layers: Vec<LayerWeightAddrs> = Vec::with_capacity(n_layers);
         let mut routed_gate_up_experts: Vec<u64> = Vec::new();
         let mut routed_down_experts: Vec<u64> = Vec::new();
+        let mut moe_gate_up_layer_strides: Vec<u64> = Vec::with_capacity(n_layers);
+        let mut moe_down_layer_strides: Vec<u64> = Vec::with_capacity(n_layers);
         let mut n_experts_per_layer: Option<usize> = None;
         for l in 0..n_layers {
             let qsa = l % 4 == 3; // the pinned Qwen4-35B-A3B schedule (model.rs)
@@ -938,6 +1039,8 @@ impl ModelWeightBindings {
                     layer: l,
                     ..Default::default()
                 });
+                moe_gate_up_layer_strides.push(TRELLIS_U4_GU_STRIDE_FALLBACK);
+                moe_down_layer_strides.push(TRELLIS_U4_DN_STRIDE_FALLBACK);
                 continue;
             }
             let hc_alpha = resolve_layered(&format!("blk.{l}.attn_hc_inject.weight"), l as i32)?;
@@ -982,6 +1085,27 @@ impl ModelWeightBindings {
                     &format!("blk.{l}.ffn_down_exps.{e}.weight"),
                     l as i32,
                 )?);
+            }
+            if n_e >= 2 {
+                let gu_s = gate_up_addrs[1] - gate_up_addrs[0];
+                let dn_s = down_addrs[1] - down_addrs[0];
+                for e in 2..n_e {
+                    if gate_up_addrs[e] - gate_up_addrs[e - 1] != gu_s {
+                        return Err(BindingsError::Invariant(format!(
+                            "layer {l} routed gate_up expert #{e}: non-uniform device stride"
+                        )));
+                    }
+                    if down_addrs[e] - down_addrs[e - 1] != dn_s {
+                        return Err(BindingsError::Invariant(format!(
+                            "layer {l} routed down expert #{e}: non-uniform device stride"
+                        )));
+                    }
+                }
+                moe_gate_up_layer_strides.push(gu_s);
+                moe_down_layer_strides.push(dn_s);
+            } else {
+                moe_gate_up_layer_strides.push(TRELLIS_U4_GU_STRIDE_FALLBACK);
+                moe_down_layer_strides.push(TRELLIS_U4_DN_STRIDE_FALLBACK);
             }
             routed_gate_up_experts.extend(gate_up_addrs);
             routed_down_experts.extend(down_addrs);
@@ -1051,24 +1175,14 @@ impl ModelWeightBindings {
             });
         }
         let n_experts_per_layer = n_experts_per_layer.unwrap_or(0);
-
-        // --- Wave 24B: routed-family per-expert device strides. The plan
-        // places every expert's repacked TrellisU4 stream back-to-back
-        // with the 256 B-aligned device stride, so expert[1] - expert[0]
-        // IS the kernel's exp_stride_bytes (1,052,672 / 532,480 B live).
-        // Single-expert synthetic plans fall back to the pinned
-        // TrellisU4 constants (codes + f32 per-row scales). ---
-        let (moe_gate_up_stride_bytes, moe_down_stride_bytes) = if n_experts_per_layer >= 2 {
-            (
-                routed_gate_up_experts[1] - routed_gate_up_experts[0],
-                routed_down_experts[1] - routed_down_experts[0],
-            )
-        } else {
-            (
-                TRELLIS_U4_GU_STRIDE_FALLBACK,
-                TRELLIS_U4_DN_STRIDE_FALLBACK,
-            )
-        };
+        let moe_gate_up_stride_bytes = moe_gate_up_layer_strides
+            .first()
+            .copied()
+            .unwrap_or(TRELLIS_U4_GU_STRIDE_FALLBACK);
+        let moe_down_stride_bytes = moe_down_layer_strides
+            .first()
+            .copied()
+            .unwrap_or(TRELLIS_U4_DN_STRIDE_FALLBACK);
 
         // --- Embedding + LM head + output HC globals. ---
         let embed_tokens = resolve("token_embd.weight")?;
@@ -1163,10 +1277,14 @@ impl ModelWeightBindings {
             encoding_kinds: HashMap::new(),
             gdn_in_proj_affine_i8: false,
             qsa_qg_proj_affine_i8: false,
+            moe_gate_up_i8_mask: 0,
+            moe_down_i8_mask: 0,
             total_repacked_vram_bytes: plan.vram_total_bytes,
             device_layout: HashMap::new(),
             moe_gate_up_stride_bytes,
             moe_down_stride_bytes,
+            moe_gate_up_layer_strides,
+            moe_down_layer_strides,
         })
     }
 

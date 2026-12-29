@@ -1356,6 +1356,14 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w92_pk_moe_u4_lowt"
         | "ferrite_w92_moe_dotrun_gate_up"
         | "ferrite_w92_moe_dotrun_down"
+        | "ferrite_moe_i8_gate_up_grouped_m16"
+        | "ferrite_moe_i8_gate_up_grouped_m64"
+        | "ferrite_moe_i8_gate_up_grouped_m128"
+        | "ferrite_moe_i8_down_grouped_m16_f32"
+        | "ferrite_moe_i8_down_grouped_m64_f32"
+        | "ferrite_moe_i8_down_grouped_m128_f32"
+        | "ferrite_moe_i8_down_grouped_m64_bf16"
+        | "ferrite_moe_i8_down_grouped_m128_bf16"
         // Wave 97 / v0.2: shared dynamic paged QSA indexer & 4-wave attention (128 threads).
         | "ferrite_w97_qsa_index_bkey_update_paged_bf16"
         | "ferrite_w97_qsa_score_pages_paged_bf16_wmma"
@@ -2325,6 +2333,14 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w92_pk_moe_u4_lowt"
         | "ferrite_w92_moe_dotrun_gate_up"
         | "ferrite_w92_moe_dotrun_down"
+        | "ferrite_moe_i8_gate_up_grouped_m16"
+        | "ferrite_moe_i8_gate_up_grouped_m64"
+        | "ferrite_moe_i8_gate_up_grouped_m128"
+        | "ferrite_moe_i8_down_grouped_m16_f32"
+        | "ferrite_moe_i8_down_grouped_m64_f32"
+        | "ferrite_moe_i8_down_grouped_m128_f32"
+        | "ferrite_moe_i8_down_grouped_m64_bf16"
+        | "ferrite_moe_i8_down_grouped_m128_bf16"
         // Wave 79C / 81 Phase 2/3: 4-wave split-KV, BF16-WMMA + coalesced-LDS HC down.
         // (`ferrite_w81_attn_qsa_pair_i8` runs 1-wave = 32 threads per CTA for full 64-CU spread.)
         | "ferrite_w79c_attn_qsa_exact_i8_splitkv4"
@@ -3036,11 +3052,17 @@ pub(crate) fn exact_dispatch_geometry(
                 // Wave 75D / 92: 56 persistent CTAs (1 CTA/CU on 56 of 64 R9700 CUs,
                 // leaving 8 CUs headroom for the shared-expert aux stream).
                 [56, 1, 1]
-            } else if step.kernel == "ferrite_w83_moe_dotrun_gu_m128" {
+            } else if step.kernel == "ferrite_w83_moe_dotrun_gu_m128"
+                || step.kernel == "ferrite_moe_i8_gate_up_grouped_m128"
+            {
                 [(MOE_INTER_DIM_EXACT / 64) as c_uint, exact_moe_max_groups_m128(slots), 1]
-            } else if step.kernel == "ferrite_w82_moe_dotrun_gu_m64" {
+            } else if step.kernel == "ferrite_w82_moe_dotrun_gu_m64"
+                || step.kernel == "ferrite_moe_i8_gate_up_grouped_m64"
+            {
                 // Wave 82: M=64 (NT=4 x 16-row) KW=1, RTB=4 wide-prefill gate_up.
                 [(MOE_INTER_DIM_EXACT / 64) as c_uint, exact_moe_max_groups_m64(slots), 1]
+            } else if step.kernel == "ferrite_moe_i8_gate_up_grouped_m16" {
+                [(MOE_INTER_DIM_EXACT / 64) as c_uint, max_g, 1]
             } else if step.kernel == "ferrite_w84_moe_dotrun_gu_m128_split_bf16"
                 || step.kernel == "ferrite_w88_moe_dotrun_gu_m128_split_bf16"
             {
@@ -3077,11 +3099,15 @@ pub(crate) fn exact_dispatch_geometry(
                 || step.kernel == "ferrite_w85_moe_dotrun_dn_m128_bf16"
                 || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
                 || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic"
+                || step.kernel == "ferrite_moe_i8_down_grouped_m128_f32"
+                || step.kernel == "ferrite_moe_i8_down_grouped_m128_bf16"
             {
                 exact_moe_max_groups_m128(slots)
             } else if step.kernel == "ferrite_w82_moe_dotrun_dn_m64"
                 || step.kernel == "ferrite_w84_moe_dotrun_dn_m64_atomic"
                 || step.kernel == "ferrite_w85_moe_dotrun_dn_m64_bf16"
+                || step.kernel == "ferrite_moe_i8_down_grouped_m64_f32"
+                || step.kernel == "ferrite_moe_i8_down_grouped_m64_bf16"
             {
                 exact_moe_max_groups_m64(slots)
             } else if matches!(
@@ -3090,6 +3116,7 @@ pub(crate) fn exact_dispatch_geometry(
                     | "ferrite_w65_moe_dotrun_down"
                     | "ferrite_w75_moe_dotrun_down_pf"
                     | "ferrite_w92_moe_dotrun_down"
+                    | "ferrite_moe_i8_down_grouped_m16_f32"
             ) {
                 exact_moe_max_groups(slots)
             } else {
@@ -4620,7 +4647,11 @@ pub(crate) fn pack_exact_args(
         // fusion (layer None) reads `output_hc_norm`. y_b is non-null here
         // (shared-expert down).
         PlanPhase::ExactHcWriteF32AndGroupedRmsnorm => {
-            let (moe_ptr, moe_topk) = if ctx.pk_moe && t <= 16 {
+            let ffn_layer = step
+                .layer
+                .map_or(ctx.cfg.n_layers.saturating_sub(1), |l| l.saturating_sub(1));
+            let layer_pk_moe = ctx.pk_moe && t <= 16 && !bindings.layer_uses_i8_moe(ffn_layer);
+            let (moe_ptr, moe_topk) = if layer_pk_moe {
                 (p(&scratch.moe_combined_f32), 1u32)
             } else {
                 (p(&scratch.moe_slot_f32), ctx.cfg.experts_top_k as u32)
@@ -4854,11 +4885,34 @@ pub(crate) fn pack_exact_args(
         }
         PlanPhase::ExactMoeGateUp => {
             let l = layer.expect("layer");
+            let layer_idx = step.layer.expect("layer");
+            let gu_stride = bindings.moe_gate_up_stride_for_layer(layer_idx);
+            let dn_stride = bindings.moe_down_stride_for_layer(layer_idx);
             if matches!(
+                step.kernel,
+                "ferrite_moe_i8_gate_up_grouped_m16"
+                    | "ferrite_moe_i8_gate_up_grouped_m64"
+                    | "ferrite_moe_i8_gate_up_grouped_m128"
+            ) {
+                args.push(p(&scratch.norm_i8));
+                args.push(p(&scratch.norm_scales));
+                args.push(l.moe_gate_up_base);
+                args.push(bindings.scale_addr_or_fallback(
+                    l.moe_gate_up_base,
+                    l.moe_gate_up_base,
+                ));
+                args.push(p(&scratch.grp_exp_ids));
+                args.push(p(&scratch.grp_counts));
+                args.push(p(&scratch.grp_tok_ids));
+                args.push(p(&scratch.grp_out_slots));
+                args.push(p(&scratch.moe_mid_bf16));
+                args.push(n_hid);
+                args.push(MOE_INTER_DIM_EXACT);
+                args.push(gu_stride);
+            } else if matches!(
                 step.kernel,
                 "ferrite_pk_moe_u4_t8" | "ferrite_pk_moe_u4_t8_pf" | "ferrite_w92_pk_moe_u4_lowt"
             ) {
-                let layer_idx = step.layer.expect("layer");
                 args.push(p(&scratch.norm_i8));
                 args.push(p(&scratch.norm_scales));
                 args.push(l.moe_gate_up_base);
@@ -4883,8 +4937,8 @@ pub(crate) fn pack_exact_args(
                 args.push(n_hid);
                 args.push(MOE_INTER_DIM_EXACT);
                 args.push(hidden as u32);
-                args.push(bindings.moe_gate_up_stride_bytes);
-                args.push(bindings.moe_down_stride_bytes);
+                args.push(gu_stride);
+                args.push(dn_stride);
                 args.push(t as u32);
                 args.push(ctx.cfg.experts_top_k as u32);
                 args.push((t * ctx.cfg.experts_top_k) as u32);
@@ -4949,7 +5003,7 @@ pub(crate) fn pack_exact_args(
                 }
                 args.push(n_hid);
                 args.push(MOE_INTER_DIM_EXACT);
-                args.push(bindings.moe_gate_up_stride_bytes);
+                args.push(gu_stride);
             }
         }
         PlanPhase::ExactMoeGateUpFwq => {
@@ -4962,58 +5016,82 @@ pub(crate) fn pack_exact_args(
         }
         PlanPhase::ExactMoeDown => {
             let l = layer.expect("layer");
-            args.push(p(&scratch.moe_mid_i8));
-            args.push(p(&scratch.moe_mid_scales));
-            args.push(l.moe_down_base);
-            args.push(bindings.scale_addr_or_fallback(l.moe_down_base, l.moe_down_base));
-            args.push(0u64); // colf = nullptr
-            if step.kernel == "ferrite_moe_trellis_u4_down_grouped_m16_exact"
-                || step.kernel == "ferrite_w65_moe_dotrun_down"
-                || step.kernel == "ferrite_w75_moe_dotrun_down_pf"
-                || step.kernel == "ferrite_w92_moe_dotrun_down"
-                || step.kernel == "ferrite_w82_moe_dotrun_dn_m64"
-                || step.kernel == "ferrite_w83_moe_dotrun_dn_m128"
-                || step.kernel == "ferrite_w84_moe_dotrun_dn_m64_atomic"
-                || step.kernel == "ferrite_w84_moe_dotrun_dn_m128_atomic"
-                || step.kernel == "ferrite_w85_moe_dotrun_dn_m64_bf16"
-                || step.kernel == "ferrite_w85_moe_dotrun_dn_m128_bf16"
-                || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
-                || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic"
-            {
-                // Wave 29A: grp_in_slots == grp_out_slots (slot ids), the
-                // router weights ride the descriptor plane; Wave 32B: the
-                // weighted PLAIN store epilogue writes the per-slot plane
-                // (zero atomics; grp_tok_ids is ABI-only now, omitted in w85/w88 nt).
+            let layer_idx = step.layer.expect("layer");
+            let dn_stride = bindings.moe_down_stride_for_layer(layer_idx);
+            if matches!(
+                step.kernel,
+                "ferrite_moe_i8_down_grouped_m16_f32"
+                    | "ferrite_moe_i8_down_grouped_m64_f32"
+                    | "ferrite_moe_i8_down_grouped_m128_f32"
+                    | "ferrite_moe_i8_down_grouped_m64_bf16"
+                    | "ferrite_moe_i8_down_grouped_m128_bf16"
+            ) {
+                args.push(p(&scratch.moe_mid_i8));
+                args.push(p(&scratch.moe_mid_scales));
+                args.push(l.moe_down_base);
+                args.push(bindings.scale_addr_or_fallback(l.moe_down_base, l.moe_down_base));
                 args.push(p(&scratch.grp_exp_ids));
                 args.push(p(&scratch.grp_counts));
                 args.push(p(&scratch.grp_out_slots));
-                if !matches!(
-                    step.kernel,
-                    "ferrite_w85_moe_dotrun_dn_m64_bf16"
-                        | "ferrite_w85_moe_dotrun_dn_m128_bf16"
-                        | "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
-                ) {
-                    args.push(p(&scratch.grp_tok_ids));
-                }
                 args.push(p(&scratch.grp_weights));
-            } else {
-                args.push(p(&scratch.router_ids));
-                args.push(p(&scratch.router_weights));
-                args.push(p(&scratch.slot_tok_ids));
-            }
-            if matches!(
-                step.kernel,
-                "ferrite_w84_moe_dotrun_dn_m64_atomic" | "ferrite_w84_moe_dotrun_dn_m128_atomic"
-            ) {
-                args.push(p(&scratch.shexp_down_f32));
-            } else if step.kernel == "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic" {
-                args.push(p(&scratch.moe_combined_f32));
-            } else {
                 args.push(p(&scratch.moe_slot_f32));
+                args.push(hidden as u32);
+                args.push(MOE_INTER_DIM_EXACT);
+                args.push(dn_stride);
+            } else {
+                args.push(p(&scratch.moe_mid_i8));
+                args.push(p(&scratch.moe_mid_scales));
+                args.push(l.moe_down_base);
+                args.push(bindings.scale_addr_or_fallback(l.moe_down_base, l.moe_down_base));
+                args.push(0u64); // colf = nullptr
+                if step.kernel == "ferrite_moe_trellis_u4_down_grouped_m16_exact"
+                    || step.kernel == "ferrite_w65_moe_dotrun_down"
+                    || step.kernel == "ferrite_w75_moe_dotrun_down_pf"
+                    || step.kernel == "ferrite_w92_moe_dotrun_down"
+                    || step.kernel == "ferrite_w82_moe_dotrun_dn_m64"
+                    || step.kernel == "ferrite_w83_moe_dotrun_dn_m128"
+                    || step.kernel == "ferrite_w84_moe_dotrun_dn_m64_atomic"
+                    || step.kernel == "ferrite_w84_moe_dotrun_dn_m128_atomic"
+                    || step.kernel == "ferrite_w85_moe_dotrun_dn_m64_bf16"
+                    || step.kernel == "ferrite_w85_moe_dotrun_dn_m128_bf16"
+                    || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
+                    || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic"
+                {
+                    // Wave 29A: grp_in_slots == grp_out_slots (slot ids), the
+                    // router weights ride the descriptor plane; Wave 32B: the
+                    // weighted PLAIN store epilogue writes the per-slot plane
+                    // (zero atomics; grp_tok_ids is ABI-only now, omitted in w85/w88 nt).
+                    args.push(p(&scratch.grp_exp_ids));
+                    args.push(p(&scratch.grp_counts));
+                    args.push(p(&scratch.grp_out_slots));
+                    if !matches!(
+                        step.kernel,
+                        "ferrite_w85_moe_dotrun_dn_m64_bf16"
+                            | "ferrite_w85_moe_dotrun_dn_m128_bf16"
+                            | "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
+                    ) {
+                        args.push(p(&scratch.grp_tok_ids));
+                    }
+                    args.push(p(&scratch.grp_weights));
+                } else {
+                    args.push(p(&scratch.router_ids));
+                    args.push(p(&scratch.router_weights));
+                    args.push(p(&scratch.slot_tok_ids));
+                }
+                if matches!(
+                    step.kernel,
+                    "ferrite_w84_moe_dotrun_dn_m64_atomic" | "ferrite_w84_moe_dotrun_dn_m128_atomic"
+                ) {
+                    args.push(p(&scratch.shexp_down_f32));
+                } else if step.kernel == "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic" {
+                    args.push(p(&scratch.moe_combined_f32));
+                } else {
+                    args.push(p(&scratch.moe_slot_f32));
+                }
+                args.push(hidden as u32);
+                args.push(MOE_INTER_DIM_EXACT);
+                args.push(dn_stride);
             }
-            args.push(hidden as u32);
-            args.push(MOE_INTER_DIM_EXACT);
-            args.push(bindings.moe_down_stride_bytes);
         }
         PlanPhase::ExactShexpGate => {
             let l = layer.expect("layer");
@@ -5096,7 +5174,10 @@ pub(crate) fn pack_exact_args(
             } else {
                 // Wave 32B: the slot-plane twin — the kernel folds the token's
                 // top_k moe_slot_f32 rows in strict ascending order (6 args).
-                let (moe_ptr, moe_topk) = if ctx.pk_moe && t <= 16 {
+                let ffn_layer = step.layer.expect("layer");
+                let layer_pk_moe =
+                    ctx.pk_moe && t <= 16 && !bindings.layer_uses_i8_moe(ffn_layer);
+                let (moe_ptr, moe_topk) = if layer_pk_moe {
                     (p(&scratch.moe_combined_f32), 1u32)
                 } else {
                     (p(&scratch.moe_slot_f32), ctx.cfg.experts_top_k as u32)
@@ -7439,16 +7520,25 @@ impl Gfx1201LiveBackend {
     }
 
     fn w92_plan_options(&self) -> ForwardPlanOptions {
-        let (gdn_in_proj_affine_i8, qsa_qg_proj_affine_i8) = self
-            .bindings
-            .as_ref()
-            .map(|b| (b.gdn_in_proj_affine_i8, b.qsa_qg_proj_affine_i8))
-            .unwrap_or((false, false));
+        let (gdn_in_proj_affine_i8, qsa_qg_proj_affine_i8, moe_gate_up_i8_mask, moe_down_i8_mask) =
+            self.bindings
+                .as_ref()
+                .map(|b| {
+                    (
+                        b.gdn_in_proj_affine_i8,
+                        b.qsa_qg_proj_affine_i8,
+                        b.moe_gate_up_i8_mask,
+                        b.moe_down_i8_mask,
+                    )
+                })
+                .unwrap_or((false, false, 0, 0));
         ForwardPlanOptions {
             use_w92_pk_moe_lowt: self.w92_pk_moe_lowt,
             use_w92_moe_prefetch: self.w92_moe_prefetch,
             gdn_in_proj_affine_i8,
             qsa_qg_proj_affine_i8,
+            moe_gate_up_i8_mask,
+            moe_down_i8_mask,
         }
     }
 
@@ -20064,9 +20154,11 @@ long fake_get(const char* name) {{
         // + Wave 99 E17B (+1: ferrite_w99_moe_build_groups_m128_atomic)
         // + Live Micro-TTT (+1: ferrite_lora_fp8_pre_lm_head_v1)
         // + Resident AQL Multi-Layer FP8 LoRA (+1: ferrite_lora_fp8_resident_v1)
-        // + On-Card Multi-Layer Residual FP8 Micro-TTT (+1: ferrite_lora_fp8_resid_ttt_v1).
-        // -> 303 entry points.
-        assert_eq!(names.len(), 303, "the manifest carries 303 entry points");
+        // + On-Card Multi-Layer Residual FP8 Micro-TTT (+1: ferrite_lora_fp8_resid_ttt_v1)
+        // + Per-Layer Mixed-Precision AffineI8Bf16 MoE (+8: gate_up m16/m64/m128,
+        //   down m16/m64/m128 f32, down m64/m128 bf16).
+        // -> 311 entry points.
+        assert_eq!(names.len(), 311, "the manifest carries 311 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -20075,7 +20167,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 303);
+        assert_eq!(table.len(), 311);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
