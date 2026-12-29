@@ -16887,7 +16887,7 @@ fn run_suite17_w90(
         const LR: usize = 256;
         const HC: usize = 4;
         const TOP_K: usize = 8;
-        const T_MAX: usize = 8;
+        const T_MAX: usize = 20;
         const EPS: f32 = 1e-6;
         const WADD: f32 = 1.0;
         const INV_HC: f32 = 0.25;
@@ -16982,10 +16982,10 @@ fn run_suite17_w90(
             "T", "mode", "w71 (us)", "w90 (us)", "w71 x79", "w90 x79", "speedup", "parity"
         );
 
-        for &t in &[4usize, 8usize] {
+        for &t in &[4usize, 8usize, 12usize, 16usize, 20usize] {
             let gy = (t as u32).div_ceil(16);
             let g_w71 = [32u32, gy, 1];
-            let g_w90 = [64u32, gy, 1];
+            let g_w90 = [64u32, if t <= 32 { 1 } else { gy }, 1];
 
             // Mode 1: BF16 write+norm+read
             {
@@ -18390,7 +18390,6 @@ fn run_suite18_w91(
     println!(
         "\n=== Suite 18: Wave 91 R9700 Kernels (SharedExp High-Occ WMMA, GDN AB BF16 WMMA, 32-CTA Coop WMMA Router+Buildgrp) ==="
     );
-    let blk_128 = [128u32, 1, 1];
     let blk_256 = [256u32, 1, 1];
     let blk_1024 = [1024u32, 1, 1];
 
@@ -18431,7 +18430,7 @@ fn run_suite18_w91(
         const K_DIM: usize = 2048;
         const INTER: usize = 512;
         const OUT_DIM: usize = 2048;
-        const T_MAX: usize = 8;
+        const T_MAX: usize = 20;
 
         let cap = align_up(
             T_MAX * K_DIM // x_i8
@@ -18504,11 +18503,11 @@ fn run_suite18_w91(
             "T", "op", "base(us)", "w91(us)", "base x40", "w91 x40", "speedup", "parity"
         );
 
-        for &t in &[4usize, 8usize] {
+        for &t in &[4usize, 8usize, 20usize] {
             let g_gu_base = [(INTER as u32).div_ceil(128), (t as u32).div_ceil(16), 1];
             let g_dn_base = [(OUT_DIM as u32).div_ceil(128), (t as u32).div_ceil(16), 1];
-            let g_gu_w91 = [64u32, (t as u32).div_ceil(16), 1];
-            let g_dn_w91 = [128u32, (t as u32).div_ceil(16), 1];
+            let g_gu_w91 = [64u32, if t <= 32 { 1 } else { (t as u32).div_ceil(16) }, 1];
+            let g_dn_w91 = [128u32, if t <= 32 { 1 } else { (t as u32).div_ceil(16) }, 1];
 
             let mut a_gu_base = KernelArgs::new();
             a_gu_base
@@ -18569,7 +18568,7 @@ fn run_suite18_w91(
                         launch_kernel(f_gu_w91, g_gu_w91, blk_256, 0, stream.handle(), &mut a_gu_w91)
                     })
                     .and_then(|_| {
-                        launch_kernel(f_dn_w91, g_dn_w91, blk_128, 0, stream.handle(), &mut a_dn_w91)
+                        launch_kernel(f_dn_w91, g_dn_w91, blk_256, 0, stream.handle(), &mut a_dn_w91)
                     })
                     .and_then(|_| stream.synchronize())
             {
@@ -18624,24 +18623,24 @@ fn run_suite18_w91(
                     let ga = time_kernel_us(stream, f_gu_base, g_gu_base, blk_256, &mut a_gu_base, 5, reps);
                     let gb = time_kernel_us(stream, f_gu_w91, g_gu_w91, blk_256, &mut a_gu_w91, 5, reps);
                     let da = time_kernel_us(stream, f_dn_base, g_dn_base, blk_256, &mut a_dn_base, 5, reps);
-                    let db = time_kernel_us(stream, f_dn_w91, g_dn_w91, blk_128, &mut a_dn_w91, 5, reps);
+                    let db = time_kernel_us(stream, f_dn_w91, g_dn_w91, blk_256, &mut a_dn_w91, 5, reps);
                     let ca = time_closure_us(stream, 5, reps, || {
                         launch_kernel(f_gu_base, g_gu_base, blk_256, 0, stream.handle(), &mut a_gu_base)?;
                         launch_kernel(f_dn_base, g_dn_base, blk_256, 0, stream.handle(), &mut a_dn_base)
                     });
                     let cb = time_closure_us(stream, 5, reps, || {
                         launch_kernel(f_gu_w91, g_gu_w91, blk_256, 0, stream.handle(), &mut a_gu_w91)?;
-                        launch_kernel(f_dn_w91, g_dn_w91, blk_128, 0, stream.handle(), &mut a_dn_w91)
+                        launch_kernel(f_dn_w91, g_dn_w91, blk_256, 0, stream.handle(), &mut a_dn_w91)
                     });
                     (ga, gb, da, db, ca, cb)
                 } else {
                     let gb = time_kernel_us(stream, f_gu_w91, g_gu_w91, blk_256, &mut a_gu_w91, 5, reps);
                     let ga = time_kernel_us(stream, f_gu_base, g_gu_base, blk_256, &mut a_gu_base, 5, reps);
-                    let db = time_kernel_us(stream, f_dn_w91, g_dn_w91, blk_128, &mut a_dn_w91, 5, reps);
+                    let db = time_kernel_us(stream, f_dn_w91, g_dn_w91, blk_256, &mut a_dn_w91, 5, reps);
                     let da = time_kernel_us(stream, f_dn_base, g_dn_base, blk_256, &mut a_dn_base, 5, reps);
                     let cb = time_closure_us(stream, 5, reps, || {
                         launch_kernel(f_gu_w91, g_gu_w91, blk_256, 0, stream.handle(), &mut a_gu_w91)?;
-                        launch_kernel(f_dn_w91, g_dn_w91, blk_128, 0, stream.handle(), &mut a_dn_w91)
+                        launch_kernel(f_dn_w91, g_dn_w91, blk_256, 0, stream.handle(), &mut a_dn_w91)
                     });
                     let ca = time_closure_us(stream, 5, reps, || {
                         launch_kernel(f_gu_base, g_gu_base, blk_256, 0, stream.handle(), &mut a_gu_base)?;

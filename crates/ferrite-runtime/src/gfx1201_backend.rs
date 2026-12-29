@@ -1304,6 +1304,7 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
         | "ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16"
         | "ferrite_w91_shexp_gate_up_silu_wmma_t16"
+        | "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
         | "ferrite_w91_dense_bf16_proj_wmma_t16"
         | "ferrite_w91_router_topk8_wmma_fused_buildgrp"
         | "ferrite_w92_qsa_select_merge_top512"
@@ -1349,7 +1350,6 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic"
         | "ferrite_w83_dense_bf16_proj_wmma_t32"
         | "ferrite_w83_qsa_qk_proj_bf16_wmma_t64"
-        | "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
         | "ferrite_qsa_index_bkey_update_bf16"
         | "ferrite_w92_qsa_score_pages_bf16_wmma_lds_q"
         | "ferrite_w92_qsa_score_pages_bf16_wmma_m64"
@@ -2287,6 +2287,7 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
         | "ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16"
         | "ferrite_w91_shexp_gate_up_silu_wmma_t16"
+        | "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
         | "ferrite_w91_dense_bf16_proj_wmma_t16"
         | "ferrite_w91_router_topk8_wmma_fused_buildgrp"
         | "ferrite_w92_qsa_select_merge_top512"
@@ -2329,7 +2330,6 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic"
         | "ferrite_w83_dense_bf16_proj_wmma_t32"
         | "ferrite_w83_qsa_qk_proj_bf16_wmma_t64"
-        | "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
         | "ferrite_w92_pk_moe_u4_lowt"
         | "ferrite_w92_moe_dotrun_gate_up"
         | "ferrite_w92_moe_dotrun_down"
@@ -24762,7 +24762,7 @@ long fake_get(const char* name) {{
 
         let block_cases = [
             ("ferrite_w91_shexp_gate_up_silu_wmma_t16", 256u32, true),
-            ("ferrite_w91_shexp_fwht_down_f32_wmma_t16", 128u32, true),
+            ("ferrite_w91_shexp_fwht_down_f32_wmma_t16", 256u32, true),
             ("ferrite_w91_dense_bf16_proj_wmma_t16", 256u32, true),
             ("ferrite_w91_router_topk8_wmma_fused_buildgrp", 256u32, false),
         ];
@@ -24814,7 +24814,7 @@ long fake_get(const char* name) {{
                         lora_slot: None,
                     },
                     [128, 1, 1],
-                    [128, 1, 1],
+                    [256, 1, 1],
                     7usize,
                 ),
                 (

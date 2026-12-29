@@ -8829,8 +8829,13 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
                 return Ok(());
             }
 
+            let prefill_is_short = prefill_slot.is_some_and(|ps| {
+                slots[ps].as_ref().is_some_and(|seq| {
+                    seq.prompt_ids.len().saturating_sub(seq.prefill_cursor) <= 512
+                })
+            });
             if let Some(p_slot) = prefill_slot
-                && (decode_slots.is_empty() || decode_burst_remaining == 0)
+                && (decode_slots.is_empty() || decode_burst_remaining == 0 || prefill_is_short)
             {
                 drain_pending_batch_draft(&mut st, &mut scratch)?;
                 for &d_slot in &decode_slots {
