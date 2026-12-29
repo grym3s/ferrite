@@ -1870,6 +1870,30 @@ fn profile_prefill_breakdown(
             &mut accounted_plan_steps,
         );
     }
+    // Mixed-precision MoE containers may route L0, L2, and L3 through different
+    // MoE kernels (AffineI8Bf16 vs TrellisU4); probe L0 and L3 for any unseen variants.
+    for extra_plan in [&l0_plan, &qsa3_plan] {
+        for phase in [
+            PlanPhase::ExactMoeBuildGroups,
+            PlanPhase::ExactMoeGateUp,
+            PlanPhase::ExactMoeGateUpFwq,
+            PlanPhase::ExactMoeDown,
+        ] {
+            push_plan_phase_steps(
+                backend,
+                t_tokens,
+                extra_plan,
+                phase,
+                Category::Moe,
+                warm,
+                iters,
+                &cnt,
+                &mut seen,
+                &mut rows,
+                &mut accounted_plan_steps,
+            );
+        }
+    }
 
     // QSA indexer (5 sub-kernels) + QSA sparse attention (qsa_pair_i8 at T >= 64).
     let (_, qsa_attn_plan_kernel) = find_phase_step(&qsa3_plan, PlanPhase::ExactQsaAttn);
@@ -2370,6 +2394,28 @@ fn profile_warm_t8_decode(
             &mut rows,
             &mut accounted_plan_steps,
         );
+    }
+    for extra_plan in [&l0_8, &qsa3_8] {
+        for phase in [
+            PlanPhase::ExactMoeBuildGroups,
+            PlanPhase::ExactMoeGateUp,
+            PlanPhase::ExactMoeGateUpFwq,
+            PlanPhase::ExactMoeDown,
+        ] {
+            push_plan_phase_steps(
+                backend,
+                t,
+                extra_plan,
+                phase,
+                Category::Moe,
+                WARM_PHASE,
+                ITERS_PHASE,
+                &cnt_trunk,
+                &mut seen_trunk,
+                &mut rows,
+                &mut accounted_plan_steps,
+            );
+        }
     }
 
     // QSA indexer + QSA sparse attention (w84 select_1024 or w83 split_sel + pair_splitkv/splitkv4 @ T=8).
