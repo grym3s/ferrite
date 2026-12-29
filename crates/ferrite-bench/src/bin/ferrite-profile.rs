@@ -774,6 +774,15 @@ fn label_for_step(phase: PlanPhase, kernel: &str) -> String {
         (PlanPhase::ExactMoeGateUp, "ferrite_w65_moe_dotrun_gate_up") => {
             "moe_gate_up (w65 dotrun)".to_owned()
         }
+        (PlanPhase::ExactMoeGateUp, "ferrite_moe_i8_gate_up_grouped_m128") => {
+            "moe_gate_up (i8 wmma m128)".to_owned()
+        }
+        (PlanPhase::ExactMoeGateUp, "ferrite_moe_i8_gate_up_grouped_m64") => {
+            "moe_gate_up (i8 wmma m64)".to_owned()
+        }
+        (PlanPhase::ExactMoeGateUp, "ferrite_moe_i8_gate_up_grouped_m16") => {
+            "moe_gate_up (i8 wmma m16)".to_owned()
+        }
         (PlanPhase::ExactMoeGateUp, _) => "moe_gate_up".to_owned(),
         (PlanPhase::ExactMoeGateUpFwq, "ferrite_w84_moe_gu_bf16_silu_fwht128_quant_i8") => {
             "moe_fwq (w84 silu+fwht128+i8)".to_owned()
@@ -808,6 +817,21 @@ fn label_for_step(phase: PlanPhase, kernel: &str) -> String {
         }
         (PlanPhase::ExactMoeDown, "ferrite_w65_moe_dotrun_down") => {
             "moe_down (w65 dotrun)".to_owned()
+        }
+        (PlanPhase::ExactMoeDown, "ferrite_moe_i8_down_grouped_m128_bf16") => {
+            "moe_down (i8 wmma m128 bf16)".to_owned()
+        }
+        (PlanPhase::ExactMoeDown, "ferrite_moe_i8_down_grouped_m64_bf16") => {
+            "moe_down (i8 wmma m64 bf16)".to_owned()
+        }
+        (PlanPhase::ExactMoeDown, "ferrite_moe_i8_down_grouped_m128_f32") => {
+            "moe_down (i8 wmma m128 f32)".to_owned()
+        }
+        (PlanPhase::ExactMoeDown, "ferrite_moe_i8_down_grouped_m64_f32") => {
+            "moe_down (i8 wmma m64 f32)".to_owned()
+        }
+        (PlanPhase::ExactMoeDown, "ferrite_moe_i8_down_grouped_m16_f32") => {
+            "moe_down (i8 wmma m16 f32)".to_owned()
         }
         (PlanPhase::ExactMoeDown, _) => "moe_down".to_owned(),
         (PlanPhase::ExactShexpGate, _) => "shexp_gate (sigmoid)".to_owned(),
@@ -1731,14 +1755,22 @@ fn profile_prefill_breakdown(
         )
         .map_err(|e| format!("prefill prime T={t_tokens}: {e}"))?;
 
-    // Build plans (plan-derived call counts from full 40-layer no-tail tape).
-    let full_no_tail = DecodeGraphPlan::build_exact_trunk_range(cfg, t_tokens, 0, cfg.n_layers, false);
-    let prefix_0_2 = DecodeGraphPlan::build_exact_trunk_range(cfg, t_tokens, 0, 2, false);
-    let l0_plan = DecodeGraphPlan::build_exact_trunk_range(cfg, t_tokens, 0, 1, false);
-    let ple_plan = DecodeGraphPlan::build_exact_trunk_range(cfg, t_tokens, 1, 2, false);
-    let gdn2_plan = DecodeGraphPlan::build_exact_trunk_range(cfg, t_tokens, 2, 3, false);
-    let qsa3_plan = DecodeGraphPlan::build_exact_trunk_range(cfg, t_tokens, 3, 4, false);
-    let tail_plan = DecodeGraphPlan::build_exact_trunk_range(cfg, t_tokens, 1, 1, true);
+    // Build plans (plan-derived call counts from full 40-layer no-tail tape,
+    // honoring resolved AffineI8Bf16 trunk and per-layer MoE encoding masks).
+    let plan_opts = backend.w92_plan_options();
+    let mk_range = |ls: usize, le: usize, tail: bool| {
+        DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+            cfg, t_tokens, ls, le, tail, false, false, false, true, true, false, false, false,
+            plan_opts,
+        )
+    };
+    let full_no_tail = mk_range(0, cfg.n_layers, false);
+    let prefix_0_2 = mk_range(0, 2, false);
+    let l0_plan = mk_range(0, 1, false);
+    let ple_plan = mk_range(1, 2, false);
+    let gdn2_plan = mk_range(2, 3, false);
+    let qsa3_plan = mk_range(3, 4, false);
+    let tail_plan = mk_range(1, 1, true);
 
     // Populate live Layer-2 input activations (fresh embed -> layers 0..2).
     let positions = backend
@@ -1837,6 +1869,30 @@ fn profile_prefill_breakdown(
             &mut rows,
             &mut accounted_plan_steps,
         );
+    }
+    // Mixed-precision MoE containers may route L0, L2, and L3 through different
+    // MoE kernels (AffineI8Bf16 vs TrellisU4); probe L0 and L3 for any unseen variants.
+    for extra_plan in [&l0_plan, &qsa3_plan] {
+        for phase in [
+            PlanPhase::ExactMoeBuildGroups,
+            PlanPhase::ExactMoeGateUp,
+            PlanPhase::ExactMoeGateUpFwq,
+            PlanPhase::ExactMoeDown,
+        ] {
+            push_plan_phase_steps(
+                backend,
+                t_tokens,
+                extra_plan,
+                phase,
+                Category::Moe,
+                warm,
+                iters,
+                &cnt,
+                &mut seen,
+                &mut rows,
+                &mut accounted_plan_steps,
+            );
+        }
     }
 
     // QSA indexer (5 sub-kernels) + QSA sparse attention (qsa_pair_i8 at T >= 64).
@@ -2225,14 +2281,20 @@ fn profile_warm_t8_decode(
 
     // ---- Per-phase breakdown of the T=8 spec-anchor tape @ pos = 52000 ----
     let pk_moe = backend.pk_moe_enabled();
-    let full8 = DecodeGraphPlan::build_exact_trunk_spec_with_pk_moe(cfg, t, 0, cfg.n_layers, true, pk_moe);
-    let prefix_0_2 = DecodeGraphPlan::build_exact_trunk_spec_with_pk_moe(cfg, t, 0, 2, false, pk_moe);
-    let l0_8 = DecodeGraphPlan::build_exact_trunk_spec_with_pk_moe(cfg, t, 0, 1, false, pk_moe);
-    let ple_8 = DecodeGraphPlan::build_exact_trunk_spec_with_pk_moe(cfg, t, 1, 2, false, pk_moe);
-    let gdn2_8 = DecodeGraphPlan::build_exact_trunk_spec_with_pk_moe(cfg, t, 2, 3, false, pk_moe);
-    let qsa3_8 = DecodeGraphPlan::build_exact_trunk_spec_with_pk_moe(cfg, t, 3, 4, false, pk_moe);
-    let tap20_8 = DecodeGraphPlan::build_exact_trunk_spec_with_pk_moe(cfg, t, 20, 21, false, pk_moe);
-    let tail_8 = DecodeGraphPlan::build_exact_trunk_spec_with_pk_moe(cfg, t, 1, 1, true, pk_moe);
+    let plan_opts8 = backend.w92_plan_options();
+    let mk_spec = |ls: usize, le: usize, tail: bool| {
+        DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+            cfg, t, ls, le, tail, true, true, pk_moe, true, true, false, false, false, plan_opts8,
+        )
+    };
+    let full8 = mk_spec(0, cfg.n_layers, true);
+    let prefix_0_2 = mk_spec(0, 2, false);
+    let l0_8 = mk_spec(0, 1, false);
+    let ple_8 = mk_spec(1, 2, false);
+    let gdn2_8 = mk_spec(2, 3, false);
+    let qsa3_8 = mk_spec(3, 4, false);
+    let tap20_8 = mk_spec(20, 21, false);
+    let tail_8 = mk_spec(1, 1, true);
 
     // Prime live Layer-2 input activations at pos = 52000.
     let positions = backend
@@ -2332,6 +2394,28 @@ fn profile_warm_t8_decode(
             &mut rows,
             &mut accounted_plan_steps,
         );
+    }
+    for extra_plan in [&l0_8, &qsa3_8] {
+        for phase in [
+            PlanPhase::ExactMoeBuildGroups,
+            PlanPhase::ExactMoeGateUp,
+            PlanPhase::ExactMoeGateUpFwq,
+            PlanPhase::ExactMoeDown,
+        ] {
+            push_plan_phase_steps(
+                backend,
+                t,
+                extra_plan,
+                phase,
+                Category::Moe,
+                WARM_PHASE,
+                ITERS_PHASE,
+                &cnt_trunk,
+                &mut seen_trunk,
+                &mut rows,
+                &mut accounted_plan_steps,
+            );
+        }
     }
 
     // QSA indexer + QSA sparse attention (w84 select_1024 or w83 split_sel + pair_splitkv/splitkv4 @ T=8).

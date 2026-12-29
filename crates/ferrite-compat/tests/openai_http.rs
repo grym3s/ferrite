@@ -1190,6 +1190,8 @@ fn sampling_params_and_thinking_budget_reach_ipc_daemon() {
             "top_k": 40,
             "min_p": 0.02,
             "presence_penalty": 1.25,
+            "frequency_penalty": 0.25,
+            "repetition_penalty": 1.1,
             "thinking_token_budget": 4096,
             "seed": 42
         }
@@ -1202,6 +1204,8 @@ fn sampling_params_and_thinking_budget_reach_ipc_daemon() {
     assert_eq!(got.top_k, 40);
     assert_eq!(got.min_p, 0.02_f32);
     assert_eq!(got.presence_penalty, 1.25_f32);
+    assert_eq!(got.frequency_penalty, 0.25_f32);
+    assert_eq!(got.repetition_penalty, 1.1_f32);
     assert_eq!(got.thinking_token_budget, 4096);
     assert_eq!(got.max_tokens, 512);
     assert_eq!(got.seed, 42);

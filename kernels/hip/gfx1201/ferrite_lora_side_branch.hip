@@ -327,6 +327,8 @@ void ferrite_lora_fp8_ttt_update_v1(
     const uint32_t rank = desc[7];
     const uint32_t in_f = desc[8];
     const uint32_t out_f = desc[9];
+    const uint32_t active_rows_raw = desc[14] >> 16;
+    const uint32_t active_rows = (active_rows_raw > 0u && active_rows_raw < rank) ? active_rows_raw : rank;
     const float scaling = __uint_as_float(desc[6]);
     const float a_scale = __uint_as_float(desc[12]);
     const float b_scale = __uint_as_float(desc[13]);
@@ -351,10 +353,18 @@ void ferrite_lora_fp8_ttt_update_v1(
     __shared__ float s_down[64];
     __shared__ float s_bt_e[64];
     __shared__ float s_wave[8];
+    __shared__ uint32_t s_best_r;
+    __shared__ float s_best_g;
+
+    if (tid < rank) {
+        s_down[tid] = 0.0f;
+        s_bt_e[tid] = 0.0f;
+    }
 
     // Step 1: Cooperative Wave32 forward down[r] = a_scale * dot(A_fp8[r, :], x_rot[:]).
+    const uint32_t scan_rows = gated_mode ? active_rows : rank;
     const uint32_t in_q = in_f >> 2;
-    for (uint32_t r = wave; r < rank; r += 8u) {
+    for (uint32_t r = wave; r < scan_rows; r += 8u) {
         const uint8_t* __restrict__ arow = a_rot + (size_t)r * in_f;
         const bool vec4_ok = ((in_f & 3u) == 0u)
             && ((reinterpret_cast<uintptr_t>(arow) & 3u) == 0u)
@@ -380,19 +390,31 @@ void ferrite_lora_fp8_ttt_update_v1(
             acc += __shfl_down(acc, off, 32);
         }
         if (lane == 0u) {
-            const float sim = acc * a_scale;
-            s_down[r] = gated_mode
-                ? ((sim <= tau) ? 0.0f : ((sim >= tau_hi) ? 1.0f : ((sim - tau) * inv_span)))
-                : sim;
+            s_down[r] = acc * a_scale;
         }
     }
-    if (tid < rank) {
-        s_bt_e[tid] = 0.0f;
-    }
     __syncthreads();
+    if (gated_mode) {
+        if (tid == 0u) {
+            uint32_t br = 0u;
+            float bsim = -2.0f;
+            for (uint32_t r = 0u; r < active_rows; ++r) {
+                const float s = s_down[r];
+                if (s > bsim) {
+                    bsim = s;
+                    br = r;
+                }
+            }
+            s_best_r = br;
+            s_best_g = (bsim <= tau) ? 0.0f : ((bsim >= tau_hi) ? 1.0f : ((bsim - tau) * inv_span));
+        }
+        __syncthreads();
+    }
 
-    // Step 2: Forward B, residual e[o], loss, wave-reduced s_bt_e[r] (32x fewer LDS atomics!),
-    // and vectorized 4-byte in-place FP8 B update.
+    // Step 2: Forward B, residual e[o], loss, and in-place FP8 B update.
+    // In gated Winner-Take-All (Top-1) mode, only the single winning column
+    // `best_r` activates (Gram matrix G = I, zero cross-slot interference and
+    // zero perturbation of any other column r != best_r).
     const float out_gain = scaling * b_scale;
     const float inv_b_scale = (b_scale > 0.0f) ? (1.0f / b_scale) : 0.0f;
     const float lr_b_raw = lr * scaling * inv_b_scale;
@@ -403,6 +425,25 @@ void ferrite_lora_fp8_ttt_update_v1(
 
     float local_loss = 0.0f;
     const uint32_t o_iters = (out_f + 255u) >> 8;
+    if (gated_mode) {
+        const uint32_t br = s_best_r;
+        const float bg = s_best_g;
+        for (uint32_t it = 0u; it < o_iters; ++it) {
+            const uint32_t o = it * 256u + tid;
+            if (o < out_f) {
+                uint8_t* __restrict__ brow = b_rot + (size_t)o * rank;
+                if (bg > 0.0f) {
+                    const float b_raw = __builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[br], 0);
+                    const float e = out_gain * (b_raw * bg) - target_delta_rot[o];
+                    local_loss = fmaf(e, e, local_loss);
+                    brow[br] = ferrite_quant_e4m3_sr(b_raw - (lr_b_raw * e) * bg, rng, use_sr);
+                } else {
+                    const float e = -target_delta_rot[o];
+                    local_loss = fmaf(e, e, local_loss);
+                }
+            }
+        }
+    } else {
     const bool b_vec4_ok = ((rank & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(b_rot) & 3u) == 0u);
     for (uint32_t it = 0u; it < o_iters; ++it) {
         const uint32_t o = it * 256u + tid;
@@ -474,6 +515,7 @@ void ferrite_lora_fp8_ttt_update_v1(
                 }
             }
         }
+    }
     }
 
     // Reduce MSE loss across workgroup.
@@ -599,6 +641,8 @@ void ferrite_lora_fp8_pre_lm_head_v1(
     __shared__ float s_down[64];
     __shared__ float s_norm[8];
     __shared__ uint32_t s_any_hit;
+    __shared__ uint32_t s_best_r;
+    __shared__ float s_best_g;
 
     // Step 1: Dequantize norm_i8[t, 0..hidden] * norm_scales[t, g] into LDS s_x
     // while accumulating ||h||_2^2 for scale-invariant unit-hypersphere addressing.
@@ -673,24 +717,40 @@ void ferrite_lora_fp8_pre_lm_head_v1(
             acc += __shfl_down(acc, off, 32);
         }
         if (lane == 0u) {
-            const float sim = acc * a_gain;
-            const float gated = gated_mode
-                ? ((sim <= tau) ? 0.0f : ((sim >= tau_hi) ? 1.0f : ((sim - tau) * inv_span)))
-                : sim;
-            s_down[r] = gated;
-            if (gated != 0.0f) {
-                atomicOr(&s_any_hit, 1u);
-            }
+            s_down[r] = acc * a_gain;
         }
     }
     __syncthreads();
-    if (gated_mode && s_any_hit == 0u) {
-        return;
+    if (gated_mode) {
+        if (tid == 0u) {
+            uint32_t br = 0u;
+            float bsim = -2.0f;
+            for (uint32_t r = 0u; r < active_rows; ++r) {
+                const float s = s_down[r];
+                if (s > bsim) {
+                    bsim = s;
+                    br = r;
+                }
+            }
+            if (bsim > tau) {
+                s_best_r = br;
+                s_best_g = (bsim >= tau_hi) ? 1.0f : ((bsim - tau) * inv_span);
+                s_any_hit = 1u;
+            } else {
+                s_any_hit = 0u;
+            }
+        }
+        __syncthreads();
+        if (s_any_hit == 0u) {
+            return;
+        }
     }
 
     // Step 3: Cooperative Wave32 GEMV 2 + residual add + symmetric per-128-group
     // int8 requantization directly back into norm_i8 / norm_scales.
     const float out_gain = scaling * b_scale;
+    const uint32_t br = gated_mode ? s_best_r : 0u;
+    const float bg_out = gated_mode ? (out_gain * s_best_g) : 0.0f;
     const bool b_vec16 = ((rank & 15u) == 0u) && ((reinterpret_cast<uintptr_t>(b_fp8) & 15u) == 0u);
     const bool b_vec4 = ((rank & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(b_fp8) & 3u) == 0u);
     for (uint32_t g = wave; g < groups; g += 8u) {
@@ -702,6 +762,10 @@ void ferrite_lora_fp8_pre_lm_head_v1(
         #pragma unroll
         for (uint32_t k = 0u; k < 4u; ++k) {
             const uint8_t* __restrict__ brow = b_fp8 + (size_t)(c0 + k) * rank;
+            float d = 0.0f;
+            if (gated_mode) {
+                d = bg_out * __builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[br], 0);
+            } else {
             float acc = 0.0f;
             if (b_vec16) {
                 for (uint32_t j = 0u; j < rank; j += 16u) {
@@ -736,7 +800,8 @@ void ferrite_lora_fp8_pre_lm_head_v1(
                     acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[j], 0), s_down[j], acc);
                 }
             }
-            const float d = out_gain * acc;
+            d = out_gain * acc;
+            }
             if (k == 0u) v0 += d;
             else if (k == 1u) v1 += d;
             else if (k == 2u) v2 += d;
@@ -791,7 +856,7 @@ void ferrite_lora_fp8_resident_v1(
     uint32_t n_tokens)
 {
     if (desc == nullptr || side_base == nullptr || norm_i8 == nullptr
-        || norm_scales == nullptr || n_tokens == 0u || blockIdx.x >= n_tokens) {
+        || norm_scales == nullptr || n_tokens == 0u) {
         return;
     }
     const uint32_t rank = desc[7];
@@ -820,124 +885,311 @@ void ferrite_lora_fp8_resident_v1(
     const uint32_t fold_pitch = desc[4];
     const uint32_t fold_f32 = desc[5];
     const uint32_t col_off = desc[11];
-    const uint32_t t = blockIdx.x;
-    const uint32_t lane = threadIdx.x & 31u;
-    const uint32_t wave = threadIdx.x >> 5;
-
-    // On-GPU dequantize `norm_i8[t, 0..in_f]` with `norm_scales[t, 0..in_f/128]`
-    // into 16-byte-aligned LDS `s_x[4096]` (`16 KiB` LDS).
-    __shared__ alignas(16) float s_x[4096];
-    __shared__ float down[256];
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5;
     const uint32_t groups = in_f >> 7;
-    const int8_t* __restrict__ x_i8_row = norm_i8 + (size_t)t * in_f;
-    const float* __restrict__ x_sc_row = norm_scales + (size_t)t * groups;
-    const uint32_t n4 = in_f >> 2;
-    float4* __restrict__ sx4 = reinterpret_cast<float4*>(s_x);
-    for (uint32_t q = threadIdx.x; q < n4; q += 256u) {
-        const uint32_t c0 = q << 2;
-        const float sc = x_sc_row[c0 >> 7];
-        const uint32_t packed = *reinterpret_cast<const uint32_t*>(x_i8_row + c0);
-        float4 v;
-        v.x = (float)(int8_t)(packed & 0xFFu) * sc;
-        v.y = (float)(int8_t)((packed >> 8) & 0xFFu) * sc;
-        v.z = (float)(int8_t)((packed >> 16) & 0xFFu) * sc;
-        v.w = (float)(int8_t)((packed >> 24) & 0xFFu) * sc;
-        sx4[q] = v;
-    }
-    __syncthreads();
+    const float out_gain = scaling * b_scale;
 
-    for (uint32_t base = 0u; base < rank; base += 256u) {
-        const uint32_t cnt = (rank - base < 256u) ? (rank - base) : 256u;
+    __shared__ __align__(16) float s_x[16][128];
+    __shared__ float s_down[16][16];
+
+    // Fast decode path (`n_tokens < 32`): 1 token per blockIdx.x, `ny = 8` CTAs/token
+    // saturating all 64 CUs, zero `s_x` LDS staging, ONE single `__syncthreads()`!
+    if (n_tokens < 32u) {
+        const uint32_t t = blockIdx.x;
+        if (t >= n_tokens) {
+            return;
+        }
+        const int8_t* __restrict__ x_i8_row = norm_i8 + (size_t)t * in_f;
+        const float* __restrict__ x_sc_row = norm_scales + (size_t)t * groups;
         const uint32_t in_q16 = in_f >> 4;
-        for (uint32_t r = wave; r < cnt; r += 8u) {
-            const uint8_t* __restrict__ arow = a_rot + (size_t)(base + r) * in_f;
-            float acc = 0.0f;
-            for (uint32_t q = lane; q < in_q16; q += 32u) {
-                const uint32_t c0 = q << 4;
-                const uint4 a16 = *reinterpret_cast<const uint4*>(arow + c0);
-                const float4 x0 = *reinterpret_cast<const float4*>(s_x + c0);
-                const float4 x1 = *reinterpret_cast<const float4*>(s_x + c0 + 4u);
-                const float4 x2 = *reinterpret_cast<const float4*>(s_x + c0 + 8u);
-                const float4 x3 = *reinterpret_cast<const float4*>(s_x + c0 + 12u);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.x, 0), x0.x, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.x, 1), x0.y, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.x, 2), x0.z, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.x, 3), x0.w, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.y, 0), x1.x, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.y, 1), x1.y, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.y, 2), x1.z, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.y, 3), x1.w, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.z, 0), x2.x, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.z, 1), x2.y, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.z, 2), x2.z, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.z, 3), x2.w, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.w, 0), x3.x, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.w, 1), x3.y, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.w, 2), x3.z, acc);
-                acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.w, 3), x3.w, acc);
+        float* __restrict__ down_flat = &s_down[0][0]; // 256 floats
+
+        for (uint32_t base = 0u; base < rank; base += 256u) {
+            const uint32_t cnt = (rank - base < 256u) ? (rank - base) : 256u;
+            // Fuse rank pairs (r, r+8) so each 16-byte `norm_i8` load serves 2 rows in registers.
+            uint32_t r = wave;
+            for (; r + 8u < cnt; r += 16u) {
+                const uint8_t* __restrict__ arow0 = a_rot + (size_t)(base + r) * in_f;
+                const uint8_t* __restrict__ arow1 = a_rot + (size_t)(base + r + 8u) * in_f;
+                float acc0 = 0.0f;
+                float acc1 = 0.0f;
+                for (uint32_t q = lane; q < in_q16; q += 32u) {
+                    const uint32_t c0 = q << 4;
+                    const float sc = x_sc_row[c0 >> 7];
+                    const uint4 x16 = *reinterpret_cast<const uint4*>(x_i8_row + c0);
+                    const uint4 a0 = *reinterpret_cast<const uint4*>(arow0 + c0);
+                    const uint4 a1 = *reinterpret_cast<const uint4*>(arow1 + c0);
+                    float x0 = (float)(int8_t)(x16.x & 0xFFu) * sc;
+                    float x1 = (float)(int8_t)((x16.x >> 8) & 0xFFu) * sc;
+                    float x2 = (float)(int8_t)((x16.x >> 16) & 0xFFu) * sc;
+                    float x3 = (float)(int8_t)((x16.x >> 24) & 0xFFu) * sc;
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.x, 0), x0, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.x, 0), x0, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.x, 1), x1, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.x, 1), x1, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.x, 2), x2, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.x, 2), x2, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.x, 3), x3, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.x, 3), x3, acc1);
+
+                    x0 = (float)(int8_t)(x16.y & 0xFFu) * sc;
+                    x1 = (float)(int8_t)((x16.y >> 8) & 0xFFu) * sc;
+                    x2 = (float)(int8_t)((x16.y >> 16) & 0xFFu) * sc;
+                    x3 = (float)(int8_t)((x16.y >> 24) & 0xFFu) * sc;
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.y, 0), x0, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.y, 0), x0, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.y, 1), x1, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.y, 1), x1, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.y, 2), x2, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.y, 2), x2, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.y, 3), x3, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.y, 3), x3, acc1);
+
+                    x0 = (float)(int8_t)(x16.z & 0xFFu) * sc;
+                    x1 = (float)(int8_t)((x16.z >> 8) & 0xFFu) * sc;
+                    x2 = (float)(int8_t)((x16.z >> 16) & 0xFFu) * sc;
+                    x3 = (float)(int8_t)((x16.z >> 24) & 0xFFu) * sc;
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.z, 0), x0, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.z, 0), x0, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.z, 1), x1, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.z, 1), x1, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.z, 2), x2, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.z, 2), x2, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.z, 3), x3, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.z, 3), x3, acc1);
+
+                    x0 = (float)(int8_t)(x16.w & 0xFFu) * sc;
+                    x1 = (float)(int8_t)((x16.w >> 8) & 0xFFu) * sc;
+                    x2 = (float)(int8_t)((x16.w >> 16) & 0xFFu) * sc;
+                    x3 = (float)(int8_t)((x16.w >> 24) & 0xFFu) * sc;
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.w, 0), x0, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.w, 0), x0, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.w, 1), x1, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.w, 1), x1, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.w, 2), x2, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.w, 2), x2, acc1);
+                    acc0 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a0.w, 3), x3, acc0);
+                    acc1 = fmaf(__builtin_amdgcn_cvt_f32_fp8(a1.w, 3), x3, acc1);
+                }
+                #pragma unroll
+                for (uint32_t off = 16u; off > 0u; off >>= 1) {
+                    acc0 += __shfl_down(acc0, off, 32);
+                    acc1 += __shfl_down(acc1, off, 32);
+                }
+                if (lane == 0u) {
+                    down_flat[r] = acc0 * a_scale;
+                    down_flat[r + 8u] = acc1 * a_scale;
+                }
             }
-            #pragma unroll
-            for (uint32_t off = 16u; off > 0u; off >>= 1) {
-                acc += __shfl_down(acc, off, 32);
+            for (; r < cnt; r += 8u) {
+                const uint8_t* __restrict__ arow = a_rot + (size_t)(base + r) * in_f;
+                float acc = 0.0f;
+                for (uint32_t q = lane; q < in_q16; q += 32u) {
+                    const uint32_t c0 = q << 4;
+                    const float sc = x_sc_row[c0 >> 7];
+                    const uint4 x16 = *reinterpret_cast<const uint4*>(x_i8_row + c0);
+                    const uint4 a16 = *reinterpret_cast<const uint4*>(arow + c0);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.x, 0), (float)(int8_t)(x16.x & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.x, 1), (float)(int8_t)((x16.x >> 8) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.x, 2), (float)(int8_t)((x16.x >> 16) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.x, 3), (float)(int8_t)((x16.x >> 24) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.y, 0), (float)(int8_t)(x16.y & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.y, 1), (float)(int8_t)((x16.y >> 8) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.y, 2), (float)(int8_t)((x16.y >> 16) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.y, 3), (float)(int8_t)((x16.y >> 24) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.z, 0), (float)(int8_t)(x16.z & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.z, 1), (float)(int8_t)((x16.z >> 8) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.z, 2), (float)(int8_t)((x16.z >> 16) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.z, 3), (float)(int8_t)((x16.z >> 24) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.w, 0), (float)(int8_t)(x16.w & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.w, 1), (float)(int8_t)((x16.w >> 8) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.w, 2), (float)(int8_t)((x16.w >> 16) & 0xFFu) * sc, acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(a16.w, 3), (float)(int8_t)((x16.w >> 24) & 0xFFu) * sc, acc);
+                }
+                #pragma unroll
+                for (uint32_t off = 16u; off > 0u; off >>= 1) {
+                    acc += __shfl_down(acc, off, 32);
+                }
+                if (lane == 0u) {
+                    down_flat[r] = acc * a_scale;
+                }
             }
-            if (lane == 0u) {
-                down[r] = acc * a_scale;
+            __syncthreads();
+
+            const bool b_vec16_rank = ((cnt & 15u) == 0u) && ((rank & 15u) == 0u)
+                && ((reinterpret_cast<uintptr_t>(b_rot + base) & 15u) == 0u);
+            for (uint32_t o = o_lo + tid; o < o_hi; o += 256u) {
+                const uint32_t oc = col_off + o;
+                const uint8_t* __restrict__ brow = b_rot + (size_t)o * rank + base;
+                float acc = 0.0f;
+                if (b_vec16_rank) {
+                    for (uint32_t j = 0u; j < cnt; j += 16u) {
+                        const uint4 b16 = *reinterpret_cast<const uint4*>(brow + j);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 0), down_flat[j],       acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 1), down_flat[j + 1u],  acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 2), down_flat[j + 2u],  acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 3), down_flat[j + 3u],  acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 0), down_flat[j + 4u],  acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 1), down_flat[j + 5u],  acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 2), down_flat[j + 6u],  acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 3), down_flat[j + 7u],  acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 0), down_flat[j + 8u],  acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 1), down_flat[j + 9u],  acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 2), down_flat[j + 10u], acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 3), down_flat[j + 11u], acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 0), down_flat[j + 12u], acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 1), down_flat[j + 13u], acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 2), down_flat[j + 14u], acc);
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 3), down_flat[j + 15u], acc);
+                    }
+                } else {
+                    for (uint32_t j = 0u; j < cnt; ++j) {
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[j], 0), down_flat[j], acc);
+                    }
+                }
+                const float scaled = out_gain * acc;
+                if (fold_f32) {
+                    float* __restrict__ frow = (float*)(fold_base + (size_t)t * fold_pitch * 4u);
+                    frow[oc] += scaled;
+                } else {
+                    uint16_t* __restrict__ frow =
+                        (uint16_t*)(fold_base + (size_t)t * fold_pitch * 2u);
+                    frow[oc] = ferrite_f32_to_bf16(ferrite_bf16_to_f32(frow[oc]) + scaled);
+                }
+            }
+            if (base + 256u < rank) {
+                __syncthreads();
+            }
+        }
+        return;
+    }
+
+    // Wide prefill path (`n_tokens >= 32`): 16-token tiled K=128 LDS (`9 KiB` total),
+    // reads each FP8 `A` and `B` weight ONCE across 16 tokens (`16x-64x` less VRAM BW).
+    const uint32_t t0 = blockIdx.x * 16u;
+    if (t0 >= n_tokens) {
+        return;
+    }
+    const uint32_t bt = (n_tokens - t0 < 16u) ? (n_tokens - t0) : 16u;
+    float4* __restrict__ sx4 = reinterpret_cast<float4*>(&s_x[0][0]);
+
+    for (uint32_t r_base = 0u; r_base < rank; r_base += 16u) {
+        const uint32_t cnt = (rank - r_base < 16u) ? (rank - r_base) : 16u;
+        s_down[tid >> 4][tid & 15u] = 0.0f;
+        __syncthreads();
+
+        for (uint32_t g = 0u; g < groups; ++g) {
+            const uint32_t total_f4 = bt * 32u;
+            for (uint32_t idx = tid; idx < total_f4; idx += 256u) {
+                const uint32_t tk = idx >> 5;
+                const uint32_t q = idx & 31u;
+                const uint32_t tok = t0 + tk;
+                const float sc = norm_scales[(size_t)tok * groups + g];
+                const uint32_t c0 = (g << 7) | (q << 2);
+                const uint32_t packed =
+                    *reinterpret_cast<const uint32_t*>(norm_i8 + (size_t)tok * in_f + c0);
+                float4 v;
+                v.x = (float)(int8_t)(packed & 0xFFu) * sc;
+                v.y = (float)(int8_t)((packed >> 8) & 0xFFu) * sc;
+                v.z = (float)(int8_t)((packed >> 16) & 0xFFu) * sc;
+                v.w = (float)(int8_t)((packed >> 24) & 0xFFu) * sc;
+                sx4[idx] = v;
+            }
+            __syncthreads();
+
+            for (uint32_t r = wave; r < cnt; r += 8u) {
+                const uint32_t a4 = *reinterpret_cast<const uint32_t*>(
+                    a_rot + (size_t)(r_base + r) * in_f + (g << 7) + (lane << 2));
+                const float w0 = __builtin_amdgcn_cvt_f32_fp8(a4, 0);
+                const float w1 = __builtin_amdgcn_cvt_f32_fp8(a4, 1);
+                const float w2 = __builtin_amdgcn_cvt_f32_fp8(a4, 2);
+                const float w3 = __builtin_amdgcn_cvt_f32_fp8(a4, 3);
+                for (uint32_t tk = 0u; tk < bt; ++tk) {
+                    const float4 xv = sx4[(tk << 5) | lane];
+                    float acc = w0 * xv.x;
+                    acc = fmaf(w1, xv.y, acc);
+                    acc = fmaf(w2, xv.z, acc);
+                    acc = fmaf(w3, xv.w, acc);
+                    #pragma unroll
+                    for (uint32_t off = 16u; off > 0u; off >>= 1) {
+                        acc += __shfl_down(acc, off, 32);
+                    }
+                    if (lane == 0u) {
+                        s_down[tk][r] += acc;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        {
+            const uint32_t tk = tid >> 4;
+            const uint32_t r = tid & 15u;
+            if (tk < bt && r < cnt) {
+                s_down[tk][r] *= a_scale;
             }
         }
         __syncthreads();
 
-        const float out_gain = scaling * b_scale;
-        const bool b_vec16_rank = ((cnt & 15u) == 0u) && ((rank & 15u) == 0u)
-            && ((reinterpret_cast<uintptr_t>(b_rot + base) & 15u) == 0u);
-        for (uint32_t o = o_lo + threadIdx.x; o < o_hi; o += 256u) {
+        const bool b_vec16 = (cnt == 16u) && ((rank & 15u) == 0u)
+            && ((reinterpret_cast<uintptr_t>(b_rot + r_base) & 15u) == 0u);
+        for (uint32_t o = o_lo + tid; o < o_hi; o += 256u) {
             const uint32_t oc = col_off + o;
-            const uint8_t* __restrict__ brow = b_rot + (size_t)o * rank + base;
-            float acc = 0.0f;
-            if (b_vec16_rank) {
-                for (uint32_t j = 0u; j < cnt; j += 16u) {
-                    const uint4 b16 = *reinterpret_cast<const uint4*>(brow + j);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 0), down[j],       acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 1), down[j + 1u],  acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 2), down[j + 2u],  acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 3), down[j + 3u],  acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 0), down[j + 4u],  acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 1), down[j + 5u],  acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 2), down[j + 6u],  acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 3), down[j + 7u],  acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 0), down[j + 8u],  acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 1), down[j + 9u],  acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 2), down[j + 10u], acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 3), down[j + 11u], acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 0), down[j + 12u], acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 1), down[j + 13u], acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 2), down[j + 14u], acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 3), down[j + 15u], acc);
-                }
-            } else if (((cnt & 3u) == 0u) && ((reinterpret_cast<uintptr_t>(brow) & 3u) == 0u)) {
-                for (uint32_t j = 0u; j < cnt; j += 4u) {
-                    const uint32_t b4 = *reinterpret_cast<const uint32_t*>(brow + j);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b4, 0), down[j],      acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b4, 1), down[j + 1u], acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b4, 2), down[j + 2u], acc);
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b4, 3), down[j + 3u], acc);
+            const uint8_t* __restrict__ brow = b_rot + (size_t)o * rank + r_base;
+            if (b_vec16) {
+                const uint4 b16 = *reinterpret_cast<const uint4*>(brow);
+                for (uint32_t tk = 0u; tk < bt; ++tk) {
+                    const float* d = &s_down[tk][0];
+                    float acc = __builtin_amdgcn_cvt_f32_fp8(b16.x, 0) * d[0];
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 1), d[1],  acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 2), d[2],  acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.x, 3), d[3],  acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 0), d[4],  acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 1), d[5],  acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 2), d[6],  acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.y, 3), d[7],  acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 0), d[8],  acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 1), d[9],  acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 2), d[10], acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.z, 3), d[11], acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 0), d[12], acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 1), d[13], acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 2), d[14], acc);
+                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8(b16.w, 3), d[15], acc);
+                    const float scaled = out_gain * acc;
+                    const uint32_t tok = t0 + tk;
+                    if (fold_f32) {
+                        float* __restrict__ frow = (float*)(fold_base + (size_t)tok * fold_pitch * 4u);
+                        frow[oc] += scaled;
+                    } else {
+                        uint16_t* __restrict__ frow =
+                            (uint16_t*)(fold_base + (size_t)tok * fold_pitch * 2u);
+                        frow[oc] = ferrite_f32_to_bf16(ferrite_bf16_to_f32(frow[oc]) + scaled);
+                    }
                 }
             } else {
-                for (uint32_t j = 0u; j < cnt; ++j) {
-                    acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[j], 0), down[j], acc);
+                for (uint32_t tk = 0u; tk < bt; ++tk) {
+                    const float* d = &s_down[tk][0];
+                    float acc = 0.0f;
+                    for (uint32_t j = 0u; j < cnt; ++j) {
+                        acc = fmaf(__builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[j], 0), d[j], acc);
+                    }
+                    const float scaled = out_gain * acc;
+                    const uint32_t tok = t0 + tk;
+                    if (fold_f32) {
+                        float* __restrict__ frow = (float*)(fold_base + (size_t)tok * fold_pitch * 4u);
+                        frow[oc] += scaled;
+                    } else {
+                        uint16_t* __restrict__ frow =
+                            (uint16_t*)(fold_base + (size_t)tok * fold_pitch * 2u);
+                        frow[oc] = ferrite_f32_to_bf16(ferrite_bf16_to_f32(frow[oc]) + scaled);
+                    }
                 }
-            }
-            const float scaled = out_gain * acc;
-            if (fold_f32) {
-                float* __restrict__ frow = (float*)(fold_base + (size_t)t * fold_pitch * 4u);
-                frow[oc] += scaled;
-            } else {
-                uint16_t* __restrict__ frow =
-                    (uint16_t*)(fold_base + (size_t)t * fold_pitch * 2u);
-                const float cur = ferrite_bf16_to_f32(frow[oc]);
-                frow[oc] = ferrite_f32_to_bf16(cur + scaled);
             }
         }
-        if (base + 256u < rank) {
+        if (r_base + 16u < rank) {
             __syncthreads();
         }
     }
@@ -1000,6 +1252,8 @@ void ferrite_lora_fp8_resid_ttt_v1(
     __shared__ float s_down[64];
     __shared__ float s_norm[8];
     __shared__ uint32_t s_any_hit;
+    __shared__ uint32_t s_best_r;
+    __shared__ float s_best_g;
 
     if (tid == 0u) {
         s_any_hit = 0u;
@@ -1071,28 +1325,49 @@ void ferrite_lora_fp8_resid_ttt_v1(
         }
         if (lane == 0u) {
             const float sim = acc * a_gain;
-            float g = sim;
-            if (gated_mode) {
-                if (sim <= tau) {
-                    g = 0.0f;
-                } else if (sim >= tau_hi) {
-                    g = 1.0f;
-                } else {
-                    g = (sim - tau) * inv_span;
-                }
-            }
-            s_down[r] = g;
-            if (fabsf(g) > 1e-6f) {
+            s_down[r] = sim;
+            if (!gated_mode && fabsf(sim) > 1e-6f) {
                 atomicOr(&s_any_hit, 1u);
             }
         }
     }
     __syncthreads();
+    if (gated_mode) {
+        if (tid == 0u) {
+            uint32_t br = 0u;
+            float bsim = -2.0f;
+            for (uint32_t r = 0u; r < active_rows; ++r) {
+                const float s = s_down[r];
+                if (s > bsim) {
+                    bsim = s;
+                    br = r;
+                }
+            }
+            if (bsim > tau) {
+                s_best_r = br;
+                s_best_g = (bsim >= tau_hi) ? 1.0f : ((bsim - tau) * inv_span);
+                s_any_hit = 1u;
+            } else {
+                s_any_hit = 0u;
+            }
+        }
+        __syncthreads();
+    }
     if (s_any_hit == 0u) {
         return;
     }
 
     const float out_gain = scaling * b_scale;
+    if (gated_mode) {
+        const uint32_t br = s_best_r;
+        const float bg_out = out_gain * s_best_g;
+        for (uint32_t o = tid; o < hidden; o += 256u) {
+            const uint8_t* __restrict__ brow = b_fp8 + (size_t)o * rank;
+            const float d = bg_out * __builtin_amdgcn_cvt_f32_fp8((uint32_t)brow[br], 0);
+            row_bf16[o] = ferrite_f32_to_bf16(s_x[o] + d);
+        }
+        return;
+    }
     const bool b_vec4 = ((active_rows & 3u) == 0u) && ((rank & 3u) == 0u);
     for (uint32_t o = tid; o < hidden; o += 256u) {
         const uint8_t* __restrict__ brow = b_fp8 + (size_t)o * rank;

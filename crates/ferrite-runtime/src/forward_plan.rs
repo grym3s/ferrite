@@ -345,6 +345,12 @@ pub struct ForwardPlanOptions {
     /// Dispatch `PlanPhase::ExactQsaQgProj` (`blk.*.attn_qg.weight`) through
     /// dense `AffineI8Bf16` kernels instead of `TrellisU5`.
     pub qsa_qg_proj_affine_i8: bool,
+    /// Per-layer bitmask (`bit l` set) routing `ExactMoeGateUp` through
+    /// `AffineI8Bf16` grouped WMMA kernels instead of `TrellisU4`.
+    pub moe_gate_up_i8_mask: u64,
+    /// Per-layer bitmask (`bit l` set) routing `ExactMoeDown` through
+    /// `AffineI8Bf16` grouped WMMA kernels instead of `TrellisU4`.
+    pub moe_down_i8_mask: u64,
 }
 
 impl DecodeGraphPlan {
@@ -1689,6 +1695,9 @@ impl DecodeGraphPlan {
             // two-kernel pair. The fused step keeps the ExactRouter
             // phase: the grid ([T,1,1]) and the per-layer counts are
             // unchanged; only the builder step disappears.
+            let layer_gu_i8 = layer < 64 && ((w92_opts.moe_gate_up_i8_mask >> layer) & 1) != 0;
+            let layer_dn_i8 = layer < 64 && ((w92_opts.moe_down_i8_mask >> layer) & 1) != 0;
+            let layer_use_pk_moe = use_pk_moe && !layer_gu_i8 && !layer_dn_i8;
             if moe_grouped && (t <= 16 || (t <= 32 && batched && w91_router_wmma && !w90_router_split)) {
                 if w90_router_split && t <= 16 {
                     push_step(
@@ -1726,21 +1735,21 @@ impl DecodeGraphPlan {
                     PlanPhase::ExactRouter,
                     Some(layer),
                 );
-                if use_pk_moe {
-                // Wave 75D / 92: persistent single-launch MoE tail (`gate_up` ->
-                // atomic group counter -> LDS `FWHT-128 + quant_i8` -> `down`
-                // -> ascending-k weighted combine into `moe_combined_f32`).
-                push_step(
-                    &mut steps,
-                    if use_w92_pk_lowt {
-                        "ferrite_w92_pk_moe_u4_lowt"
-                    } else {
-                        "ferrite_pk_moe_u4_t8"
-                    },
-                    PlanPhase::ExactMoeGateUp,
-                    Some(layer),
-                );
-            } else if moe_grouped {
+                if layer_use_pk_moe {
+                    // Wave 75D / 92: persistent single-launch MoE tail (`gate_up` ->
+                    // atomic group counter -> LDS `FWHT-128 + quant_i8` -> `down`
+                    // -> ascending-k weighted combine into `moe_combined_f32`).
+                    push_step(
+                        &mut steps,
+                        if use_w92_pk_lowt {
+                            "ferrite_w92_pk_moe_u4_lowt"
+                        } else {
+                            "ferrite_pk_moe_u4_t8"
+                        },
+                        PlanPhase::ExactMoeGateUp,
+                        Some(layer),
+                    );
+                } else if moe_grouped {
                     push_step(
                         &mut steps,
                         if use_moe_w84 {
@@ -1763,7 +1772,7 @@ impl DecodeGraphPlan {
                     );
                 }
             }
-            if use_pk_moe {
+            if layer_use_pk_moe {
                 // Wave 75D / 92: persistent single-launch MoE tail (`gate_up` ->
                 // atomic group counter -> LDS `FWHT-128 + quant_i8` -> `down`
                 // -> ascending-k weighted combine into `moe_combined_f32`).
@@ -1780,11 +1789,16 @@ impl DecodeGraphPlan {
             } else if use_moe_w84 {
                 // Wave 85: M=64 (256..1024) uses w82 gu_m64 + w50 mid_fwht128 + w85 dn_m64_bf16;
                 // M=128 (>=1024) uses w84 gu_m128_split_bf16 + w84 bf16_silu_fwht + w85 dn_m128_bf16.
-                // Zero-atomic BF16 slot outputs into `moe_slot_f32` allow normal `graph_fork`
-                // overlap with `ExactShexp*` on `aux_stream` (joined before `ExactHcWriteFfn`).
+                // Per-layer AffineI8Bf16 MoE layers route to `ferrite_moe_i8_*` twins.
                 push_step(
                     &mut steps,
-                    if t >= 1024 {
+                    if layer_gu_i8 {
+                        if t >= 1024 {
+                            "ferrite_moe_i8_gate_up_grouped_m128"
+                        } else {
+                            "ferrite_moe_i8_gate_up_grouped_m64"
+                        }
+                    } else if t >= 1024 {
                         if w88_moe_gu {
                             "ferrite_w88_moe_dotrun_gu_m128_split_bf16"
                         } else {
@@ -1798,7 +1812,7 @@ impl DecodeGraphPlan {
                 );
                 push_step(
                     &mut steps,
-                    if t >= 1024 {
+                    if t >= 1024 && !layer_gu_i8 {
                         "ferrite_w84_moe_gu_bf16_silu_fwht128_quant_i8"
                     } else {
                         "ferrite_moe_mid_fwht128_quant_i8"
@@ -1808,7 +1822,13 @@ impl DecodeGraphPlan {
                 );
                 push_step(
                     &mut steps,
-                    if t >= 1024 {
+                    if layer_dn_i8 {
+                        if t >= 1024 {
+                            "ferrite_moe_i8_down_grouped_m128_bf16"
+                        } else {
+                            "ferrite_moe_i8_down_grouped_m64_bf16"
+                        }
+                    } else if t >= 1024 {
                         if t >= 1536 && use_hc_nonorm && w88_moe_dn_nt {
                             "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
                         } else {
@@ -1823,9 +1843,18 @@ impl DecodeGraphPlan {
             } else if moe_grouped {
                 // Wave 65B / 81P2 / 82 / 83: T >= 512 uses M=128 (NT=8) double-buffered
                 // w=A/x=B MoE pair; 256..512 uses M=64 (NT=4); 64..256 uses KW=1 M=16.
+                // Per-layer AffineI8Bf16 MoE layers route to `ferrite_moe_i8_*` twins.
                 push_step(
                     &mut steps,
-                    if t >= 512 {
+                    if layer_gu_i8 {
+                        if t >= 512 {
+                            "ferrite_moe_i8_gate_up_grouped_m128"
+                        } else if t >= 256 {
+                            "ferrite_moe_i8_gate_up_grouped_m64"
+                        } else {
+                            "ferrite_moe_i8_gate_up_grouped_m16"
+                        }
+                    } else if t >= 512 {
                         "ferrite_w83_moe_dotrun_gu_m128"
                     } else if t >= 256 {
                         "ferrite_w82_moe_dotrun_gu_m64"
@@ -1847,7 +1876,15 @@ impl DecodeGraphPlan {
                 );
                 push_step(
                     &mut steps,
-                    if t >= 512 {
+                    if layer_dn_i8 {
+                        if t >= 512 {
+                            "ferrite_moe_i8_down_grouped_m128_f32"
+                        } else if t >= 256 {
+                            "ferrite_moe_i8_down_grouped_m64_f32"
+                        } else {
+                            "ferrite_moe_i8_down_grouped_m16_f32"
+                        }
+                    } else if t >= 512 {
                         "ferrite_w83_moe_dotrun_dn_m128"
                     } else if t >= 256 {
                         "ferrite_w82_moe_dotrun_dn_m64"
@@ -4896,5 +4933,118 @@ mod tests {
             .filter(|s| s.phase == PlanPhase::ExactGdnInProj)
             .all(|s| s.kernel == "ferrite_w88_dense_i8_proj_bf16_t128"));
         unsafe { std::env::remove_var("FERRITE_W88_DENSE_T128") };
+    }
+
+    #[test]
+    fn per_layer_mixed_precision_moe_routes_i8_and_trellis_independently() {
+        let cfg = Qwen4ModelConfig::qwen4_35b_a3b();
+        // Promote L00/L39 full (gate_up + down) and L01/L38 down-only to AffineI8Bf16.
+        let gu_mask: u64 = (1u64 << 0) | (1u64 << 39);
+        let dn_mask: u64 = (1u64 << 0) | (1u64 << 1) | (1u64 << 38) | (1u64 << 39);
+        let opts = ForwardPlanOptions {
+            gdn_in_proj_affine_i8: true,
+            qsa_qg_proj_affine_i8: true,
+            moe_gate_up_i8_mask: gu_mask,
+            moe_down_i8_mask: dn_mask,
+            ..ForwardPlanOptions::default()
+        };
+
+        for &t in &[1usize, 8, 16, 32, 256, 512, 1024, 2048] {
+            for &pk_moe in &[false, true] {
+                let plan = DecodeGraphPlan::build_exact_trunk_inner_with_w92(
+                    &cfg,
+                    t,
+                    0,
+                    cfg.n_layers,
+                    true,
+                    false,
+                    false,
+                    pk_moe,
+                    true,
+                    true,
+                    false,
+                    true,
+                    false,
+                    opts,
+                );
+                let layer_gu_k = |l: usize| -> &str {
+                    plan.steps
+                        .iter()
+                        .find(|s| s.phase == PlanPhase::ExactMoeGateUp && s.layer == Some(l))
+                        .map(|s| s.kernel)
+                        .unwrap_or("")
+                };
+                let layer_dn_k = |l: usize| -> Option<&str> {
+                    plan.steps
+                        .iter()
+                        .find(|s| s.phase == PlanPhase::ExactMoeDown && s.layer == Some(l))
+                        .map(|s| s.kernel)
+                };
+                let layer_fwq_k = |l: usize| -> Option<&str> {
+                    plan.steps
+                        .iter()
+                        .find(|s| s.phase == PlanPhase::ExactMoeGateUpFwq && s.layer == Some(l))
+                        .map(|s| s.kernel)
+                };
+
+                // Promoted L00/L39 must ALWAYS use AffineI8Bf16 grouped kernels (never pk_moe).
+                for &l in &[0usize, 39] {
+                    assert!(
+                        layer_gu_k(l).starts_with("ferrite_moe_i8_gate_up_grouped_"),
+                        "T={t} pk={pk_moe} L{l} gate_up={}",
+                        layer_gu_k(l)
+                    );
+                    assert_eq!(
+                        layer_fwq_k(l),
+                        Some("ferrite_moe_mid_fwht128_quant_i8"),
+                        "T={t} pk={pk_moe} L{l} fwq must use non-split F32 mid epilogue"
+                    );
+                    let dn = layer_dn_k(l).expect("promoted layer must emit ExactMoeDown");
+                    assert!(
+                        dn.starts_with("ferrite_moe_i8_down_grouped_"),
+                        "T={t} pk={pk_moe} L{l} down={dn}"
+                    );
+                    if t >= 256 {
+                        assert!(dn.ends_with("_bf16"), "T={t} L{l} w84 down must write bf16: {dn}");
+                    } else {
+                        assert!(dn.ends_with("_f32"), "T={t} L{l} down must write f32: {dn}");
+                    }
+                }
+                // Down-only promoted L01/L38 keep TrellisU4 gate_up + AffineI8Bf16 down.
+                for &l in &[1usize, 38] {
+                    assert!(
+                        !layer_gu_k(l).starts_with("ferrite_moe_i8_")
+                            && !layer_gu_k(l).contains("pk_moe"),
+                        "T={t} pk={pk_moe} L{l} gate_up should be non-pk TrellisU4, got {}",
+                        layer_gu_k(l)
+                    );
+                    let dn = layer_dn_k(l).expect("down-only promoted layer emits ExactMoeDown");
+                    assert!(
+                        dn.starts_with("ferrite_moe_i8_down_grouped_"),
+                        "T={t} pk={pk_moe} L{l} down={dn}"
+                    );
+                }
+                // Untouched middle layer L16 stays on TrellisU4 (and keeps pk_moe when active).
+                if pk_moe && t <= 16 {
+                    assert!(
+                        layer_gu_k(16).contains("pk_moe"),
+                        "T={t} pk=true L16 should retain pk_moe, got {}",
+                        layer_gu_k(16)
+                    );
+                    assert!(layer_dn_k(16).is_none());
+                } else {
+                    assert!(
+                        !layer_gu_k(16).starts_with("ferrite_moe_i8_"),
+                        "T={t} L16 gate_up should stay TrellisU4"
+                    );
+                    assert!(
+                        !layer_dn_k(16)
+                            .unwrap_or("")
+                            .starts_with("ferrite_moe_i8_"),
+                        "T={t} L16 down should stay TrellisU4"
+                    );
+                }
+            }
+        }
     }
 }

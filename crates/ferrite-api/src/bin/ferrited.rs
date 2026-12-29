@@ -1889,6 +1889,10 @@ struct ServeState {
     /// Per-layer bounded replay buffers for on-card multi-layer QSA residual
     /// FP8 Micro-TTT (`Layers [27, 31, 35, 39]`).
     ttt_resid_replay: [Vec<(Vec<f32>, Vec<f32>)>; 4],
+    /// Tracks `(slot, n_pages, fnv1a_page_gens)` owning the currently loaded
+    /// RT-QSA BVH8 trees so stale trees from a prior session never pollute prefill
+    /// or full-cache-hit decode, while same-session warm turns still reuse in 0 ms.
+    bvh8_owner_sig: Option<(usize, usize, u64)>,
     /// Keeps the per-slot DFlash2 scratch VRAM allocations alive for the
     /// lifetime of `runners`.
     _sbufs: Vec<ferrite_hal::hip_ffi::VramBuffer>,
@@ -2639,6 +2643,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         lm_head_scales,
         ttt_replay: initial_ttt_replay,
         ttt_resid_replay: initial_ttt_resid_replay,
+        bvh8_owner_sig: None,
         _sbufs: sbufs,
         _bbuf: bbuf,
         _token_embd_pin: token_embd_pin,
@@ -2963,24 +2968,51 @@ fn rand_f32(state: &mut u64) -> f32 {
 }
 
 /// Wave 80: build filtered post-softmax distribution over top-K LM-head
-/// candidates applying `presence_penalty`, `temperature`, `top_k`, `min_p`,
-/// and `top_p` (nucleus) into `out` (sorted descending by prob).
+/// candidates applying `repetition_penalty`, `presence_penalty`,
+/// `frequency_penalty`, `temperature`, `top_k`, `min_p`, and `top_p`
+/// (nucleus) into `out` (sorted descending by prob).
+fn has_active_penalties(params: &SamplingParams) -> bool {
+    params.presence_penalty != 0.0
+        || params.frequency_penalty != 0.0
+        || (params.repetition_penalty > 0.0 && (params.repetition_penalty - 1.0).abs() > 1e-6)
+}
+
+fn note_seen_token(seen: &mut std::collections::HashMap<u32, u32>, tok: u32) {
+    *seen.entry(tok).or_insert(0) += 1;
+}
+
 fn build_target_dist_into(
     candidates: &[(u32, f32)],
     params: &SamplingParams,
-    seen: &std::collections::HashSet<u32>,
+    seen: &std::collections::HashMap<u32, u32>,
     exclude: Option<u32>,
     out: &mut Vec<(u32, f32)>,
 ) {
     out.clear();
     let temp = params.temperature.max(1e-4);
-    let use_penalty = params.presence_penalty != 0.0 && !seen.is_empty();
+    let use_presence = params.presence_penalty != 0.0;
+    let use_freq = params.frequency_penalty != 0.0;
+    let use_rep =
+        params.repetition_penalty > 0.0 && (params.repetition_penalty - 1.0).abs() > 1e-6;
+    let use_penalty = (use_presence || use_freq || use_rep) && !seen.is_empty();
     for &(id, mut logit) in candidates {
         if Some(id) == exclude {
             continue;
         }
-        if use_penalty && seen.contains(&id) {
-            logit -= params.presence_penalty;
+        if use_penalty && let Some(&cnt) = seen.get(&id) && cnt > 0 {
+            if use_rep {
+                if logit > 0.0 {
+                    logit /= params.repetition_penalty;
+                } else {
+                    logit *= params.repetition_penalty;
+                }
+            }
+            if use_presence {
+                logit -= params.presence_penalty;
+            }
+            if use_freq {
+                logit -= params.frequency_penalty * (cnt as f32);
+            }
         }
         out.push((id, logit / temp));
     }
@@ -3036,7 +3068,7 @@ fn build_target_dist_into(
 fn build_target_dist(
     candidates: &[(u32, f32)],
     params: &SamplingParams,
-    seen: &std::collections::HashSet<u32>,
+    seen: &std::collections::HashMap<u32, u32>,
     exclude: Option<u32>,
 ) -> Vec<(u32, f32)> {
     let mut out = Vec::with_capacity(candidates.len());
@@ -3047,7 +3079,7 @@ fn build_target_dist(
 fn sample_from_topk_with_buf(
     candidates: &[(u32, f32)],
     params: &SamplingParams,
-    seen: &std::collections::HashSet<u32>,
+    seen: &std::collections::HashMap<u32, u32>,
     exclude: Option<u32>,
     rng: &mut u64,
     fallback: u32,
@@ -3072,13 +3104,310 @@ fn sample_from_topk_with_buf(
 fn sample_from_topk(
     candidates: &[(u32, f32)],
     params: &SamplingParams,
-    seen: &std::collections::HashSet<u32>,
+    seen: &std::collections::HashMap<u32, u32>,
     exclude: Option<u32>,
     rng: &mut u64,
     fallback: u32,
 ) -> u32 {
     let mut buf = Vec::with_capacity(candidates.len());
     sample_from_topk_with_buf(candidates, params, seen, exclude, rng, fallback, &mut buf)
+}
+
+/// Exact verbatim trailing repetition cycle detected in `committed`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct VerbatimRepeatCycle {
+    /// Period length in tokens (`1..=128`).
+    period: usize,
+    /// Number of consecutive exact copies of the `period`-token block at the tail.
+    repeats: usize,
+    /// Next token that would continue the cycle (`committed[len - period]`).
+    next_cycle_tok: u32,
+}
+
+fn loop_guard_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("FERRITE_LOOP_GUARD")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+/// Detect an exact verbatim trailing repetition loop in `committed`.
+///
+/// Triggers ONLY when an identical token block of period `P ∈ 1..=128`
+/// repeats consecutively `R >= 5` times AND covers at least `96` consecutive
+/// tokens (`R * P >= 96`). Numbered lists (`1, 2, 3...`), changing JSON rows,
+/// and normal prose/code never trigger because consecutive periods differ.
+fn detect_verbatim_repeat_cycle(committed: &[u32]) -> Option<VerbatimRepeatCycle> {
+    const MIN_TOTAL_TOKS: usize = 96;
+    const MIN_REPEATS: usize = 5;
+    const MAX_PERIOD: usize = 128;
+    let n = committed.len();
+    if n < MIN_TOTAL_TOKS {
+        return None;
+    }
+    let max_p = MAX_PERIOD.min(n / MIN_REPEATS);
+    for p in 1..=max_p {
+        let min_reps = MIN_REPEATS.max(MIN_TOTAL_TOKS.div_ceil(p));
+        if n < p * min_reps {
+            continue;
+        }
+        let tail = &committed[n - p..n];
+        let mut ok = true;
+        for r in 1..min_reps {
+            let start = n - (r + 1) * p;
+            if committed[start..start + p] != *tail {
+                ok = false;
+                break;
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let mut reps = min_reps;
+        while n >= (reps + 1) * p {
+            let start = n - (reps + 1) * p;
+            if committed[start..start + p] == *tail {
+                reps += 1;
+            } else {
+                break;
+            }
+        }
+        return Some(VerbatimRepeatCycle {
+            period: p,
+            repeats: reps,
+            next_cycle_tok: committed[n - p],
+        });
+    }
+    None
+}
+
+fn inter_turn_loop_guard_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        std::env::var("FERRITE_INTER_TURN_LOOP_GUARD")
+            .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
+            .unwrap_or(true)
+    })
+}
+
+/// Up to 4 simultaneously excluded token IDs for inter-turn loop steering
+/// (stack-allocated, zero heap allocation on hot decode steps).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct InterTurnBans {
+    ids: [u32; 4],
+    len: usize,
+}
+
+impl InterTurnBans {
+    fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+    fn push_unique(&mut self, id: u32) {
+        if self.len < self.ids.len() && !self.contains(id) {
+            self.ids[self.len] = id;
+            self.len += 1;
+        }
+    }
+    fn contains(&self, id: u32) -> bool {
+        self.ids[..self.len].contains(&id)
+    }
+    #[cfg(test)]
+    fn as_slice(&self) -> &[u32] {
+        &self.ids[..self.len]
+    }
+}
+
+/// Extract up to the last 3 prior assistant turns (`spans: Vec<(span, post)>`)
+/// and scan up to the last 6 assistant turns to detect Period-1 (`A, A`), Period-2
+/// (`A, B, A, B`), or Period-3 (`A, B, C, A, B, C`) inter-turn alternating loops.
+fn extract_prev_assistant_spans(
+    prompt_ids: &[u32],
+    think_open_id: Option<u32>,
+    think_close_id: Option<u32>,
+    im_end_id: Option<u32>,
+) -> (Vec<(Vec<u32>, Vec<u32>)>, bool) {
+    const MAX_SPAN: usize = 512;
+    const MAX_LOOKBACK_TURNS: usize = 6;
+    let Some(open_id) = think_open_id else {
+        return (Vec::new(), false);
+    };
+    if prompt_ids.len() < 8 {
+        return (Vec::new(), false);
+    }
+    // Exclude the generation prompt's trailing `<|im_start|>assistant\n<think>`.
+    let search_end = prompt_ids.len().saturating_sub(2);
+    let mut opens = [0usize; MAX_LOOKBACK_TURNS];
+    let mut found = 0usize;
+    for i in (0..search_end).rev() {
+        if prompt_ids[i] == open_id {
+            opens[found] = i;
+            found += 1;
+            if found == MAX_LOOKBACK_TURNS {
+                break;
+            }
+        }
+    }
+    if found == 0 {
+        return (Vec::new(), false);
+    }
+    let slice_span = |open_idx: usize| -> (Vec<u32>, Vec<u32>) {
+        let start = open_idx + 1;
+        let max_end = (start + MAX_SPAN).min(search_end);
+        let mut end = max_end;
+        if let Some(e_id) = im_end_id {
+            for (j, &t) in prompt_ids[start..max_end].iter().enumerate() {
+                if t == e_id {
+                    end = start + j;
+                    break;
+                }
+            }
+        }
+        let span = prompt_ids[start..end].to_vec();
+        let post = if let Some(close_id) = think_close_id {
+            span.iter()
+                .position(|&t| t == close_id)
+                .map(|idx| span[idx + 1..].to_vec())
+                .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        (span, post)
+    };
+    let mut spans: Vec<(Vec<u32>, Vec<u32>)> =
+        opens[..found].iter().map(|&idx| slice_span(idx)).collect();
+    let spans_match = |a: &(Vec<u32>, Vec<u32>), b: &(Vec<u32>, Vec<u32>)| -> bool {
+        let (sa, pa) = a;
+        let (sb, pb) = b;
+        let prefix_same = sa.len() >= 16 && sb.len() >= 16 && sa[..16] == sb[..16];
+        let tail_same = sa.len() >= 20
+            && sb.len() >= 20
+            && sa[sa.len() - 20..] == sb[sb.len() - 20..];
+        let post_same = pa.len() >= 12 && pb.len() >= 12 && pa == pb;
+        let exact_same = sa.len() >= 4 && sa == sb;
+        prefix_same || tail_same || post_same || exact_same
+    };
+    let mut prev_already_looped = false;
+    // Detect Period-1 (`0 == 1`), Period-2 (`0 == 2` or `1 == 3`), or Period-3 (`0 == 3` etc.)
+    // across the last 6 assistant turns.
+    'outer: for i in 0..spans.len().min(3) {
+        for j in (i + 1)..spans.len() {
+            if spans_match(&spans[i], &spans[j]) {
+                prev_already_looped = true;
+                break 'outer;
+            }
+        }
+    }
+    spans.truncate(3);
+    (spans, prev_already_looped)
+}
+
+/// Detect when the current generation is verbatim-copying a recent assistant
+/// turn's `<think>` reasoning or (after Period-1/2/3 repeated turns) any of
+/// the last 3 turns' `<think>` or post-`</think>` tool call / reply.
+/// At token 0 after `</think>` under an active loop, simultaneously bans ALL
+/// unique opening tokens (`post_i[0]`, e.g. both `<tool_call>` and parroted
+/// prose openers) so Period-2/3 loops cannot slip into malformed tool XML.
+fn detect_inter_turn_copy_bans(
+    committed: &[u32],
+    recent_turns: &[(Vec<u32>, Vec<u32>)],
+    prev_already_looped: bool,
+    in_think: bool,
+    think_close_id: Option<u32>,
+) -> InterTurnBans {
+    let mut bans = InterTurnBans::default();
+    if recent_turns.is_empty() || committed.is_empty() {
+        return bans;
+    }
+    let n = committed.len();
+    let active_turns = if prev_already_looped {
+        recent_turns.len().min(3)
+    } else {
+        1
+    };
+
+    // At token 0 immediately after `</think>` in an active loop, simultaneously ban
+    // the opening post-`</think>` token of EVERY turn in the recent cycle (e.g. both
+    // `<tool_call>` from turn A/B and repeated prose opener from turn C).
+    if prev_already_looped
+        && !in_think
+        && let Some(close_id) = think_close_id
+        && let Some(close_pos) = committed.iter().position(|&t| t == close_id)
+    {
+        let cur_post = &committed[close_pos + 1..];
+        if cur_post.is_empty() {
+            for (_, post) in &recent_turns[..active_turns] {
+                if let Some(&first_post) = post.first() {
+                    bans.push_unique(first_post);
+                }
+            }
+            if !bans.is_empty() {
+                return bans;
+            }
+        }
+    }
+
+    for (span, post) in &recent_turns[..active_turns] {
+        if span.is_empty() {
+            continue;
+        }
+        let think_end = think_close_id
+            .and_then(|cid| span.iter().position(|&t| t == cid))
+            .unwrap_or(span.len());
+        let think_min = if prev_already_looped {
+            3usize.min(think_end.max(1))
+        } else {
+            12
+        };
+        if in_think && n >= think_min && n < span.len() && committed == &span[..n] {
+            bans.push_unique(span[n]);
+        }
+        if prev_already_looped {
+            if !in_think
+                && let Some(close_id) = think_close_id
+                && let Some(close_pos) = committed.iter().position(|&t| t == close_id)
+            {
+                let cur_post = &committed[close_pos + 1..];
+                if !cur_post.is_empty()
+                    && cur_post.len() < post.len()
+                    && cur_post.len() <= 8
+                    && cur_post == &post[..cur_post.len()]
+                {
+                    bans.push_unique(post[cur_post.len()]);
+                }
+            }
+            if n >= 12 && span.len() > 12 {
+                let tail = &committed[n - 12..];
+                for j in 0..span.len() - 12 {
+                    if &span[j..j + 12] == tail {
+                        bans.push_unique(span[j + 12]);
+                        break;
+                    }
+                }
+            }
+        }
+        if n >= 28 && n < span.len() && committed == &span[..n] {
+            bans.push_unique(span[n]);
+        }
+    }
+    bans
+}
+
+fn should_suppress_inter_turn_lookup(
+    committed: &[u32],
+    recent_turns: &[(Vec<u32>, Vec<u32>)],
+    prev_already_looped: bool,
+) -> bool {
+    if !inter_turn_loop_guard_enabled() || recent_turns.is_empty() {
+        return false;
+    }
+    if prev_already_looped {
+        return true;
+    }
+    let prev_asst = &recent_turns[0].0;
+    let n = committed.len();
+    n >= 6 && n <= prev_asst.len() && committed == &prev_asst[..n]
 }
 
 enum ReplyMsg {
@@ -3174,10 +3503,192 @@ fn can_admit_request(
     available_pages >= needed_new_pages
 }
 
+/// Inter-turn induction-head loop breaker wrapper around [`verify_sequence_block`].
+/// When `repeat_cycle` is `None` and `inter_turn_ban` is `Some(banned_tok)`,
+/// rejects speculative drafts and selects the best non-copied token (or exits
+/// `<think>` cleanly after 4 repeated steering attempts inside `<think>`).
+#[allow(clippy::too_many_arguments)]
+fn verify_sequence_block_with_inter_turn<'a>(
+    block: &[u32],
+    out: &[(u32, f32)],
+    row_base: usize,
+    use_sampling: bool,
+    params: &SamplingParams,
+    track_seen: bool,
+    seen_tokens: &mut std::collections::HashMap<u32, u32>,
+    rng_state: &mut u64,
+    think_open_id: Option<u32>,
+    think_close_id: Option<u32>,
+    in_think: bool,
+    think_tokens: u32,
+    budget: usize,
+    repeat_cycle: Option<VerbatimRepeatCycle>,
+    committed: &[u32],
+    recent_turns: &[(Vec<u32>, Vec<u32>)],
+    prev_already_looped: bool,
+    inter_turn_bans: InterTurnBans,
+    loop_breaks: &mut u32,
+    inter_turn_breaks: &mut u32,
+    mut fill_topk: impl FnMut(usize, &mut Vec<(u32, f32)>),
+    token_text: impl Fn(u32) -> Option<&'a str>,
+    cands_buf: &mut Vec<(u32, f32)>,
+    dist_buf: &mut Vec<(u32, f32)>,
+    step_emitted: &mut Vec<u32>,
+) -> (usize, usize, bool) {
+    if repeat_cycle.is_none()
+        && !inter_turn_bans.is_empty()
+        && *inter_turn_breaks < 8
+    {
+        step_emitted.clear();
+        *inter_turn_breaks = inter_turn_breaks.saturating_add(1);
+        *loop_breaks = loop_breaks.saturating_add(1);
+        if in_think
+            && *inter_turn_breaks >= 4
+            && let Some(close_id) = think_close_id
+        {
+            step_emitted.push(close_id);
+            if track_seen {
+                note_seen_token(seen_tokens, close_id);
+            }
+            let n_commit = 1usize.min(budget);
+            step_emitted.truncate(n_commit);
+            return (0, n_commit, false);
+        }
+        fill_topk(row_base, cands_buf);
+        cands_buf.retain(|&(id, _)| !inter_turn_bans.contains(id));
+        let alt = if use_sampling {
+            sample_from_topk_with_buf(
+                cands_buf,
+                params,
+                seen_tokens,
+                None,
+                rng_state,
+                out[row_base].0,
+                dist_buf,
+            )
+        } else {
+            cands_buf
+                .iter()
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(out[row_base].0, |&(id, _)| id)
+        };
+        step_emitted.push(alt);
+        if track_seen {
+            note_seen_token(seen_tokens, alt);
+        }
+        let n_commit = 1usize.min(budget);
+        step_emitted.truncate(n_commit);
+        return (0, n_commit, false);
+    }
+    let (k_acc, n_commit, force_stop) = verify_sequence_block(
+        block,
+        out,
+        row_base,
+        use_sampling,
+        params,
+        track_seen,
+        seen_tokens,
+        rng_state,
+        think_open_id,
+        think_close_id,
+        in_think,
+        think_tokens,
+        budget,
+        repeat_cycle,
+        loop_breaks,
+        &mut fill_topk,
+        token_text,
+        cands_buf,
+        dist_buf,
+        step_emitted,
+    );
+    // Mid-block inter-turn guard: prevent a multi-token speculative accept from
+    // jumping past a short `<think>` verbatim copy (e.g. Period-3 7-token `<think>`)
+    // or crossing `</think>` directly into a banned `<tool_call>` inside one block.
+    if !force_stop
+        && repeat_cycle.is_none()
+        && !recent_turns.is_empty()
+        && *inter_turn_breaks < 8
+        && step_emitted.len() > 1
+        && (prev_already_looped
+            || committed
+                .first()
+                .is_some_and(|t| recent_turns[0].0.first() == Some(t)))
+    {
+        let mut sim_committed = Vec::with_capacity(committed.len() + step_emitted.len());
+        sim_committed.extend_from_slice(committed);
+        let mut sim_in_think = in_think;
+        for i in 1..step_emitted.len() {
+            let prev_tok = step_emitted[i - 1];
+            sim_committed.push(prev_tok);
+            if Some(prev_tok) == think_open_id {
+                sim_in_think = true;
+            } else if Some(prev_tok) == think_close_id {
+                sim_in_think = false;
+            }
+            let mid_bans = detect_inter_turn_copy_bans(
+                &sim_committed,
+                recent_turns,
+                prev_already_looped,
+                sim_in_think,
+                think_close_id,
+            );
+            if !mid_bans.is_empty() && mid_bans.contains(step_emitted[i]) {
+                if track_seen {
+                    for &dropped in &step_emitted[i..] {
+                        if let Some(cnt) = seen_tokens.get_mut(&dropped) {
+                            if *cnt <= 1 {
+                                seen_tokens.remove(&dropped);
+                            } else {
+                                *cnt -= 1;
+                            }
+                        }
+                    }
+                }
+                *inter_turn_breaks = inter_turn_breaks.saturating_add(1);
+                *loop_breaks = loop_breaks.saturating_add(1);
+                let alt = if sim_in_think
+                    && *inter_turn_breaks >= 4
+                    && let Some(close_id) = think_close_id
+                {
+                    close_id
+                } else {
+                    fill_topk(row_base + i, cands_buf);
+                    cands_buf.retain(|&(id, _)| !mid_bans.contains(id));
+                    if use_sampling {
+                        sample_from_topk_with_buf(
+                            cands_buf,
+                            params,
+                            seen_tokens,
+                            None,
+                            rng_state,
+                            out[row_base + i].0,
+                            dist_buf,
+                        )
+                    } else {
+                        cands_buf
+                            .iter()
+                            .max_by(|a, b| a.1.total_cmp(&b.1))
+                            .map_or(out[row_base + i].0, |&(id, _)| id)
+                    }
+                };
+                step_emitted[i] = alt;
+                step_emitted.truncate(i + 1);
+                if track_seen {
+                    note_seen_token(seen_tokens, alt);
+                }
+                return (i, i + 1, false);
+            }
+        }
+    }
+    (k_acc, n_commit, force_stop)
+}
+
 /// Shared per-sequence speculative block verifier for BOTH `C=1` (`row_base = 0`)
 /// and `C=2..=4` (`row_base = bi * block_len`). Implements exact greedy and
 /// exact Leviathan-Chen rejection sampling plus Wave 95 smooth `</think>`
-/// exit-bias ramp and hard cap. Returns `(k_accepted, n_commit)`.
+/// exit-bias ramp, hard cap, and verbatim-cycle repetition guard.
+/// Returns `(k_accepted, n_commit, force_stop)`.
 #[allow(clippy::too_many_arguments)]
 fn verify_sequence_block<'a>(
     block: &[u32],
@@ -3186,34 +3697,81 @@ fn verify_sequence_block<'a>(
     use_sampling: bool,
     params: &SamplingParams,
     track_seen: bool,
-    seen_tokens: &mut std::collections::HashSet<u32>,
+    seen_tokens: &mut std::collections::HashMap<u32, u32>,
     rng_state: &mut u64,
     think_open_id: Option<u32>,
     think_close_id: Option<u32>,
     in_think: bool,
     think_tokens: u32,
     budget: usize,
+    repeat_cycle: Option<VerbatimRepeatCycle>,
+    loop_breaks: &mut u32,
     mut fill_topk: impl FnMut(usize, &mut Vec<(u32, f32)>),
     token_text: impl Fn(u32) -> Option<&'a str>,
     cands_buf: &mut Vec<(u32, f32)>,
     dist_buf: &mut Vec<(u32, f32)>,
     step_emitted: &mut Vec<u32>,
-) -> (usize, usize) {
+) -> (usize, usize, bool) {
     let drafts = &block[1..];
     step_emitted.clear();
     let mut k = 0usize;
-    // Track `(sim_in_think, sim_think_tokens)` inside the verify loop BEFORE
-    // `n_commit` and `restore_spec_state_slots`:
-    // 1. Over the final 25% of `thinking_token_budget` (sampling mode), apply
-    //    a smooth `</think>` logit-bias ramp with sentence/newline boundary
-    //    preference so reasoning models wrap up cleanly.
-    // 2. If the hard cap is still reached at candidate `k`, force `</think>`
-    //    (either accepting a drafted `</think>` or ending the block at
-    //    `n_commit = k + 1` with `last_tok = </think>`) so GPU KV/GDN/PLE/
-    //    DFlash2 state stays 100% bit-exact with streamed tokens.
     let think_budget = params.thinking_token_budget;
     let mut sim_in_think = in_think;
     let mut sim_think_tokens = think_tokens;
+
+    // Exact verbatim-cycle repetition breaker (before accepting speculative drafts):
+    // 1. Inside `<think>`: immediately force `</think>` so reasoning exits cleanly
+    //    instead of spinning for thousands of tokens.
+    // 2. Outside `<think>`: soft-break by banning `cyc.next_cycle_tok` for up to 2
+    //    interventions; if the cycle persists (`loop_breaks >= 2` or `repeats >= 8`),
+    //    hard-stop the stream cleanly (`force_stop = true`) with zero extra junk.
+    if let Some(cyc) = repeat_cycle {
+        if sim_in_think && let Some(close_id) = think_close_id {
+            *loop_breaks = loop_breaks.saturating_add(1);
+            step_emitted.push(close_id);
+            if track_seen {
+                note_seen_token(seen_tokens, close_id);
+            }
+            let n_commit = 1usize.min(budget);
+            step_emitted.truncate(n_commit);
+            return (0, n_commit, false);
+        }
+        if *loop_breaks >= 2 || cyc.repeats >= 8 {
+            *loop_breaks = loop_breaks.saturating_add(1);
+            let n_commit = 1usize.min(budget);
+            return (0, n_commit, true);
+        }
+        *loop_breaks = loop_breaks.saturating_add(1);
+        fill_topk(row_base, cands_buf);
+        let alt = if use_sampling {
+            sample_from_topk_with_buf(
+                cands_buf,
+                params,
+                seen_tokens,
+                Some(cyc.next_cycle_tok),
+                rng_state,
+                out[row_base].0,
+                dist_buf,
+            )
+        } else {
+            cands_buf
+                .iter()
+                .filter(|&&(id, _)| id != cyc.next_cycle_tok)
+                .max_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(out[row_base].0, |&(id, _)| id)
+        };
+        if alt == cyc.next_cycle_tok {
+            let n_commit = 1usize.min(budget);
+            return (0, n_commit, true);
+        }
+        step_emitted.push(alt);
+        if track_seen {
+            note_seen_token(seen_tokens, alt);
+        }
+        let n_commit = 1usize.min(budget);
+        step_emitted.truncate(n_commit);
+        return (0, n_commit, false);
+    }
 
     if use_sampling {
         let mut broke = false;
@@ -3226,7 +3784,7 @@ fn verify_sequence_block<'a>(
                 sim_in_think = false;
                 step_emitted.push(close_id);
                 if track_seen {
-                    seen_tokens.insert(close_id);
+                    note_seen_token(seen_tokens, close_id);
                 }
                 if drafts[k] == close_id {
                     k += 1;
@@ -3259,7 +3817,7 @@ fn verify_sequence_block<'a>(
                 let tok_k = drafts[k];
                 step_emitted.push(tok_k);
                 if track_seen {
-                    seen_tokens.insert(tok_k);
+                    note_seen_token(seen_tokens, tok_k);
                 }
                 advance_think_state(
                     tok_k,
@@ -3281,7 +3839,7 @@ fn verify_sequence_block<'a>(
                 );
                 step_emitted.push(repl);
                 if track_seen {
-                    seen_tokens.insert(repl);
+                    note_seen_token(seen_tokens, repl);
                 }
                 advance_think_state(
                     repl,
@@ -3302,7 +3860,7 @@ fn verify_sequence_block<'a>(
             {
                 step_emitted.push(close_id);
                 if track_seen {
-                    seen_tokens.insert(close_id);
+                    note_seen_token(seen_tokens, close_id);
                 }
             } else {
                 fill_topk(row_base + k, cands_buf);
@@ -3330,7 +3888,7 @@ fn verify_sequence_block<'a>(
                 );
                 step_emitted.push(bonus);
                 if track_seen {
-                    seen_tokens.insert(bonus);
+                    note_seen_token(seen_tokens, bonus);
                 }
             }
         }
@@ -3423,7 +3981,7 @@ fn verify_sequence_block<'a>(
 
     let n_commit = (k + 1).min(budget);
     step_emitted.truncate(n_commit);
-    (k, n_commit)
+    (k, n_commit, false)
 }
 
 /// Queued incoming IPC request waiting for a free hardware slot or KV headroom.
@@ -3453,9 +4011,14 @@ struct ActiveSeq {
     use_sampling: bool,
     track_seen: bool,
     rng_state: u64,
-    seen_tokens: std::collections::HashSet<u32>,
+    seen_tokens: std::collections::HashMap<u32, u32>,
     in_think: bool,
     think_tokens: u32,
+    loop_breaks: u32,
+    inter_turn_breaks: u32,
+    loop_stopped: bool,
+    recent_asst_turns: Vec<(Vec<u32>, Vec<u32>)>,
+    prev_already_looped: bool,
 
     t0: std::time::Instant,
     ttft: std::time::Duration,
@@ -3949,6 +4512,16 @@ fn apply_prefix_hit_to_slot(
                         .map_err(|e| {
                             SchedulerError::Global(format!("upload_page_table_slot {slot}: {e}"))
                         })?;
+                    if let Some((owner_slot, bvh_pages, owner_sig)) = st.bvh8_owner_sig
+                        && owner_slot == slot
+                    {
+                        let still_valid = vram_pages.len() >= bvh_pages
+                            && hash_page_gens(&vram_pages[..bvh_pages]) == owner_sig;
+                        if !still_valid {
+                            st.backend.clear_rt_qsa_bvh8_for_slot(slot);
+                            st.bvh8_owner_sig = None;
+                        }
+                    }
                     let ckpt_slot = &st.prefix.slots[slot_idx];
                     st.backend
                         .restore_recurrent_checkpoint_slot(slot, &ckpt_slot.ckpt)
@@ -4024,6 +4597,7 @@ fn apply_prefix_hit_to_slot(
                                     ))
                                 })?;
                         }
+                        st.bvh8_owner_sig = None;
                         let ram_load_ms = t_l.elapsed().as_secs_f64() * 1000.0;
                         let snap = st
                             .kv_pool
@@ -4082,6 +4656,9 @@ fn apply_prefix_hit_to_slot(
     st.backend
         .reset_decode_slot(slot)
         .map_err(|e| SchedulerError::Global(format!("reset_decode_slot {slot}: {e}")))?;
+    if st.bvh8_owner_sig.is_some_and(|(s, _, _)| s == slot) {
+        st.bvh8_owner_sig = None;
+    }
     Dflash2Runner::reset_slot_context_state(&mut st.runners, slot, other_active)
         .map_err(|e| SchedulerError::Global(format!("reset_slot_context_state cold {slot}: {e}")))?;
     Ok(PrefixApplyOutcome {
@@ -4310,7 +4887,7 @@ fn admit_pending_requests(
             st.serve_max
         };
         let use_sampling = req.params.temperature > 0.0;
-        let track_seen = use_sampling && req.params.presence_penalty != 0.0;
+        let track_seen = use_sampling && has_active_penalties(&req.params);
         let rng_state = if req.params.seed != 0 {
             req.params.seed
         } else {
@@ -4323,6 +4900,16 @@ fn admit_pending_requests(
         };
         let in_think =
             st.think_open_id.is_some() && req.prompt_ids.last().copied() == st.think_open_id;
+        let (recent_asst_turns, prev_already_looped) = if inter_turn_loop_guard_enabled() {
+            extract_prev_assistant_spans(
+                &req.prompt_ids,
+                st.think_open_id,
+                st.think_close_id,
+                st.im_end_id,
+            )
+        } else {
+            (Vec::new(), false)
+        };
         let mut ple_state = PleState::cold();
         ple_state.ids = outcome.ple_ids;
         let active_c_now = slots.iter().filter(|s| s.is_some()).count() + 1;
@@ -4343,9 +4930,14 @@ fn admit_pending_requests(
             use_sampling,
             track_seen,
             rng_state,
-            seen_tokens: std::collections::HashSet::new(),
+            seen_tokens: std::collections::HashMap::new(),
             in_think,
             think_tokens: 0,
+            loop_breaks: 0,
+            inter_turn_breaks: 0,
+            loop_stopped: false,
+            recent_asst_turns,
+            prev_already_looped,
             t0,
             ttft: std::time::Duration::ZERO,
             decode_start: None,
@@ -4398,6 +4990,71 @@ fn admit_pending_requests(
     Ok(())
 }
 
+/// Deterministic FNV-1a hash of `(phys_page, page_gen)` pairs so BVH8 warm-turn
+/// reuse distinguishes a true same-session prefix hit from a different session
+/// that reused identical physical page indices after eviction.
+#[inline]
+fn hash_page_gens(gens: &[(u32, u64)]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &(phys, page_gen) in gens {
+        h ^= phys as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= page_gen;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Sync or clear Module #2 (`FERRITE_RT_QSA_BVH8=1`) hardware BVH8 trees for
+/// `slot` right before entering Decode (handles BOTH chunked prefill completion
+/// and exact full-prompt VRAM/RAM prefix hits).
+fn sync_or_clear_rt_qsa_bvh8(st: &mut ServeState, slot: usize, hi: usize) {
+    if !st.backend.rt_qsa_bvh8_enabled() {
+        return;
+    }
+    let min_toks = bvh8_auto_sync_min_tokens();
+    if hi >= min_toks {
+        let n_pages = hi / 4;
+        let radius = st.backend.rt_qsa_bvh8_radius();
+        let gens = st
+            .kv_pool
+            .snapshot_page_gens(slot as u32, n_pages)
+            .ok()
+            .filter(|g| g.len() == n_pages);
+        let warm_ok = gens.as_ref().is_some_and(|g| {
+            st.bvh8_owner_sig.is_some_and(|(s, p, osig)| {
+                s == slot
+                    && n_pages >= p
+                    && n_pages - p <= 512
+                    && hash_page_gens(&g[..p]) == osig
+            })
+        });
+        if !warm_ok {
+            st.backend.clear_rt_qsa_bvh8();
+            st.bvh8_owner_sig = None;
+        }
+        let t_bvh = std::time::Instant::now();
+        match st.backend.sync_rt_qsa_bvh8_from_device(slot, n_pages, radius) {
+            Ok(n) if n > 0 => {
+                if let Some(ref g) = gens {
+                    st.bvh8_owner_sig = Some((slot, n_pages, hash_page_gens(g)));
+                }
+                eprintln!(
+                    "ferrited serve: RT-QSA BVH8 synced {n}/10 layers for slot={slot} ({n_pages} pages, R={radius:.2}) in {:.1} ms",
+                    t_bvh.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("ferrited serve: RT-QSA BVH8 sync skipped (non-fatal): {e}"),
+        }
+    } else {
+        st.backend.clear_rt_qsa_bvh8_for_slot(slot);
+        if st.bvh8_owner_sig.is_some_and(|(s, _, _)| s == slot) {
+            st.bvh8_owner_sig = None;
+        }
+    }
+}
+
 /// Finalize prefill on `slot`: stream `first`, save end-of-prompt checkpoint,
 /// immediately ingest final DFlash2 taps (before `st.taps_dev` can be used by
 /// another slot), seed listed draft vocab & suffix drafter, and transition to
@@ -4418,7 +5075,7 @@ fn finish_prefill_to_decode(
         seq.generated = 1;
         seq.last_tok = first;
         if seq.track_seen {
-            seq.seen_tokens.insert(first);
+            note_seen_token(&mut seq.seen_tokens, first);
         }
         advance_think_state(
             first,
@@ -4473,6 +5130,7 @@ fn finish_prefill_to_decode(
     }
 
     if need_decode {
+        sync_or_clear_rt_qsa_bvh8(st, slot, hi);
         if let Some((base_off, start_pos, len, row_stride)) = pending_final_ingest {
             for (row_off, n, end) in
                 prefill_ingest_slices(start_pos, len, INGEST_PREFILL_MAX_T, row_stride)
@@ -4827,27 +5485,6 @@ fn step_prefill_chunk(
                 slot,
                 msg: format!("kv_pool set_committed_len final: {e}"),
             })?;
-        // Module #2 (`FERRITE_RT_QSA_BVH8=1`): rebuild device hardware BVH8 trees
-        // automatically after ultra-long prefills (>= `bvh8_auto_sync_min_tokens()`),
-        // or clear stale trees on shorter prompts so decode never uses a previous slot's BVH8.
-        if st.backend.rt_qsa_bvh8_enabled() {
-            let min_toks = bvh8_auto_sync_min_tokens();
-            if hi >= min_toks {
-                let n_pages = hi / 4;
-                let radius = st.backend.rt_qsa_bvh8_radius();
-                let t_bvh = std::time::Instant::now();
-                match st.backend.sync_rt_qsa_bvh8_from_device(slot, n_pages, radius) {
-                    Ok(n) if n > 0 => eprintln!(
-                        "ferrited serve: RT-QSA BVH8 synced {n}/10 layers for slot={slot} ({n_pages} pages, R={radius:.2}) in {:.1} ms",
-                        t_bvh.elapsed().as_secs_f64() * 1e3
-                    ),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("ferrited serve: RT-QSA BVH8 sync skipped (non-fatal): {e}"),
-                }
-            } else {
-                st.backend.clear_rt_qsa_bvh8();
-            }
-        }
         let df_window_start = prompt_len.saturating_sub(DF_WINDOW);
         let pending_final_ingest = if should_ingest_prefill_chunk(hi, prompt_len, DF_WINDOW) {
             let skip = df_window_start.saturating_sub(start);
@@ -5116,12 +5753,22 @@ fn prepare_next_draft_slot(
     let mut lookup_match = 0usize;
     let mut policy_gpu_t: Option<usize> = None;
 
+    let suppress_lookup = (loop_guard_enabled()
+        && detect_verbatim_repeat_cycle(&seq.committed).is_some())
+        || should_suppress_inter_turn_lookup(
+            &seq.committed,
+            &seq.recent_asst_turns,
+            seq.prev_already_looped,
+        );
+
     if let Some(pol) = seq.policy.as_mut() {
         if !pol.draft_next() {
             used_plain = true;
             block_len = 1;
             seq.c1_block.clear();
             seq.c1_block.push(seq.last_tok);
+        } else if suppress_lookup {
+            policy_gpu_t = Some(2usize.min(block_len));
         } else {
             let tok_ref = &st.tok;
             let tok_bytes = |t: u32| -> Option<&str> { tok_ref.token_text(t) };
@@ -5158,7 +5805,7 @@ fn prepare_next_draft_slot(
                 policy_gpu_t = Some(pick.t.max(2).min(block_len));
             }
         }
-    } else if let Some(sd) = st.suffix_drafters[slot].as_mut() {
+    } else if !suppress_lookup && let Some(sd) = st.suffix_drafters[slot].as_mut() {
         let tok_ref = &st.tok;
         let tok_bytes = |t: u32| -> Option<&str> { tok_ref.token_text(t) };
         let tok_piece = |s: &str| -> Option<u32> {
@@ -5617,9 +6264,25 @@ fn step_decode_c1(
         seq.committed.push(seq.last_tok);
     }
     let budget = seq.serve_max.saturating_sub(seq.generated);
+    let repeat_cycle = if loop_guard_enabled() {
+        detect_verbatim_repeat_cycle(&seq.committed)
+    } else {
+        None
+    };
+    let inter_turn_bans = if inter_turn_loop_guard_enabled() {
+        detect_inter_turn_copy_bans(
+            &seq.committed,
+            &seq.recent_asst_turns,
+            seq.prev_already_looped,
+            seq.in_think,
+            st.think_close_id,
+        )
+    } else {
+        InterTurnBans::default()
+    };
     let backend_ref = &st.backend;
     let tok_ref = &st.tok;
-    let (k_acc, n_commit) = verify_sequence_block(
+    let (k_acc, n_commit, force_stop) = verify_sequence_block_with_inter_turn(
         &seq.c1_block,
         &out,
         0,
@@ -5633,12 +6296,23 @@ fn step_decode_c1(
         seq.in_think,
         seq.think_tokens,
         budget,
+        repeat_cycle,
+        &seq.committed,
+        &seq.recent_asst_turns,
+        seq.prev_already_looped,
+        inter_turn_bans,
+        &mut seq.loop_breaks,
+        &mut seq.inter_turn_breaks,
         |row, buf| backend_ref.lm_head_topk_from_last_step_into(row, 64, buf),
         |tid| tok_ref.token_text(tid),
         &mut scratch.cands_buf,
         &mut scratch.dist_buf,
         &mut scratch.step_emitted[0],
     );
+    if force_stop {
+        seq.eos = true;
+        seq.loop_stopped = true;
+    }
     seq.accepted += k_acc as u64;
     if let Some(ad) = seq.adapt.as_mut() {
         ad.observe(block_len.saturating_sub(1), k_acc);
@@ -5807,7 +6481,15 @@ fn prepare_next_batch_draft(
             if ids.len() == 1 { Some(ids[0]) } else { None }
         };
         for (bi, &s) in active_slots.iter().enumerate() {
-            if let Some(sd) = st.suffix_drafters[s].as_mut() {
+            let suppress = slots[s].as_ref().is_some_and(|sq| {
+                (loop_guard_enabled() && detect_verbatim_repeat_cycle(&sq.committed).is_some())
+                    || should_suppress_inter_turn_lookup(
+                        &sq.committed,
+                        &sq.recent_asst_turns,
+                        sq.prev_already_looped,
+                    )
+            });
+            if !suppress && let Some(sd) = st.suffix_drafters[s].as_mut() {
                 let seq = slots[s].as_mut().expect("active slot");
                 let (k_lu, m_lu, from_series) = lookup_series_first(
                     sd,
@@ -6469,10 +7151,26 @@ fn step_decode_batch(
             seq.committed.push(seq.last_tok);
         }
         let budget = seq.serve_max.saturating_sub(seq.generated);
+        let repeat_cycle = if loop_guard_enabled() {
+            detect_verbatim_repeat_cycle(&seq.committed)
+        } else {
+            None
+        };
+        let inter_turn_bans = if inter_turn_loop_guard_enabled() {
+            detect_inter_turn_copy_bans(
+                &seq.committed,
+                &seq.recent_asst_turns,
+                seq.prev_already_looped,
+                seq.in_think,
+                st.think_close_id,
+            )
+        } else {
+            InterTurnBans::default()
+        };
         let row_base = bi * block_len;
         let backend_ref = &st.backend;
         let tok_ref = &st.tok;
-        let (k_acc, n_commit) = verify_sequence_block(
+        let (k_acc, n_commit, force_stop) = verify_sequence_block_with_inter_turn(
             &scratch.blocks[bi],
             &out,
             row_base,
@@ -6486,12 +7184,23 @@ fn step_decode_batch(
             seq.in_think,
             seq.think_tokens,
             budget,
+            repeat_cycle,
+            &seq.committed,
+            &seq.recent_asst_turns,
+            seq.prev_already_looped,
+            inter_turn_bans,
+            &mut seq.loop_breaks,
+            &mut seq.inter_turn_breaks,
             |row, buf| backend_ref.lm_head_topk_from_last_step_into(row, 64, buf),
             |tid| tok_ref.token_text(tid),
             &mut scratch.cands_buf,
             &mut scratch.dist_buf,
             &mut scratch.step_emitted[bi],
         );
+        if force_stop {
+            seq.eos = true;
+            seq.loop_stopped = true;
+        }
         seq.accepted += k_acc as u64;
         if let Some(ad) = seq.adapt.as_mut() {
             ad.observe(k_draft, k_acc);
@@ -6680,6 +7389,8 @@ fn retire_slot(
     };
     let stop_reason = stop_override.unwrap_or(if seq.cancelled {
         "cancel"
+    } else if seq.loop_stopped {
+        "loop_guard"
     } else if seq.eos {
         "eos"
     } else {
@@ -6695,9 +7406,26 @@ fn retire_slot(
     } else {
         String::new()
     };
+    let penalty_note = if has_active_penalties(&seq.params) {
+        format!(
+            " pp={:.2} fp={:.2}",
+            seq.params.presence_penalty, seq.params.frequency_penalty
+        )
+    } else {
+        String::new()
+    };
+    let loop_note = if seq.loop_breaks > 0 {
+        if seq.inter_turn_breaks > 0 {
+            format!(" loop_breaks={} it_breaks={}", seq.loop_breaks, seq.inter_turn_breaks)
+        } else {
+            format!(" loop_breaks={}", seq.loop_breaks)
+        }
+    } else {
+        String::new()
+    };
     eprintln!(
         "ferrited serve: prompt={} gen={} ttft={:.0}ms decode={:.1}tok/s accept={:.0}% \
-         steps={} stop={} suffix={} series={} prefix_hit={}/{} ({}) temp={:.2} slot={} max_c={}{}{}",
+         steps={} stop={} suffix={} series={} prefix_hit={}/{} ({}) temp={:.2} slot={} max_c={}{}{}{}{}",
         seq.prompt_ids.len(),
         seq.generated,
         seq.ttft.as_secs_f64() * 1000.0,
@@ -6713,6 +7441,8 @@ fn retire_slot(
         seq.params.temperature,
         slot,
         seq.max_c_seen,
+        penalty_note,
+        loop_note,
         ram_swap_note,
         offload_note,
     );
@@ -6725,7 +7455,7 @@ fn retire_slot(
         None => (ferrite_api::protocol::FINISH_LENGTH, ""),
     };
     seq.reply_tx.finish(finish_status, finish_detail);
-    let retain_in_cache = stop_override.is_none();
+    let retain_in_cache = stop_override.is_none() && !seq.loop_stopped;
     drop(seq.reply_tx);
     let _ = st.kv_pool.free_seq(slot as u32, retain_in_cache);
     let other_slots_active = slots.iter().any(|o| o.is_some());
@@ -7100,6 +7830,7 @@ fn compute_lm_head_push_pairs(
         comps.sort_by(|a, b| b.1.total_cmp(&a.1));
 
         let mut dir = w_y.clone();
+        let wy_norm = dot_f32(&w_y, &w_y).sqrt().max(1e-6);
         let (z_best_comp, best_diff) = if let Some((_, z_best, w_best)) = comps.first() {
             let max_z = comps.iter().map(|c| c.1).fold(z_y, f32::max);
             let mut sum_exp = (z_y - max_z).exp();
@@ -7116,15 +7847,22 @@ fn compute_lm_head_push_pairs(
                     *dst += p * val;
                 }
             }
-            if comp_weight_sum > 1e-6 {
+            // Cap competitor subtraction to <= 0.30 * ||w_y|| so `dir` stays
+            // strongly aligned with `+w_y` and NEVER anti-boosts unrelated
+            // out-of-top-16 vocabulary tokens (e.g., weird markdown dashes).
+            let comp_vec = if comp_weight_sum > 1e-6 {
                 let inv_cw = 1.0 / comp_weight_sum;
-                for (d, &wc) in dir.iter_mut().zip(weighted_comp.iter()) {
-                    *d -= wc * inv_cw;
+                for v in &mut weighted_comp {
+                    *v *= inv_cw;
                 }
+                weighted_comp
             } else {
-                for (d, &wb) in dir.iter_mut().zip(w_best.iter()) {
-                    *d -= wb;
-                }
+                w_best.clone()
+            };
+            let comp_norm = dot_f32(&comp_vec, &comp_vec).sqrt().max(1e-6);
+            let sub_coeff = (0.30 * wy_norm / comp_norm).min(0.30);
+            for (d, &wc) in dir.iter_mut().zip(comp_vec.iter()) {
+                *d -= sub_coeff * wc;
             }
             let diff: Vec<f32> = w_y.iter().zip(w_best.iter()).map(|(&a, &b)| a - b).collect();
             (*z_best, diff)
@@ -7275,7 +8013,12 @@ fn execute_live_ttt_request(
             }
             const MAX_TTT_TARGET_TOKENS: usize = 24;
             const MAX_TTT_TOTAL_TOKENS: usize = 16_384;
-            let max_replay_entries = st.backend.live_ttt_status().rank.clamp(16, 64);
+            let max_replay_entries = st
+                .backend
+                .live_ttt_status()
+                .rank
+                .clamp(1, 64)
+                .min(st.backend.live_ttt_status().rank);
             let k = req.target_ids.len().min(MAX_TTT_TARGET_TOKENS);
             let target_ids = &req.target_ids[..k];
             if req.prompt_ids.len() + k > st.max_prompt.min(MAX_TTT_TOTAL_TOKENS) {
@@ -7343,6 +8086,11 @@ fn execute_live_ttt_request(
                 }
             };
             let target_logit_before = dot_f32(&w_target_0, &before_h_cur[0]);
+            let before_topk_for_skip = if was_active {
+                before_topk.clone()
+            } else {
+                Vec::new()
+            };
 
             // 2. Capture exact unadapted `h_base` + base competitors + intermediate
             //    QSA layer taps (`Layers [27, 31, 35, 39]`) on GPU.
@@ -7363,7 +8111,7 @@ fn execute_live_ttt_request(
             let margin = if req.margin.is_finite() && req.margin > 0.0 {
                 req.margin.clamp(0.5, 40.0)
             } else {
-                10.0
+                14.0
             };
             let use_replay = (req.flags & TTT_FLAG_USE_REPLAY) != 0;
             let use_sr = (req.flags & TTT_FLAG_USE_SR) != 0;
@@ -7402,6 +8150,7 @@ fn execute_live_ttt_request(
             //      later adaptations NEVER flip or scale down earlier prompts!
             let mut post_resid_h = h_base_rows;
             let mut post_resid_topk = base_topk;
+            let mut resid_changed = false;
             if multilayer && base_taps.iter().all(|t| !t.is_empty()) {
                 const RESID_GAMMAS: [f32; 4] = [0.06, 0.09, 0.13, 0.18];
                 if !use_replay {
@@ -7538,6 +8287,7 @@ fn execute_live_ttt_request(
                     post_resid_topk = final_topk;
                 }
                 let post_z0 = dot_f32(&w_target_0, &post_resid_h[0]);
+                resid_changed = best_scales.iter().any(|&s| s != 0.0);
                 let _ = st.backend.set_live_ttt_pre_lm_bypass(false);
                 eprintln!(
                     "ferrited ttt: on-card 5-layer MeZO/DFA calibrated L27={:.1} L31={:.1} L35={:.1} L39={:.1} (pre-LM 40L logit0: {:.2}->{:.2}, Δ={:+.2}, resid_slots=[{},{},{},{}])",
@@ -7570,19 +8320,18 @@ fn execute_live_ttt_request(
                 Err(e) => return build_ttt_status_reply(st, false, 400, e),
             };
 
-            // 4. Update bounded associative key-value replay buffer (up to `rank` slots):
-            //    - Exact key match (`cos(h) > 0.97`): overwrite (supports fact updates),
-            //      or preserve non-shrinking push vector when target token matches.
-            //    - Same-target overlapping phrasing/continuation (`cos(h) > pre_tau`):
-            //      merge into a true unweighted centroid key (`(cnt*h_old + h_new)/||.||`)
-            //      with unit-direction mean × max magnitude push vector, followed by a
-            //      transitive consolidation sweep so NO two same-target slots ever cross
-            //      `pre_tau` (Gram matrix strictly diagonal `G = I`, ZERO FP8 saturation!).
-            let pre_tau = st.backend.live_ttt_tau();
-            // Zero-gap consolidation at `merge_tau = pre_tau`: guarantees NO two
-            // same-target keys ever activate each other (Gram matrix `G = I`,
-            // zero ill-conditioning, zero FP8 saturation).
-            let merge_tau = pre_tau;
+            // 4. Update bounded Winner-Take-All associative replay buffer (up to `rank` slots):
+            //    - Because gated Top-1 WTA enforces an exact diagonal Gram matrix (`G = I`),
+            //      same-target continuation keys (`cos > 0.88`) can safely merge ONLY when the
+            //      merged centroid stays strictly above `tau_hi` (`> 0.92`) AND retains a strict
+            //      Top-1 winning margin (`+0.015`) over every other slot for BOTH `h_old` and
+            //      `h_new`. This conserves slots (~16-20/fact even with --generalize) while
+            //      preventing any merge from letting another slot steal Top-1!
+            //    - Cross-target overwrite requires an exact prompt match (`cos > 0.995`) so
+            //      adjacent answer tokens never clobber each other.
+            let merge_tau = st.backend.live_ttt_tau();
+            let centroid_min_cos = (merge_tau + 0.06).min(0.955);
+            let overwrite_tau = 0.995f32;
             if !use_replay {
                 st.ttt_replay.clear();
             }
@@ -7591,10 +8340,11 @@ fn execute_live_ttt_request(
                 let n_new = dot_f32(d_new, d_new).sqrt().max(1e-6);
                 let inv_old = 1.0 / n_old;
                 let inv_new = 1.0 / n_new;
+                let w_o = w_old.clamp(1.0, 2.0);
                 let mut dir: Vec<f32> = d_old
                     .iter()
                     .zip(d_new.iter())
-                    .map(|(&o, &n)| w_old * (o * inv_old) + w_new * (n * inv_new))
+                    .map(|(&o, &n)| w_o * (o * inv_old) + w_new * (n * inv_new))
                     .collect();
                 let dir_norm = dot_f32(&dir, &dir).sqrt().max(1e-6);
                 let mag = n_old.max(n_new).min(32.0);
@@ -7613,13 +8363,91 @@ fn execute_live_ttt_request(
                     (dot_f32(d_a, d_b) / (na * nb)) > 0.50
                 }
             };
-            for (h_new, d_new, y_new) in &new_pairs {
+            // Sparse-margin replay update: compute live margins from `before_topk`
+            // (when replay is active) or `base_topk` (when resetting) and SKIP
+            // tokens that the live model ALREADY predicts at rank #1 with safe
+            // margin >= 5.0! This prevents paraphrases and multi-mode adapts from
+            // duplicating or perturbing already-working continuation slots,
+            // cutting slot consumption 2-3x while preserving 100% exact recall.
+            let skip_margin = 5.0f32;
+            let live_ref_topk: &[Vec<(u32, f32)>] = if use_replay && was_active {
+                &before_topk_for_skip
+            } else {
+                &post_resid_topk
+            };
+            let mut added_or_updated = false;
+            for (j, (h_new, d_new, y_new)) in new_pairs.iter().enumerate() {
                 let y_new = *y_new;
-                if let Some(pos) = st
+                if !resid_changed {
+                    if let Some(row) = live_ref_topk.get(j) {
+                        if let Some(&(top1_id, top1_z)) = row.first() {
+                            if top1_id == y_new {
+                                let top2_z = row.get(1).map(|&(_, z)| z).unwrap_or(top1_z - 20.0);
+                                if top1_z - top2_z >= skip_margin {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
+                added_or_updated = true;
+                let best_exact = st
                     .ttt_replay
                     .iter()
-                    .position(|(h_old, _, _, _)| dot_f32(h_old, h_new) > 0.97)
-                {
+                    .enumerate()
+                    .map(|(i, (h_old, _, _, _))| (i, dot_f32(h_old, h_new)))
+                    .filter(|&(_, c)| c > overwrite_tau)
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                    .map(|(i, _)| i);
+
+                let best_safe_merge = if best_exact.is_some() {
+                    None
+                } else {
+                    st.ttt_replay
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, (_, d_old, tid_old, _))| {
+                            same_target(d_old, *tid_old, d_new, y_new)
+                        })
+                        .map(|(i, (h_old, _, _, _))| (i, dot_f32(h_old, h_new)))
+                        .filter(|&(_, c)| c > merge_tau)
+                        .max_by(|a, b| a.1.total_cmp(&b.1))
+                        .and_then(|(pos, _)| {
+                            let (ref h_old, _, _, cnt_old) = st.ttt_replay[pos];
+                            let w_old = (cnt_old.max(1) as f32).min(3.0);
+                            let mut h_cand: Vec<f32> = h_old
+                                .iter()
+                                .zip(h_new.iter())
+                                .map(|(&a, &b)| w_old * a + b)
+                                .collect();
+                            let norm = dot_f32(&h_cand, &h_cand).sqrt().max(1e-6);
+                            for v in &mut h_cand {
+                                *v /= norm;
+                            }
+                            let c_old = dot_f32(&h_cand, h_old);
+                            let c_new = dot_f32(&h_cand, h_new);
+                            if c_old <= centroid_min_cos || c_new <= centroid_min_cos {
+                                return None;
+                            }
+                            // Verify no other slot can steal Top-1 from h_old or h_new.
+                            let mut rival_old = -1.0f32;
+                            let mut rival_new = -1.0f32;
+                            for (j, (h_other, _, _, _)) in st.ttt_replay.iter().enumerate() {
+                                if j == pos {
+                                    continue;
+                                }
+                                rival_old = rival_old.max(dot_f32(h_other, h_old));
+                                rival_new = rival_new.max(dot_f32(h_other, h_new));
+                            }
+                            if c_old > rival_old + 0.015 && c_new > rival_new + 0.015 {
+                                Some((pos, h_cand))
+                            } else {
+                                None
+                            }
+                        })
+                };
+
+                if let Some(pos) = best_exact {
                     let (_, ref mut d_old, ref mut tid_old, ref mut cnt_old) = st.ttt_replay[pos];
                     if *tid_old == y_new && y_new != 0 {
                         let w_old = (*cnt_old).max(1) as f32;
@@ -7628,27 +8456,11 @@ fn execute_live_ttt_request(
                     } else {
                         st.ttt_replay[pos] = (h_new.clone(), d_new.clone(), y_new, 1);
                     }
-                } else if let Some(pos) = st
-                    .ttt_replay
-                    .iter()
-                    .position(|(h_old, d_old, tid_old, _)| {
-                        dot_f32(h_old, h_new) > merge_tau
-                            && same_target(d_old, *tid_old, d_new, y_new)
-                    })
-                {
+                } else if let Some((pos, h_cand)) = best_safe_merge {
                     let (ref mut h_old, ref mut d_old, ref mut tid_old, ref mut cnt_old) =
                         st.ttt_replay[pos];
-                    let w_old = (*cnt_old).max(1) as f32;
-                    let mut h_sum: Vec<f32> = h_old
-                        .iter()
-                        .zip(h_new.iter())
-                        .map(|(&a, &b)| w_old * a + b)
-                        .collect();
-                    let norm = dot_f32(&h_sum, &h_sum).sqrt().max(1e-6);
-                    for v in &mut h_sum {
-                        *v /= norm;
-                    }
-                    *h_old = h_sum;
+                    let w_old = ((*cnt_old).max(1) as f32).min(3.0);
+                    *h_old = h_cand;
                     *d_old = merge_push_vec(d_old, d_new, w_old, 1.0);
                     if *tid_old == 0 {
                         *tid_old = y_new;
@@ -7661,72 +8473,36 @@ fn execute_live_ttt_request(
                     st.ttt_replay.push((h_new.clone(), d_new.clone(), y_new, 1));
                 }
             }
-            // Transitive consolidation sweep: if merging moved two same-target
-            // centroids within `merge_tau` of each other, collapse them so the
-            // active Gram matrix never becomes ill-conditioned or saturates FP8.
-            let mut merged_any = true;
-            while merged_any {
-                merged_any = false;
-                'outer: for i in 0..st.ttt_replay.len() {
-                    for k in (i + 1)..st.ttt_replay.len() {
-                        if dot_f32(&st.ttt_replay[i].0, &st.ttt_replay[k].0) > merge_tau
-                            && same_target(
-                                &st.ttt_replay[i].1,
-                                st.ttt_replay[i].2,
-                                &st.ttt_replay[k].1,
-                                st.ttt_replay[k].2,
-                            )
-                        {
-                            let (hk, dk, tidk, cntk) = st.ttt_replay.remove(k);
-                            let (ref mut hi, ref mut di, ref mut tidi, ref mut cnti) =
-                                st.ttt_replay[i];
-                            let wi = (*cnti).max(1) as f32;
-                            let wk = cntk.max(1) as f32;
-                            let mut h_sum: Vec<f32> = hi
-                                .iter()
-                                .zip(hk.iter())
-                                .map(|(&a, &b)| wi * a + wk * b)
-                                .collect();
-                            let norm = dot_f32(&h_sum, &h_sum).sqrt().max(1e-6);
-                            for v in &mut h_sum {
-                                *v /= norm;
-                            }
-                            *hi = h_sum;
-                            *di = merge_push_vec(di, &dk, wi, wk);
-                            if *tidi == 0 {
-                                *tidi = tidk;
-                            }
-                            *cnti = cnti.saturating_add(cntk);
-                            merged_any = true;
-                            break 'outer;
-                        }
-                    }
+            // Note: Top-1 Winner-Take-All gating guarantees an exact diagonal
+            // Gram matrix (`G = I`), so no unguarded transitive consolidation
+            // sweep is needed (and skipping it prevents cross-fact centroid drift
+            // on shared target tokens like `<|im_end|>` or `</think>`).
+
+            // 5. Run zero-allocation in-place RDNA 4 stochastic FP8 Micro-TTT
+            //    (skip if every target token already matched with margin >= 5.0!).
+            let (loss_before, loss_after, steps_run) = if !added_or_updated && !st.ttt_replay.is_empty() && was_active {
+                (0.0f32, 0.0f32, 0u64)
+            } else if st.ttt_replay.is_empty() {
+                (0.0f32, 0.0f32, 0u64)
+            } else {
+                let key_refs: Vec<&[f32]> = st
+                    .ttt_replay
+                    .iter()
+                    .map(|(h, _, _, _)| h.as_slice())
+                    .collect();
+                if let Err(e) = st.backend.assign_live_ttt_keys(&key_refs) {
+                    return build_ttt_status_reply(st, false, 500, format!("assign keys: {e}"));
                 }
-            }
-
-            // Pack the exact unit-L2 context keys into VRAM `A_fp8` (one associative
-            // slot per learned transition, zero interference below cosine threshold `tau`).
-            let key_refs: Vec<&[f32]> = st
-                .ttt_replay
-                .iter()
-                .map(|(h, _, _, _)| h.as_slice())
-                .collect();
-            if let Err(e) = st.backend.assign_live_ttt_keys(&key_refs) {
-                return build_ttt_status_reply(st, false, 500, format!("assign keys: {e}"));
-            }
-
-            let samples: Vec<(&[f32], &[f32])> = st
-                .ttt_replay
-                .iter()
-                .map(|(h, d, _, _)| (h.as_slice(), d.as_slice()))
-                .collect();
-
-            // 5. Run zero-allocation in-place RDNA 4 stochastic FP8 Micro-TTT!
-            let (loss_before, loss_after, steps_run) =
+                let samples: Vec<(&[f32], &[f32])> = st
+                    .ttt_replay
+                    .iter()
+                    .map(|(h, d, _, _)| (h.as_slice(), d.as_slice()))
+                    .collect();
                 match st.backend.run_live_ttt_steps_in_place(&samples, epochs, lr, use_sr) {
                     Ok(v) => v,
                     Err(e) => return build_ttt_status_reply(st, false, 500, format!("ttt update: {e}")),
-                };
+                }
+            };
 
             // Invalidate cached pre-TTT prefix checkpoints so next chat request uses new weights!
             st.prefix.clear();
@@ -8053,8 +8829,13 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
                 return Ok(());
             }
 
+            let prefill_is_short = prefill_slot.is_some_and(|ps| {
+                slots[ps].as_ref().is_some_and(|seq| {
+                    seq.prompt_ids.len().saturating_sub(seq.prefill_cursor) <= 512
+                })
+            });
             if let Some(p_slot) = prefill_slot
-                && (decode_slots.is_empty() || decode_burst_remaining == 0)
+                && (decode_slots.is_empty() || decode_burst_remaining == 0 || prefill_is_short)
             {
                 drain_pending_batch_draft(&mut st, &mut scratch)?;
                 for &d_slot in &decode_slots {
@@ -10188,17 +10969,15 @@ mod tests {
     #[test]
     fn sampler_respects_top_k_top_p_presence_penalty_and_exclude() {
         let cands = vec![(10u32, 10.0f32), (20, 9.0), (30, 8.0), (40, 1.0)];
-        let mut seen = std::collections::HashSet::new();
-        seen.insert(10);
+        let mut seen = std::collections::HashMap::new();
+        seen.insert(10, 1);
         let params = SamplingParams {
             temperature: 1.0,
             top_p: 0.95,
             top_k: 2,
             min_p: 0.0,
             presence_penalty: 2.0,
-            thinking_token_budget: 0,
-            max_tokens: 0,
-            seed: 42,
+            ..SamplingParams::default()
         };
         // With presence_penalty=2.0 on token 10, scores become: 20->9.0, 10->8.0, 30->8.0, 40->1.0.
         // top_k=2 keeps only top 2; token 20 must be #1.
@@ -10212,6 +10991,60 @@ mod tests {
             let pick = sample_from_topk(&cands, &params, &seen, Some(20), &mut rng, 99);
             assert_ne!(pick, 20);
         }
+
+        // Frequency + repetition penalties compound linearly with repeat count.
+        let mut seen_freq = std::collections::HashMap::new();
+        seen_freq.insert(10, 10); // repeated 10 times -> -1.0 presence - 2.0 freq, plus /1.2 rep
+        let params_fp = SamplingParams {
+            temperature: 1.0,
+            top_p: 1.0,
+            top_k: 4,
+            min_p: 0.0,
+            presence_penalty: 1.0,
+            frequency_penalty: 0.2,
+            repetition_penalty: 1.2,
+            ..SamplingParams::default()
+        };
+        // Token 10: 10.0/1.2 - 1.0 - 2.0 = 5.333 < token 30 (8.0) < token 20 (9.0).
+        let dist_fp = build_target_dist(&cands, &params_fp, &seen_freq, None);
+        assert_eq!(dist_fp[0].0, 20);
+        assert_eq!(dist_fp[1].0, 30);
+        assert_eq!(dist_fp[2].0, 10);
+    }
+
+    #[test]
+    fn detect_verbatim_repeat_cycle_catches_loops_without_false_positives() {
+        // 1. 28-token line repeated 5 times (= 140 tokens) -> caught!
+        let line: Vec<u32> = (1000..1028).collect();
+        let mut looped = vec![1, 2, 3, 4, 5];
+        for _ in 0..5 {
+            looped.extend_from_slice(&line);
+        }
+        let cyc = detect_verbatim_repeat_cycle(&looped).expect("5x 28-tok loop must trigger");
+        assert_eq!(cyc.period, 28);
+        assert_eq!(cyc.repeats, 5);
+        assert_eq!(cyc.next_cycle_tok, 1000);
+
+        // 2. Same line repeated only 4 times -> NOT triggered (stays below 5 repeats).
+        let mut four_reps = vec![1, 2, 3];
+        for _ in 0..4 {
+            four_reps.extend_from_slice(&line);
+        }
+        assert_eq!(detect_verbatim_repeat_cycle(&four_reps), None);
+
+        // 3. Numbered list ("row 1", "row 2", ..., "row 20") -> NOT triggered (changing counter).
+        let mut numbered = Vec::new();
+        for i in 1u32..=20 {
+            numbered.extend_from_slice(&[500, 501, 502, 503, 504, 505, 506, 507, 508, 509, i]);
+        }
+        assert_eq!(detect_verbatim_repeat_cycle(&numbered), None);
+
+        // 4. Single-token spam (96 identical tokens) -> caught!
+        let spam = vec![42u32; 96];
+        let cyc1 = detect_verbatim_repeat_cycle(&spam).expect("96x single-token spam must trigger");
+        assert_eq!(cyc1.period, 1);
+        assert_eq!(cyc1.repeats, 96);
+        assert_eq!(cyc1.next_cycle_tok, 42);
     }
 
     fn ckpt_at(tokens: Vec<u32>) -> PrefixCheckpoint {
@@ -11170,16 +12003,13 @@ mod tests {
         let close = Some(151668u32);
         let greedy_params = SamplingParams {
             temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            min_p: 0.0,
-            presence_penalty: 0.0,
             thinking_token_budget: 2,
-            max_tokens: 0,
             seed: 1,
+            ..SamplingParams::default()
         };
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::new();
         let mut rng = 7u64;
+        let mut loop_breaks = 0u32;
         let mut cands_buf = Vec::new();
         let mut dist_buf = Vec::new();
         let mut emitted = Vec::new();
@@ -11196,7 +12026,7 @@ mod tests {
             out[base + 2] = (t0 + 99, 5.0);
             out[base + 3] = (t0 + 4, 5.0);
             let block = [t0, t0 + 1, t0 + 2, t0 + 3];
-            let (k_acc, n_commit) = verify_sequence_block(
+            let (k_acc, n_commit, force_stop) = verify_sequence_block(
                 &block,
                 &out,
                 base,
@@ -11210,12 +12040,15 @@ mod tests {
                 false,
                 0,
                 16,
+                None,
+                &mut loop_breaks,
                 |_, _| {},
                 |_| None,
                 &mut cands_buf,
                 &mut dist_buf,
                 &mut emitted,
             );
+            assert!(!force_stop);
             assert_eq!(k_acc, 2, "bi={bi}");
             assert_eq!(n_commit, 3, "bi={bi}");
             assert_eq!(emitted, vec![t0 + 1, t0 + 2, t0 + 99], "bi={bi}");
@@ -11227,7 +12060,7 @@ mod tests {
         // Row 1 MUST force `close` (151668); draft[1] = 302 != close -> stops at k=1, n_commit=2!
         let row_base = 2 * block_len;
         let block = [300u32, 301, 302, 303];
-        let (k_acc, n_commit) = verify_sequence_block(
+        let (k_acc, n_commit, force_stop) = verify_sequence_block(
             &block,
             &out,
             row_base,
@@ -11241,12 +12074,15 @@ mod tests {
             true,
             1,
             16,
+            None,
+            &mut loop_breaks,
             |_, _| {},
             |_| None,
             &mut cands_buf,
             &mut dist_buf,
             &mut emitted,
         );
+        assert!(!force_stop);
         assert_eq!(k_acc, 1);
         assert_eq!(n_commit, 2);
         assert_eq!(emitted, vec![301, 151668]);
@@ -11260,11 +12096,9 @@ mod tests {
             temperature: 0.7,
             top_p: 0.95,
             top_k: 64,
-            min_p: 0.0,
-            presence_penalty: 0.0,
             thinking_token_budget: 100,
-            max_tokens: 0,
             seed: 123,
+            ..SamplingParams::default()
         };
         let block_len = 4usize;
         let row_base = 3 * block_len; // bi = 3
@@ -11274,13 +12108,14 @@ mod tests {
         // smooth exit ramp boosts `close` (151668) massively above logit 12.0 so drafting `close`
         // is accepted with near-1.0 probability and row_base offset is passed to `fill_topk`.
         let block = [50u32, 151668, 20, 21];
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::new();
         let mut rng = 999u64;
+        let mut loop_breaks = 0u32;
         let mut cands_buf = Vec::new();
         let mut dist_buf = Vec::new();
         let mut emitted = Vec::new();
         let mut queried_rows = Vec::new();
-        let (k_acc, n_commit) = verify_sequence_block(
+        let (k_acc, n_commit, force_stop) = verify_sequence_block(
             &block,
             &out,
             row_base,
@@ -11294,6 +12129,8 @@ mod tests {
             true,
             99,
             16,
+            None,
+            &mut loop_breaks,
             |row, buf| {
                 queried_rows.push(row);
                 buf.clear();
@@ -11310,6 +12147,7 @@ mod tests {
             &mut dist_buf,
             &mut emitted,
         );
+        assert!(!force_stop);
         assert_eq!(queried_rows, vec![row_base, row_base + 1]);
         assert_eq!(k_acc, 1, "ramped </think> draft accepted at bi=3");
         assert_eq!(n_commit, 2);
@@ -11399,16 +12237,13 @@ mod tests {
         let close = Some(151668u32);
         let greedy_params = SamplingParams {
             temperature: 0.0,
-            top_p: 1.0,
-            top_k: 0,
-            min_p: 0.0,
-            presence_penalty: 0.0,
             thinking_token_budget: 100,
-            max_tokens: 0,
             seed: 1,
+            ..SamplingParams::default()
         };
-        let mut seen = std::collections::HashSet::new();
+        let mut seen = std::collections::HashMap::new();
         let mut rng = 1u64;
+        let mut loop_breaks = 0u32;
         let mut cands_buf = Vec::new();
         let mut dist_buf = Vec::new();
         let mut emitted = Vec::new();
@@ -11417,7 +12252,7 @@ mod tests {
         // At think_tokens = 99/100 on a boundary ("done.\n"), greedy exit bias boosts `close` > 12.0!
         let out = vec![(10u32, 12.0f32), (20, 11.0)];
         let block = [50u32, 151668];
-        let (k_acc, n_commit) = verify_sequence_block(
+        let (k_acc, n_commit, force_stop) = verify_sequence_block(
             &block,
             &out,
             0,
@@ -11431,6 +12266,8 @@ mod tests {
             true,
             99,
             16,
+            None,
+            &mut loop_breaks,
             |row, buf| {
                 buf.clear();
                 if row == 0 {
@@ -11445,9 +12282,404 @@ mod tests {
             &mut dist_buf,
             &mut emitted,
         );
+        assert!(!force_stop);
         assert_eq!(k_acc, 1);
         assert_eq!(n_commit, 2);
         assert_eq!(emitted, vec![151668, 20]);
+    }
+
+    #[test]
+    fn verify_sequence_block_breaks_verbatim_cycles_in_think_and_content() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+        let params = SamplingParams {
+            temperature: 0.7,
+            top_p: 0.95,
+            top_k: 20,
+            presence_penalty: 1.2,
+            frequency_penalty: 0.15,
+            seed: 9,
+            ..SamplingParams::default()
+        };
+        let mut seen = std::collections::HashMap::new();
+        let mut rng = 77u64;
+        let mut loop_breaks = 0u32;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+        let out = vec![(1000u32, 18.0f32), (1001, 18.0)];
+        let block = [1027u32, 1000];
+        let cyc = VerbatimRepeatCycle {
+            period: 28,
+            repeats: 5,
+            next_cycle_tok: 1000,
+        };
+
+        // 1. Inside `<think>`: immediately forces `</think>` to exit reasoning cleanly.
+        let (k1, nc1, stop1) = verify_sequence_block(
+            &block,
+            &out,
+            0,
+            true,
+            &params,
+            true,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            200,
+            1024,
+            Some(cyc),
+            &mut loop_breaks,
+            |_, _| {},
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(!stop1);
+        assert_eq!(k1, 0);
+        assert_eq!(nc1, 1);
+        assert_eq!(emitted, vec![151668]);
+        assert_eq!(loop_breaks, 1);
+
+        // 2. Outside `<think>` (first content intervention): bans `next_cycle_tok` (1000) -> picks 2000.
+        loop_breaks = 0;
+        let (k2, nc2, stop2) = verify_sequence_block(
+            &block,
+            &out,
+            0,
+            true,
+            &params,
+            true,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            false,
+            200,
+            1024,
+            Some(cyc),
+            &mut loop_breaks,
+            |_, buf| {
+                buf.clear();
+                buf.push((1000, 18.0));
+                buf.push((2000, 4.0));
+            },
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(!stop2);
+        assert_eq!(k2, 0);
+        assert_eq!(nc2, 1);
+        assert_eq!(emitted, vec![2000]);
+        assert_eq!(loop_breaks, 1);
+
+        // 3. Persistent loop (`loop_breaks >= 2`): hard-stops cleanly with empty emission.
+        loop_breaks = 2;
+        let (k3, nc3, stop3) = verify_sequence_block(
+            &block,
+            &out,
+            0,
+            true,
+            &params,
+            true,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            false,
+            200,
+            1024,
+            Some(cyc),
+            &mut loop_breaks,
+            |_, _| {},
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(stop3);
+        assert_eq!(k3, 0);
+        assert_eq!(nc3, 1);
+        assert!(emitted.is_empty());
+    }
+
+    #[test]
+    fn inter_turn_loop_guard_detects_and_breaks_verbatim_copy() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+        let im_end = Some(151645u32);
+
+        let think_body: Vec<u32> = (100..120).collect();
+        let tool_body: Vec<u32> = (200..216).collect();
+        let mut prompt = vec![1u32, 2, 3];
+        for _ in 0..2 {
+            prompt.push(151667);
+            prompt.extend_from_slice(&think_body);
+            prompt.push(151668);
+            prompt.extend_from_slice(&tool_body);
+            prompt.push(151645);
+            prompt.extend_from_slice(&[900, 901, 902]);
+        }
+        prompt.push(151667);
+
+        let (turns, already_looped) =
+            extract_prev_assistant_spans(&prompt, open, close, im_end);
+        assert!(already_looped);
+        assert_eq!(&turns[0].0[..20], &think_body[..]);
+        assert_eq!(turns[0].1, tool_body);
+
+        assert_eq!(
+            detect_inter_turn_copy_bans(&think_body[..8], &turns, true, true, close).as_slice(),
+            &[108]
+        );
+        let fresh: Vec<u32> = (500..520).collect();
+        assert!(detect_inter_turn_copy_bans(&fresh, &turns, false, true, close).is_empty());
+        // Right after `</think>` when `already_looped`, immediately ban token #0 of `post`
+        let cur_at_close = vec![500u32, 501, 151668];
+        assert_eq!(
+            detect_inter_turn_copy_bans(&cur_at_close, &turns, true, false, close).as_slice(),
+            &[200]
+        );
+
+        // Period-2/3 alternating loop (`A -> B -> A -> B`): simultaneously ban BOTH `post_B[0]` (4000) and `post_A[0]` (2000) at `</think>`!
+        let think_a: Vec<u32> = (1000..1020).collect();
+        let tool_a: Vec<u32> = (2000..2016).collect();
+        let think_b: Vec<u32> = (3000..3020).collect();
+        let text_b: Vec<u32> = (4000..4016).collect();
+        let mut alt_prompt = vec![1u32, 2, 3];
+        for _ in 0..2 {
+            alt_prompt.push(151667);
+            alt_prompt.extend_from_slice(&think_a);
+            alt_prompt.push(151668);
+            alt_prompt.extend_from_slice(&tool_a);
+            alt_prompt.push(151645);
+            alt_prompt.push(151667);
+            alt_prompt.extend_from_slice(&think_b);
+            alt_prompt.push(151668);
+            alt_prompt.extend_from_slice(&text_b);
+            alt_prompt.push(151645);
+        }
+        alt_prompt.push(151667);
+        let (alt_turns, alt_looped) =
+            extract_prev_assistant_spans(&alt_prompt, open, close, im_end);
+        assert!(alt_looped);
+        assert_eq!(
+            detect_inter_turn_copy_bans(&think_a[..8], &alt_turns, true, true, close).as_slice(),
+            &[1008]
+        );
+        let alt_bans = detect_inter_turn_copy_bans(&cur_at_close, &alt_turns, true, false, close);
+        assert!(alt_bans.contains(4000) && alt_bans.contains(2000));
+
+        let params = SamplingParams {
+            temperature: 0.65,
+            top_p: 0.95,
+            ..SamplingParams::default()
+        };
+        let mut seen = std::collections::HashMap::new();
+        let mut rng = 42u64;
+        let mut loop_breaks = 0u32;
+        let mut it_breaks = 0u32;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+        let out = vec![(108u32, 18.0f32), (109, 18.0)];
+        let block = [107u32, 108];
+        let mut test_bans = InterTurnBans::default();
+        test_bans.push_unique(108);
+        let (k, nc, stop) = verify_sequence_block_with_inter_turn(
+            &block,
+            &out,
+            0,
+            true,
+            &params,
+            true,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            10,
+            512,
+            None,
+            &think_body[..8],
+            &turns,
+            true,
+            test_bans,
+            &mut loop_breaks,
+            &mut it_breaks,
+            |_, buf| {
+                buf.clear();
+                buf.push((108, 18.0));
+                buf.push((777, 5.0));
+            },
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(!stop);
+        assert_eq!(k, 0);
+        assert_eq!(nc, 1);
+        assert_eq!(emitted, vec![777]);
+        assert_eq!(it_breaks, 1);
+        assert_eq!(loop_breaks, 1);
+    }
+
+    #[test]
+    fn short_think_period3_loop_breaks_mid_spec_block() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+        let im_end = Some(151645u32);
+
+        // Model a 7-token `<think>` Period-3 cycle (`Step A: inspect alpha status.`)
+        // followed by a 16-token tool call.
+        let think_a: Vec<u32> = vec![10, 11, 12, 13, 14, 15, 16];
+        let tool_a: Vec<u32> = (200..216).collect();
+        let think_b: Vec<u32> = vec![10, 21, 12, 23, 24, 25];
+        let tool_b: Vec<u32> = (300..316).collect();
+        let think_c: Vec<u32> = vec![10, 31, 12, 33, 34, 35];
+        let tool_c: Vec<u32> = (400..416).collect();
+        let mut prompt = vec![1u32, 2, 3];
+        for _ in 0..2 {
+            for (th, tl) in [(&think_a, &tool_a), (&think_b, &tool_b), (&think_c, &tool_c)] {
+                prompt.push(151667);
+                prompt.extend_from_slice(th);
+                prompt.push(151668);
+                prompt.extend_from_slice(tl);
+                prompt.push(151645);
+            }
+        }
+        prompt.push(151667);
+
+        let (turns, looped) = extract_prev_assistant_spans(&prompt, open, close, im_end);
+        assert!(looped, "Period-3 short-<think> cycle must set prev_already_looped");
+        // Direct check at n = 3 (`[10, 11, 12]`) must ban token 13 BEFORE 7-token `<think>` finishes.
+        assert_eq!(
+            detect_inter_turn_copy_bans(&think_a[..3], &turns, true, true, close).as_slice(),
+            &[13]
+        );
+        // Non-looped history keeps `think_min = 12` untouched.
+        assert!(detect_inter_turn_copy_bans(&think_a[..3], &turns, false, true, close).is_empty());
+
+        // Simulate Step 1 greedy speculative verify where committed = `[10]` (n=1, so pos-0 bans
+        // are empty) and DFlash2 speculatively drafts the entire remaining 7-token `<think>` + `</think>`!
+        let committed = vec![10u32];
+        let block = vec![10u32, 11, 12, 13, 14, 15, 16, 151668];
+        let out: Vec<(u32, f32)> = vec![
+            (11, 12.0),
+            (12, 12.0),
+            (13, 12.0),
+            (14, 12.0),
+            (15, 12.0),
+            (16, 12.0),
+            (151668, 12.0),
+            (200, 12.0),
+        ];
+        let params = SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        };
+        let mut seen = std::collections::HashMap::new();
+        let mut rng = 42u64;
+        let mut loop_breaks = 0u32;
+        let mut it_breaks = 0u32;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+        let pos0_bans = detect_inter_turn_copy_bans(&committed, &turns, true, true, close);
+        assert!(pos0_bans.is_empty());
+        let (k, nc, stop) = verify_sequence_block_with_inter_turn(
+            &block,
+            &out,
+            0,
+            false,
+            &params,
+            false,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            1,
+            512,
+            None,
+            &committed,
+            &turns,
+            true,
+            pos0_bans,
+            &mut loop_breaks,
+            &mut it_breaks,
+            |row, buf| {
+                buf.clear();
+                assert_eq!(row, 2, "must resample exact mid-block row predicting token 13");
+                buf.push((13, 12.0));
+                buf.push((888, 9.5));
+            },
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(!stop);
+        assert_eq!(k, 2, "must accept tokens 11, 12 and break before copying 13");
+        assert_eq!(nc, 3);
+        assert_eq!(emitted, vec![11, 12, 888]);
+        assert_eq!(it_breaks, 1);
+
+        // Also verify mid-block `</think>` -> `<tool_call>` crossing is caught inside one block!
+        let committed2 = vec![900u32, 901];
+        let block2 = vec![901u32, 151668, 200, 201];
+        let out2 = vec![(151668, 12.0), (200, 12.0), (201, 12.0), (202, 12.0)];
+        let mut emitted2 = Vec::new();
+        let (k2, nc2, stop2) = verify_sequence_block_with_inter_turn(
+            &block2,
+            &out2,
+            0,
+            false,
+            &params,
+            false,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            2,
+            512,
+            None,
+            &committed2,
+            &turns,
+            true,
+            InterTurnBans::default(),
+            &mut loop_breaks,
+            &mut it_breaks,
+            |row, buf| {
+                buf.clear();
+                assert_eq!(row, 1, "must resample token 0 after </think> mid-block");
+                buf.push((200, 12.0));
+                buf.push((300, 11.0));
+                buf.push((400, 10.0));
+                buf.push((999, 8.0));
+            },
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted2,
+        );
+        assert!(!stop2);
+        assert_eq!(k2, 1);
+        assert_eq!(nc2, 2);
+        assert_eq!(emitted2, vec![151668, 999]);
+        assert_eq!(it_breaks, 2);
+
+        // Verify page-generation signature distinguishes reused physical pages.
+        let s1 = hash_page_gens(&[(0, 1), (1, 1), (2, 1)]);
+        let s2 = hash_page_gens(&[(0, 2), (1, 2), (2, 2)]);
+        assert_ne!(s1, s2);
     }
 
     #[test]

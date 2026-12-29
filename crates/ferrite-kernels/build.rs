@@ -1,6 +1,6 @@
 use std::{env, path::PathBuf, process::Command};
 
-const KERNELS: [(&str, &str); 27] = [
+const KERNELS: [(&str, &str); 28] = [
     (
         "../../kernels/hip/gfx1201/ferrite_step_advance.hip",
         "ferrite_step_advance.hsaco|FERRITE_STEP_ADVANCE_HSACO",
@@ -114,6 +114,11 @@ const KERNELS: [(&str, &str); 27] = [
     (
         "../../kernels/hip/gfx1201/ferrite_gpu_autonomous_aql.hip",
         "ferrite_gpu_autonomous_aql.hsaco|FERRITE_GPU_AUTONOMOUS_AQL_HSACO",
+    ),
+    // UD3.5-style per-layer mixed-precision AffineI8Bf16 grouped MoE kernels.
+    (
+        "../../kernels/hip/gfx1201/ferrite_moe_i8_grouped_exact.hip",
+        "ferrite_moe_i8_grouped_exact.hsaco|FERRITE_MOE_I8_GROUPED_EXACT_HSACO",
     ),
 ];
 

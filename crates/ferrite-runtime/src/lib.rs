@@ -234,6 +234,14 @@ pub use hybrid_moe_zen5::{
     lut4_dot_scalar, movdir64b_copy,
 };
 
+// Module #3B: Dual-node 30.9 Gbps TB4 activation-shipped cold MoE fabric.
+pub mod hybrid_moe_tb4;
+pub use hybrid_moe_tb4::{
+    AdaptiveZen5MoePool, TB4_MOE_DEFAULT_ADDR, TB4_MOE_UDP_DEFAULT_ADDR, Tb4ColdMoeClient,
+    Tb4ColdMoeUdpClient, fill_deterministic_expert_pool, serve_tb4_cold_moe_udp_worker,
+    serve_tb4_cold_moe_worker,
+};
+
 // Module #4B: Autonomous GPU hardware-doorbell self-enqueuing HSA AQL graph.
 pub mod gpu_autonomous_aql;
 pub use gpu_autonomous_aql::{

@@ -48,6 +48,13 @@ const N_SPEC_LAYERS: usize = 3;
 const T_VERIFY: usize = 8;
 const MASK_TOKEN: u32 = 248077;
 
+fn filtered_arena_capacity(rad: &RadContainer, plan: &WeightUploadPlan) -> usize {
+    let dev_total = ferrite_runtime::layer_bindings::compute_device_layout(rad, plan)
+        .map(|(_, bytes)| bytes as usize)
+        .unwrap_or(0);
+    CAPACITY.max(dev_total.saturating_add(768 * 1024 * 1024))
+}
+
 /// 16 fixed token ids (all < vocab) used as the verify / baseline stream.
 const STREAM: [u32; 16] =
     [40, 2048, 567, 8888, 12, 33333, 777, 90210, 5, 101, 202, 303, 404, 505, 606, 707];
@@ -326,17 +333,18 @@ fn test_rollback_parity(
     // Test 3 re-froze the global counters; the trunk constructor is a
     // setup-time allocator and needs the window open again.
     rt.counters.unfreeze();
-    let mut plan = WeightUploadPlan::build(rad, 22 * GIB).expect("full plan");
+    let mut plan = WeightUploadPlan::build(rad, 32 * GIB).expect("full plan");
     plan.placements.retain(|p| {
         (0..N_SPEC_LAYERS).any(|l| p.name.starts_with(&format!("blk.{l}.")))
             || p.name == "output.weight"
             || p.name.starts_with("output_hc_")
             || p.name == "token_embd.weight"
     });
+    let cap = filtered_arena_capacity(rad, &plan);
     let mut backend = Gfx1201LiveBackend::new_with_bindings_exact(
         rt.clone(),
         LoadedKernelTable::load(rt).expect("second kernel table"),
-        CAPACITY,
+        cap,
         &cfg,
         T_VERIFY,
         1,
@@ -686,7 +694,7 @@ fn test_runner_window_loop(t: &mut Tally, rt: &Arc<HipRuntime>, rad: &RadContain
     // The trunk constructor froze the counters; these are one-time setup
     // buffers for this test (re-frozen at the end).
     rt.counters.unfreeze();
-    let mut plan = WeightUploadPlan::build(rad, 22 * GIB).expect("full plan");
+    let mut plan = WeightUploadPlan::build(rad, 32 * GIB).expect("full plan");
     plan.placements.retain(|p| p.name.starts_with("dflash."));
     // Re-pack the retained placements into a compact buffer: the full-plan
     // vram_offsets are sparse across the whole 18 GiB layout.
@@ -832,17 +840,18 @@ fn test_multiseq_rollback_parity(t: &mut Tally, rt: &Arc<HipRuntime>, rad: &RadC
     let mut cfg = Qwen4ModelConfig::from_rad(rad);
     cfg.n_layers = N_SPEC_LAYERS;
     rt.counters.unfreeze();
-    let mut plan = WeightUploadPlan::build(rad, 22 * GIB).expect("full plan");
+    let mut plan = WeightUploadPlan::build(rad, 32 * GIB).expect("full plan");
     plan.placements.retain(|p| {
         (0..N_SPEC_LAYERS).any(|l| p.name.starts_with(&format!("blk.{l}.")))
             || p.name == "output.weight"
             || p.name.starts_with("output_hc_")
             || p.name == "token_embd.weight"
     });
+    let cap = filtered_arena_capacity(rad, &plan);
     let mut backend = Gfx1201LiveBackend::new_with_bindings_exact(
         rt.clone(),
         LoadedKernelTable::load(rt).expect("kernel table"),
-        CAPACITY,
+        cap,
         &cfg,
         C_SEQS * T_VERIFY,
         C_SEQS,
@@ -1145,7 +1154,7 @@ fn l2_backend(
     let mut cfg = Qwen4ModelConfig::from_rad(rad);
     cfg.n_layers = L2_N_LAYERS;
     rt.counters.unfreeze();
-    let mut plan = WeightUploadPlan::build(rad, 22 * GIB).expect("full plan");
+    let mut plan = WeightUploadPlan::build(rad, 32 * GIB).expect("full plan");
     plan.placements.retain(|p| {
         (0..L2_N_LAYERS).any(|l| p.name.starts_with(&format!("blk.{l}.")))
             || p.name == "output.weight"
@@ -1164,16 +1173,12 @@ fn l2_backend(
             Some(rad),
         )
     };
-    let mut backend = match mk(CAPACITY) {
+    let base_cap = filtered_arena_capacity(rad, &plan);
+    let mut backend = match mk(base_cap) {
         Ok(b) => b,
         Err(e) => {
-            // The 4th layer can overflow the 2.8 GiB shared capacity:
-            // retry once with the slack the extra layer needs. Wave
-            // 42C: +384 MiB instead of +512 — the snap7 spec buffer
-            // (176 MiB of state snaps at C=4) needs the headroom back
-            // under the ~3.4 GiB free VRAM window.
             println!("        dbg l2 arena retry after: {e}");
-            mk(CAPACITY + (3 * GIB / 8) as usize).expect("filtered 4-layer backend (retry)")
+            mk(base_cap + (512 * 1024 * 1024)).expect("filtered 4-layer backend (retry)")
         }
     };
     backend.upload_weights(rad, &plan).expect("upload");

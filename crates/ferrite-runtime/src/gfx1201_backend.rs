@@ -1148,7 +1148,13 @@ fn phase_grid_dims(
         // kernel tiles the rank dimension through its 256-float LDS and
         // strides the output rows internally (ferrite_lora_side_branch.hip).
         PlanPhase::LoraSideBranch => {
-            if kernel == LORA_FP8_SIDE_BRANCH_KERNEL || kernel == LORA_FP8_RESIDENT_KERNEL {
+            if kernel == LORA_FP8_RESIDENT_KERNEL {
+                if slots >= 32 {
+                    [slots.div_ceil(16), 1, 1]
+                } else {
+                    [slots, 8, 1]
+                }
+            } else if kernel == LORA_FP8_SIDE_BRANCH_KERNEL {
                 [slots, 4, 1]
             } else {
                 [slots, 1, 1]
@@ -1298,6 +1304,7 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
         | "ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16"
         | "ferrite_w91_shexp_gate_up_silu_wmma_t16"
+        | "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
         | "ferrite_w91_dense_bf16_proj_wmma_t16"
         | "ferrite_w91_router_topk8_wmma_fused_buildgrp"
         | "ferrite_w92_qsa_select_merge_top512"
@@ -1343,13 +1350,20 @@ fn kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic"
         | "ferrite_w83_dense_bf16_proj_wmma_t32"
         | "ferrite_w83_qsa_qk_proj_bf16_wmma_t64"
-        | "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
         | "ferrite_qsa_index_bkey_update_bf16"
         | "ferrite_w92_qsa_score_pages_bf16_wmma_lds_q"
         | "ferrite_w92_qsa_score_pages_bf16_wmma_m64"
         | "ferrite_w92_pk_moe_u4_lowt"
         | "ferrite_w92_moe_dotrun_gate_up"
         | "ferrite_w92_moe_dotrun_down"
+        | "ferrite_moe_i8_gate_up_grouped_m16"
+        | "ferrite_moe_i8_gate_up_grouped_m64"
+        | "ferrite_moe_i8_gate_up_grouped_m128"
+        | "ferrite_moe_i8_down_grouped_m16_f32"
+        | "ferrite_moe_i8_down_grouped_m64_f32"
+        | "ferrite_moe_i8_down_grouped_m128_f32"
+        | "ferrite_moe_i8_down_grouped_m64_bf16"
+        | "ferrite_moe_i8_down_grouped_m128_bf16"
         // Wave 97 / v0.2: shared dynamic paged QSA indexer & 4-wave attention (128 threads).
         | "ferrite_w97_qsa_index_bkey_update_paged_bf16"
         | "ferrite_w97_qsa_score_pages_paged_bf16_wmma"
@@ -2273,6 +2287,7 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w90_dense_i8_proj_bf16_wmma_t16"
         | "ferrite_w90_qsa_kv_proj_i8_bf16_wmma_t16"
         | "ferrite_w91_shexp_gate_up_silu_wmma_t16"
+        | "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
         | "ferrite_w91_dense_bf16_proj_wmma_t16"
         | "ferrite_w91_router_topk8_wmma_fused_buildgrp"
         | "ferrite_w92_qsa_select_merge_top512"
@@ -2315,10 +2330,17 @@ pub(crate) fn exact_kernel_block_threads(kernel: &str) -> c_uint {
         | "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic"
         | "ferrite_w83_dense_bf16_proj_wmma_t32"
         | "ferrite_w83_qsa_qk_proj_bf16_wmma_t64"
-        | "ferrite_w91_shexp_fwht_down_f32_wmma_t16"
         | "ferrite_w92_pk_moe_u4_lowt"
         | "ferrite_w92_moe_dotrun_gate_up"
         | "ferrite_w92_moe_dotrun_down"
+        | "ferrite_moe_i8_gate_up_grouped_m16"
+        | "ferrite_moe_i8_gate_up_grouped_m64"
+        | "ferrite_moe_i8_gate_up_grouped_m128"
+        | "ferrite_moe_i8_down_grouped_m16_f32"
+        | "ferrite_moe_i8_down_grouped_m64_f32"
+        | "ferrite_moe_i8_down_grouped_m128_f32"
+        | "ferrite_moe_i8_down_grouped_m64_bf16"
+        | "ferrite_moe_i8_down_grouped_m128_bf16"
         // Wave 79C / 81 Phase 2/3: 4-wave split-KV, BF16-WMMA + coalesced-LDS HC down.
         // (`ferrite_w81_attn_qsa_pair_i8` runs 1-wave = 32 threads per CTA for full 64-CU spread.)
         | "ferrite_w79c_attn_qsa_exact_i8_splitkv4"
@@ -3030,11 +3052,17 @@ pub(crate) fn exact_dispatch_geometry(
                 // Wave 75D / 92: 56 persistent CTAs (1 CTA/CU on 56 of 64 R9700 CUs,
                 // leaving 8 CUs headroom for the shared-expert aux stream).
                 [56, 1, 1]
-            } else if step.kernel == "ferrite_w83_moe_dotrun_gu_m128" {
+            } else if step.kernel == "ferrite_w83_moe_dotrun_gu_m128"
+                || step.kernel == "ferrite_moe_i8_gate_up_grouped_m128"
+            {
                 [(MOE_INTER_DIM_EXACT / 64) as c_uint, exact_moe_max_groups_m128(slots), 1]
-            } else if step.kernel == "ferrite_w82_moe_dotrun_gu_m64" {
+            } else if step.kernel == "ferrite_w82_moe_dotrun_gu_m64"
+                || step.kernel == "ferrite_moe_i8_gate_up_grouped_m64"
+            {
                 // Wave 82: M=64 (NT=4 x 16-row) KW=1, RTB=4 wide-prefill gate_up.
                 [(MOE_INTER_DIM_EXACT / 64) as c_uint, exact_moe_max_groups_m64(slots), 1]
+            } else if step.kernel == "ferrite_moe_i8_gate_up_grouped_m16" {
+                [(MOE_INTER_DIM_EXACT / 64) as c_uint, max_g, 1]
             } else if step.kernel == "ferrite_w84_moe_dotrun_gu_m128_split_bf16"
                 || step.kernel == "ferrite_w88_moe_dotrun_gu_m128_split_bf16"
             {
@@ -3071,11 +3099,15 @@ pub(crate) fn exact_dispatch_geometry(
                 || step.kernel == "ferrite_w85_moe_dotrun_dn_m128_bf16"
                 || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
                 || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic"
+                || step.kernel == "ferrite_moe_i8_down_grouped_m128_f32"
+                || step.kernel == "ferrite_moe_i8_down_grouped_m128_bf16"
             {
                 exact_moe_max_groups_m128(slots)
             } else if step.kernel == "ferrite_w82_moe_dotrun_dn_m64"
                 || step.kernel == "ferrite_w84_moe_dotrun_dn_m64_atomic"
                 || step.kernel == "ferrite_w85_moe_dotrun_dn_m64_bf16"
+                || step.kernel == "ferrite_moe_i8_down_grouped_m64_f32"
+                || step.kernel == "ferrite_moe_i8_down_grouped_m64_bf16"
             {
                 exact_moe_max_groups_m64(slots)
             } else if matches!(
@@ -3084,6 +3116,7 @@ pub(crate) fn exact_dispatch_geometry(
                     | "ferrite_w65_moe_dotrun_down"
                     | "ferrite_w75_moe_dotrun_down_pf"
                     | "ferrite_w92_moe_dotrun_down"
+                    | "ferrite_moe_i8_down_grouped_m16_f32"
             ) {
                 exact_moe_max_groups(slots)
             } else {
@@ -3157,11 +3190,16 @@ pub(crate) fn exact_dispatch_geometry(
         PlanPhase::DflashTapGather => {
             [((slots as u64 * off.hidden) / 256).max(1) as c_uint, 1, 1]
         }
-        // Ferrite v0.3 Tier 2 (live): multi-CU split for FP8 LoRA, 1 WG/token for FP32.
+        // Ferrite v0.3 Tier 2 (live): dual-path resident FP8 LoRA (16-token tiled for T>=32 prefill,
+        // 64-CU-saturated 1-barrier decode for T<32).
         PlanPhase::LoraSideBranch => {
-            if step.kernel == LORA_FP8_SIDE_BRANCH_KERNEL
-                || step.kernel == LORA_FP8_RESIDENT_KERNEL
-            {
+            if step.kernel == LORA_FP8_RESIDENT_KERNEL {
+                if slots >= 32 {
+                    [slots.div_ceil(16), 1, 1]
+                } else {
+                    [slots, 8, 1]
+                }
+            } else if step.kernel == LORA_FP8_SIDE_BRANCH_KERNEL {
                 [slots, 4, 1]
             } else {
                 [slots, 1, 1]
@@ -4609,7 +4647,11 @@ pub(crate) fn pack_exact_args(
         // fusion (layer None) reads `output_hc_norm`. y_b is non-null here
         // (shared-expert down).
         PlanPhase::ExactHcWriteF32AndGroupedRmsnorm => {
-            let (moe_ptr, moe_topk) = if ctx.pk_moe && t <= 16 {
+            let ffn_layer = step
+                .layer
+                .map_or(ctx.cfg.n_layers.saturating_sub(1), |l| l.saturating_sub(1));
+            let layer_pk_moe = ctx.pk_moe && t <= 16 && !bindings.layer_uses_i8_moe(ffn_layer);
+            let (moe_ptr, moe_topk) = if layer_pk_moe {
                 (p(&scratch.moe_combined_f32), 1u32)
             } else {
                 (p(&scratch.moe_slot_f32), ctx.cfg.experts_top_k as u32)
@@ -4843,11 +4885,34 @@ pub(crate) fn pack_exact_args(
         }
         PlanPhase::ExactMoeGateUp => {
             let l = layer.expect("layer");
+            let layer_idx = step.layer.expect("layer");
+            let gu_stride = bindings.moe_gate_up_stride_for_layer(layer_idx);
+            let dn_stride = bindings.moe_down_stride_for_layer(layer_idx);
             if matches!(
+                step.kernel,
+                "ferrite_moe_i8_gate_up_grouped_m16"
+                    | "ferrite_moe_i8_gate_up_grouped_m64"
+                    | "ferrite_moe_i8_gate_up_grouped_m128"
+            ) {
+                args.push(p(&scratch.norm_i8));
+                args.push(p(&scratch.norm_scales));
+                args.push(l.moe_gate_up_base);
+                args.push(bindings.scale_addr_or_fallback(
+                    l.moe_gate_up_base,
+                    l.moe_gate_up_base,
+                ));
+                args.push(p(&scratch.grp_exp_ids));
+                args.push(p(&scratch.grp_counts));
+                args.push(p(&scratch.grp_tok_ids));
+                args.push(p(&scratch.grp_out_slots));
+                args.push(p(&scratch.moe_mid_bf16));
+                args.push(n_hid);
+                args.push(MOE_INTER_DIM_EXACT);
+                args.push(gu_stride);
+            } else if matches!(
                 step.kernel,
                 "ferrite_pk_moe_u4_t8" | "ferrite_pk_moe_u4_t8_pf" | "ferrite_w92_pk_moe_u4_lowt"
             ) {
-                let layer_idx = step.layer.expect("layer");
                 args.push(p(&scratch.norm_i8));
                 args.push(p(&scratch.norm_scales));
                 args.push(l.moe_gate_up_base);
@@ -4872,8 +4937,8 @@ pub(crate) fn pack_exact_args(
                 args.push(n_hid);
                 args.push(MOE_INTER_DIM_EXACT);
                 args.push(hidden as u32);
-                args.push(bindings.moe_gate_up_stride_bytes);
-                args.push(bindings.moe_down_stride_bytes);
+                args.push(gu_stride);
+                args.push(dn_stride);
                 args.push(t as u32);
                 args.push(ctx.cfg.experts_top_k as u32);
                 args.push((t * ctx.cfg.experts_top_k) as u32);
@@ -4938,7 +5003,7 @@ pub(crate) fn pack_exact_args(
                 }
                 args.push(n_hid);
                 args.push(MOE_INTER_DIM_EXACT);
-                args.push(bindings.moe_gate_up_stride_bytes);
+                args.push(gu_stride);
             }
         }
         PlanPhase::ExactMoeGateUpFwq => {
@@ -4951,58 +5016,82 @@ pub(crate) fn pack_exact_args(
         }
         PlanPhase::ExactMoeDown => {
             let l = layer.expect("layer");
-            args.push(p(&scratch.moe_mid_i8));
-            args.push(p(&scratch.moe_mid_scales));
-            args.push(l.moe_down_base);
-            args.push(bindings.scale_addr_or_fallback(l.moe_down_base, l.moe_down_base));
-            args.push(0u64); // colf = nullptr
-            if step.kernel == "ferrite_moe_trellis_u4_down_grouped_m16_exact"
-                || step.kernel == "ferrite_w65_moe_dotrun_down"
-                || step.kernel == "ferrite_w75_moe_dotrun_down_pf"
-                || step.kernel == "ferrite_w92_moe_dotrun_down"
-                || step.kernel == "ferrite_w82_moe_dotrun_dn_m64"
-                || step.kernel == "ferrite_w83_moe_dotrun_dn_m128"
-                || step.kernel == "ferrite_w84_moe_dotrun_dn_m64_atomic"
-                || step.kernel == "ferrite_w84_moe_dotrun_dn_m128_atomic"
-                || step.kernel == "ferrite_w85_moe_dotrun_dn_m64_bf16"
-                || step.kernel == "ferrite_w85_moe_dotrun_dn_m128_bf16"
-                || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
-                || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic"
-            {
-                // Wave 29A: grp_in_slots == grp_out_slots (slot ids), the
-                // router weights ride the descriptor plane; Wave 32B: the
-                // weighted PLAIN store epilogue writes the per-slot plane
-                // (zero atomics; grp_tok_ids is ABI-only now, omitted in w85/w88 nt).
+            let layer_idx = step.layer.expect("layer");
+            let dn_stride = bindings.moe_down_stride_for_layer(layer_idx);
+            if matches!(
+                step.kernel,
+                "ferrite_moe_i8_down_grouped_m16_f32"
+                    | "ferrite_moe_i8_down_grouped_m64_f32"
+                    | "ferrite_moe_i8_down_grouped_m128_f32"
+                    | "ferrite_moe_i8_down_grouped_m64_bf16"
+                    | "ferrite_moe_i8_down_grouped_m128_bf16"
+            ) {
+                args.push(p(&scratch.moe_mid_i8));
+                args.push(p(&scratch.moe_mid_scales));
+                args.push(l.moe_down_base);
+                args.push(bindings.scale_addr_or_fallback(l.moe_down_base, l.moe_down_base));
                 args.push(p(&scratch.grp_exp_ids));
                 args.push(p(&scratch.grp_counts));
                 args.push(p(&scratch.grp_out_slots));
-                if !matches!(
-                    step.kernel,
-                    "ferrite_w85_moe_dotrun_dn_m64_bf16"
-                        | "ferrite_w85_moe_dotrun_dn_m128_bf16"
-                        | "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
-                ) {
-                    args.push(p(&scratch.grp_tok_ids));
-                }
                 args.push(p(&scratch.grp_weights));
-            } else {
-                args.push(p(&scratch.router_ids));
-                args.push(p(&scratch.router_weights));
-                args.push(p(&scratch.slot_tok_ids));
-            }
-            if matches!(
-                step.kernel,
-                "ferrite_w84_moe_dotrun_dn_m64_atomic" | "ferrite_w84_moe_dotrun_dn_m128_atomic"
-            ) {
-                args.push(p(&scratch.shexp_down_f32));
-            } else if step.kernel == "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic" {
-                args.push(p(&scratch.moe_combined_f32));
-            } else {
                 args.push(p(&scratch.moe_slot_f32));
+                args.push(hidden as u32);
+                args.push(MOE_INTER_DIM_EXACT);
+                args.push(dn_stride);
+            } else {
+                args.push(p(&scratch.moe_mid_i8));
+                args.push(p(&scratch.moe_mid_scales));
+                args.push(l.moe_down_base);
+                args.push(bindings.scale_addr_or_fallback(l.moe_down_base, l.moe_down_base));
+                args.push(0u64); // colf = nullptr
+                if step.kernel == "ferrite_moe_trellis_u4_down_grouped_m16_exact"
+                    || step.kernel == "ferrite_w65_moe_dotrun_down"
+                    || step.kernel == "ferrite_w75_moe_dotrun_down_pf"
+                    || step.kernel == "ferrite_w92_moe_dotrun_down"
+                    || step.kernel == "ferrite_w82_moe_dotrun_dn_m64"
+                    || step.kernel == "ferrite_w83_moe_dotrun_dn_m128"
+                    || step.kernel == "ferrite_w84_moe_dotrun_dn_m64_atomic"
+                    || step.kernel == "ferrite_w84_moe_dotrun_dn_m128_atomic"
+                    || step.kernel == "ferrite_w85_moe_dotrun_dn_m64_bf16"
+                    || step.kernel == "ferrite_w85_moe_dotrun_dn_m128_bf16"
+                    || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
+                    || step.kernel == "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic"
+                {
+                    // Wave 29A: grp_in_slots == grp_out_slots (slot ids), the
+                    // router weights ride the descriptor plane; Wave 32B: the
+                    // weighted PLAIN store epilogue writes the per-slot plane
+                    // (zero atomics; grp_tok_ids is ABI-only now, omitted in w85/w88 nt).
+                    args.push(p(&scratch.grp_exp_ids));
+                    args.push(p(&scratch.grp_counts));
+                    args.push(p(&scratch.grp_out_slots));
+                    if !matches!(
+                        step.kernel,
+                        "ferrite_w85_moe_dotrun_dn_m64_bf16"
+                            | "ferrite_w85_moe_dotrun_dn_m128_bf16"
+                            | "ferrite_w88_moe_dotrun_dn_m128_bf16_nt"
+                    ) {
+                        args.push(p(&scratch.grp_tok_ids));
+                    }
+                    args.push(p(&scratch.grp_weights));
+                } else {
+                    args.push(p(&scratch.router_ids));
+                    args.push(p(&scratch.router_weights));
+                    args.push(p(&scratch.slot_tok_ids));
+                }
+                if matches!(
+                    step.kernel,
+                    "ferrite_w84_moe_dotrun_dn_m64_atomic" | "ferrite_w84_moe_dotrun_dn_m128_atomic"
+                ) {
+                    args.push(p(&scratch.shexp_down_f32));
+                } else if step.kernel == "ferrite_w88_moe_dotrun_dn_m128_pk_bf16_atomic" {
+                    args.push(p(&scratch.moe_combined_f32));
+                } else {
+                    args.push(p(&scratch.moe_slot_f32));
+                }
+                args.push(hidden as u32);
+                args.push(MOE_INTER_DIM_EXACT);
+                args.push(dn_stride);
             }
-            args.push(hidden as u32);
-            args.push(MOE_INTER_DIM_EXACT);
-            args.push(bindings.moe_down_stride_bytes);
         }
         PlanPhase::ExactShexpGate => {
             let l = layer.expect("layer");
@@ -5085,7 +5174,10 @@ pub(crate) fn pack_exact_args(
             } else {
                 // Wave 32B: the slot-plane twin — the kernel folds the token's
                 // top_k moe_slot_f32 rows in strict ascending order (6 args).
-                let (moe_ptr, moe_topk) = if ctx.pk_moe && t <= 16 {
+                let ffn_layer = step.layer.expect("layer");
+                let layer_pk_moe =
+                    ctx.pk_moe && t <= 16 && !bindings.layer_uses_i8_moe(ffn_layer);
+                let (moe_ptr, moe_topk) = if layer_pk_moe {
                     (p(&scratch.moe_combined_f32), 1u32)
                 } else {
                     (p(&scratch.moe_slot_f32), ctx.cfg.experts_top_k as u32)
@@ -6260,6 +6352,9 @@ pub struct Gfx1201LiveBackend {
     rt_qsa_bvh8_pages: usize,
     /// `f32::to_bits()` radius used when building `rt_qsa_bvh8_layers`.
     rt_qsa_bvh8_radius_bits: u32,
+    /// FNV-1a hash of logical->physical `host_page_tables[slot][..rt_qsa_bvh8_pages]`
+    /// when `rt_qsa_bvh8_layers` was built (`0` when empty or non-paged).
+    rt_qsa_bvh8_pt_hash: u64,
     /// Module #4A device-resident 2:4 sparse SWMMAC projection weights (empty = 0 B when off).
     swmmac_24_layers: HashMap<(usize, Swmmac24ProjKind), Swmmac24DeviceLayer>,
     /// Module #3 coherent R9700 <-> Zen 5 cold-MoE runtime (`None` = 0 B when off).
@@ -6646,6 +6741,7 @@ impl Gfx1201LiveBackend {
             rt_qsa_bvh8_slot: None,
             rt_qsa_bvh8_pages: 0,
             rt_qsa_bvh8_radius_bits: 0,
+            rt_qsa_bvh8_pt_hash: 0,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -6975,6 +7071,7 @@ impl Gfx1201LiveBackend {
             rt_qsa_bvh8_slot: None,
             rt_qsa_bvh8_pages: 0,
             rt_qsa_bvh8_radius_bits: 0,
+            rt_qsa_bvh8_pt_hash: 0,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -7427,17 +7524,26 @@ impl Gfx1201LiveBackend {
         self.exact_graph_seen.insert(key, count);
     }
 
-    fn w92_plan_options(&self) -> ForwardPlanOptions {
-        let (gdn_in_proj_affine_i8, qsa_qg_proj_affine_i8) = self
-            .bindings
-            .as_ref()
-            .map(|b| (b.gdn_in_proj_affine_i8, b.qsa_qg_proj_affine_i8))
-            .unwrap_or((false, false));
+    pub fn w92_plan_options(&self) -> ForwardPlanOptions {
+        let (gdn_in_proj_affine_i8, qsa_qg_proj_affine_i8, moe_gate_up_i8_mask, moe_down_i8_mask) =
+            self.bindings
+                .as_ref()
+                .map(|b| {
+                    (
+                        b.gdn_in_proj_affine_i8,
+                        b.qsa_qg_proj_affine_i8,
+                        b.moe_gate_up_i8_mask,
+                        b.moe_down_i8_mask,
+                    )
+                })
+                .unwrap_or((false, false, 0, 0));
         ForwardPlanOptions {
             use_w92_pk_moe_lowt: self.w92_pk_moe_lowt,
             use_w92_moe_prefetch: self.w92_moe_prefetch,
             gdn_in_proj_affine_i8,
             qsa_qg_proj_affine_i8,
+            moe_gate_up_i8_mask,
+            moe_down_i8_mask,
         }
     }
 
@@ -8779,6 +8885,12 @@ impl Gfx1201LiveBackend {
             }
         }
         self.host_page_tables[slot][..pages.len()].copy_from_slice(pages);
+        if self.rt_qsa_bvh8_slot == Some(slot)
+            && (pages.len() < self.rt_qsa_bvh8_pages
+                || fnv1a_u32_slice(&pages[..self.rt_qsa_bvh8_pages]) != self.rt_qsa_bvh8_pt_hash)
+        {
+            self.clear_rt_qsa_bvh8();
+        }
         let bytes = pages.len() * std::mem::size_of::<u32>();
         let dev_off = (slot * pool_pages * std::mem::size_of::<u32>()) as u64;
         let sh = self.stream.handle();
@@ -9139,6 +9251,7 @@ impl Gfx1201LiveBackend {
         }
         self.prestaged_qsa_ctrl = None;
         self.prestaged_ctrl_snapshot = None;
+        self.clear_rt_qsa_bvh8_for_slot(slot);
         Ok(())
     }
 
@@ -10407,6 +10520,7 @@ impl Gfx1201LiveBackend {
             }
         }
         self.rt.stream_synchronize(sh)?;
+        self.clear_rt_qsa_bvh8();
         Ok(())
     }
 
@@ -11832,6 +11946,7 @@ impl Gfx1201LiveBackend {
             rt_qsa_bvh8_slot: None,
             rt_qsa_bvh8_pages: 0,
             rt_qsa_bvh8_radius_bits: 0,
+            rt_qsa_bvh8_pt_hash: 0,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -16653,13 +16768,13 @@ impl Gfx1201LiveBackend {
         // hardware stochastic rounding (`v_cvt_sr_fp8_f32`). Unrelated prompts fall
         // below `tau` and take the uniform workgroup early exit with 0 interference.
         let default_a_scale = 0.002f32;
-        let default_b_scale = 0.01f32;
+        let default_b_scale = 0.015f32;
         let default_tau = std::env::var("FERRITE_LORA_LIVE_TAU")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.50, 0.98))
-            .unwrap_or(0.88f32);
+            .unwrap_or(0.92f32);
 
         let mut a_fp8 = vec![0u8; weight_bytes];
         let mut b_fp8 = vec![0u8; weight_bytes];
@@ -16747,7 +16862,7 @@ impl Gfx1201LiveBackend {
                         .metadata
                         .get("active_rows")
                         .and_then(|v| v.parse::<usize>().ok())
-                        .unwrap_or(eff_rank)
+                        .unwrap_or(0)
                         .min(eff_rank);
                 }
             }
@@ -16963,14 +17078,23 @@ impl Gfx1201LiveBackend {
             }
         }
         st.active_rows = n;
+        st.b_fp8.fill(0);
         st.desc_words[14] = u32::from(st.active_delta) | ((n as u32) << 16);
         let a_ptr = st.a_fp8.as_ptr();
         let a_len = st.a_fp8.len();
+        let b_ptr = st.b_fp8.as_ptr();
+        let b_len = st.b_fp8.len();
         let flag = st.desc_words[14];
         self.rt.memcpy_htod_async(
             (side_base + LIVE_TTT_A_OFF as u64) as *mut std::ffi::c_void,
             a_ptr.cast(),
             a_len,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_htod_async(
+            (side_base + LIVE_TTT_B_OFF as u64) as *mut std::ffi::c_void,
+            b_ptr.cast(),
+            b_len,
             self.stream.handle(),
         )?;
         let flag_dev = side_base + (LIVE_TTT_DESC_SLOT * LORA_DESC_SLOT_BYTES + 14 * 4) as u64;
@@ -17210,16 +17334,26 @@ impl Gfx1201LiveBackend {
             }
         }
         rl.active_rows = n;
+        rl.b_fp8.fill(0);
         rl.desc_words[14] = u32::from(rl.active_delta) | ((n as u32) << 16);
         let a_ptr = rl.a_fp8.as_ptr();
         let a_len = rl.a_fp8.len();
         let a_off = rl.a_off;
+        let b_ptr = rl.b_fp8.as_ptr();
+        let b_len = rl.b_fp8.len();
+        let b_off = rl.b_off;
         let desc_slot = rl.desc_slot;
         let flag = rl.desc_words[14];
         self.rt.memcpy_htod_async(
             (side_base + a_off as u64) as *mut std::ffi::c_void,
             a_ptr.cast(),
             a_len,
+            self.stream.handle(),
+        )?;
+        self.rt.memcpy_htod_async(
+            (side_base + b_off as u64) as *mut std::ffi::c_void,
+            b_ptr.cast(),
+            b_len,
             self.stream.handle(),
         )?;
         let flag_dev = side_base + (desc_slot * LORA_DESC_SLOT_BYTES + 14 * 4) as u64;
@@ -17369,7 +17503,7 @@ impl Gfx1201LiveBackend {
                     cur_lr = (cur_lr * 1.10).min(0.50);
                 }
                 prev_checked_loss = ep_avg;
-                if ep >= 4 && loss_first > 1e-9 && ep_avg <= loss_first * 0.005 {
+                if ep >= 8 && loss_first > 1e-9 && ep_avg <= loss_first * 0.001 {
                     break;
                 }
             }
@@ -17432,34 +17566,43 @@ impl Gfx1201LiveBackend {
             } else {
                 1.0
             };
-            let mut keys: Vec<Vec<f32>> = Vec::with_capacity(n);
+            let mut keys: Vec<(usize, Vec<f32>)> = Vec::with_capacity(n);
             for r in 0..n {
                 let row = &rl.a_fp8[r * hidden..(r + 1) * hidden];
                 let mut k: Vec<f32> = row.iter().map(|&b| e4m3_to_f32(b) * rl.a_scale).collect();
                 let norm = k.iter().map(|&v| v * v).sum::<f32>().sqrt();
-                if norm > 1e-6 {
-                    for v in &mut k {
-                        *v /= norm;
-                    }
+                if norm <= 1e-6 {
+                    continue;
                 }
-                keys.push(k);
+                for v in &mut k {
+                    *v /= norm;
+                }
+                keys.push((r, k));
             }
             let out_gain = rl.scaling * rl.b_scale;
-            for k_i in &keys {
+            for &(_, ref k_i) in &keys {
                 let mut down = vec![0.0f32; n];
-                for (r, k_r) in keys.iter().enumerate() {
-                    let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
-                    down[r] = if gated_mode {
-                        if sim <= rl.tau {
-                            0.0
-                        } else if sim >= tau_hi {
+                if gated_mode {
+                    let mut best_r = 0usize;
+                    let mut best_sim = f32::NEG_INFINITY;
+                    for &(orig_r, ref k_r) in &keys {
+                        let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                        if sim > best_sim {
+                            best_sim = sim;
+                            best_r = orig_r;
+                        }
+                    }
+                    if best_sim > rl.tau {
+                        down[best_r] = if best_sim >= tau_hi {
                             1.0
                         } else {
-                            (sim - rl.tau) * inv_span
-                        }
-                    } else {
-                        sim
-                    };
+                            (best_sim - rl.tau) * inv_span
+                        };
+                    }
+                } else {
+                    for &(orig_r, ref k_r) in &keys {
+                        down[orig_r] = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                    }
                 }
                 let mut delta = vec![0.0f32; hidden];
                 for o in 0..hidden {
@@ -17638,7 +17781,12 @@ impl Gfx1201LiveBackend {
                     cur_lr = (cur_lr * 1.10).min(lr_max);
                 }
                 prev_checked_loss = ep_avg;
-                if ep >= 4 && loss_first > 1e-9 && ep_avg <= loss_first * 0.005 {
+                let stop_ok = if gated_mode {
+                    ep >= 8 && loss_first > 1e-9 && ep_avg <= loss_first * 0.001
+                } else {
+                    ep >= 4 && loss_first > 1e-9 && ep_avg <= loss_first * 0.005
+                };
+                if stop_ok {
                     break;
                 }
             }
@@ -17702,35 +17850,44 @@ impl Gfx1201LiveBackend {
         } else {
             1.0
         };
-        let mut keys: Vec<Vec<f32>> = Vec::with_capacity(n);
+        let mut keys: Vec<(usize, Vec<f32>)> = Vec::with_capacity(n);
         for r in 0..n {
             let row = &st.a_fp8[r * hidden..(r + 1) * hidden];
             let mut k: Vec<f32> = row.iter().map(|&b| e4m3_to_f32(b) * st.a_scale).collect();
             let norm = k.iter().map(|&v| v * v).sum::<f32>().sqrt();
-            if norm > 1e-6 {
-                for v in &mut k {
-                    *v /= norm;
-                }
+            if norm <= 1e-6 {
+                continue;
             }
-            keys.push(k);
+            for v in &mut k {
+                *v /= norm;
+            }
+            keys.push((r, k));
         }
         let out_gain = st.scaling * st.b_scale;
-        let mut pairs = Vec::with_capacity(n);
-        for k_i in &keys {
+        let mut pairs = Vec::with_capacity(keys.len());
+        for &(_, ref k_i) in &keys {
             let mut down = vec![0.0f32; n];
-            for (r, k_r) in keys.iter().enumerate() {
-                let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
-                down[r] = if gated_mode {
-                    if sim <= st.tau {
-                        0.0
-                    } else if sim >= tau_hi {
+            if gated_mode {
+                let mut best_r = 0usize;
+                let mut best_sim = f32::NEG_INFINITY;
+                for &(orig_r, ref k_r) in &keys {
+                    let sim: f32 = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                    if sim > best_sim {
+                        best_sim = sim;
+                        best_r = orig_r;
+                    }
+                }
+                if best_sim > st.tau {
+                    down[best_r] = if best_sim >= tau_hi {
                         1.0
                     } else {
-                        (sim - st.tau) * inv_span
-                    }
-                } else {
-                    sim
-                };
+                        (best_sim - st.tau) * inv_span
+                    };
+                }
+            } else {
+                for &(orig_r, ref k_r) in &keys {
+                    down[orig_r] = k_i.iter().zip(k_r.iter()).map(|(&a, &b)| a * b).sum();
+                }
             }
             let mut delta = vec![0.0f32; hidden];
             for o in 0..hidden {
@@ -17761,7 +17918,7 @@ impl Gfx1201LiveBackend {
             .and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.50, 0.98))
-            .unwrap_or(0.88f32);
+            .unwrap_or(0.92f32);
         let default_resid_tau = std::env::var("FERRITE_LORA_LIVE_RESID_TAU")
             .ok()
             .and_then(|v| v.parse::<f32>().ok())
@@ -17775,7 +17932,7 @@ impl Gfx1201LiveBackend {
             st.active_rows = 0;
             st.active_delta = false;
             st.a_scale = 0.002f32;
-            st.b_scale = 0.01f32;
+            st.b_scale = 0.015f32;
             st.tau = default_tau;
             st.desc_words[12] = st.a_scale.to_bits();
             st.desc_words[13] = st.b_scale.to_bits();
@@ -17791,7 +17948,7 @@ impl Gfx1201LiveBackend {
                 rl.active_delta = false;
                 rl.scaling = 0.0;
                 rl.a_scale = 0.002f32;
-                rl.b_scale = 0.01f32;
+                rl.b_scale = 0.015f32;
                 rl.tau = default_resid_tau;
                 rl.desc_words[6] = 0.0f32.to_bits();
                 rl.desc_words[12] = rl.a_scale.to_bits();
@@ -18154,12 +18311,24 @@ impl Gfx1201LiveBackend {
     /// Module #2: clear built device BVH8 layers (e.g. when resetting a sequence slot),
     /// evicting ONLY BVH8-dependent tapes while keeping prewarmed spec-verify tapes hot.
     pub fn clear_rt_qsa_bvh8(&mut self) {
-        if !self.rt_qsa_bvh8_layers.is_empty() || self.rt_qsa_bvh8_slot.is_some() {
+        if !self.rt_qsa_bvh8_layers.is_empty()
+            || self.rt_qsa_bvh8_slot.is_some()
+            || self.rt_qsa_bvh8_pt_hash != 0
+        {
             self.rt_qsa_bvh8_layers.clear();
             self.rt_qsa_bvh8_slot = None;
             self.rt_qsa_bvh8_pages = 0;
             self.rt_qsa_bvh8_radius_bits = 0;
+            self.rt_qsa_bvh8_pt_hash = 0;
             self.invalidate_bvh8_caches();
+        }
+    }
+
+    /// Module #2: clear device hardware BVH8 trees only when `slot` owns them
+    /// (preserves another concurrent slot's live BVH8 trees).
+    pub fn clear_rt_qsa_bvh8_for_slot(&mut self, slot: usize) {
+        if self.rt_qsa_bvh8_slot == Some(slot) {
+            self.clear_rt_qsa_bvh8();
         }
     }
 
@@ -18190,30 +18359,16 @@ impl Gfx1201LiveBackend {
         };
         let copy_pages = n_pages.min(max_pages);
         let radius_bits = box_radius.to_bits();
-        // Warm-turn fast path: if this slot already owns valid BVH8 trees at the
-        // same radius and <= 512 new pages were appended (scored directly via the
-        // unindexed tail retention loop inside `ferrite_rt_qsa_bvh8_select_top512_v1`),
-        // skip rebuild completely (`0.0 ms`).
-        if self.rt_qsa_bvh8_slot == Some(seq_slot)
-            && self.rt_qsa_bvh8_radius_bits == radius_bits
-            && copy_pages >= self.rt_qsa_bvh8_pages
-            && copy_pages - self.rt_qsa_bvh8_pages <= 512
-            && self.rt_qsa_bvh8_layers.len() == n_qsa_layers
-            && self.rt_qsa_bvh8_layers.iter().all(|l| l.is_some())
-        {
-            return Ok(0);
-        }
-
         // In paged QSA mode, resolve logical->physical page mapping via `host_page_tables[seq_slot]`.
-        let paged_pt: Option<Vec<usize>> = if self.paged_qsa_mode {
+        let paged_pt_u32: Option<Vec<u32>> = if self.paged_qsa_mode {
             self.host_page_tables.get(seq_slot).map(|pt| {
                 let mut map = Vec::with_capacity(copy_pages);
                 for lp in 0..copy_pages {
                     let phys = pt.get(lp).copied().unwrap_or(u32::MAX);
                     if phys != u32::MAX && (phys as usize) < max_pages {
-                        map.push(phys as usize);
+                        map.push(phys);
                     } else {
-                        map.push(lp);
+                        map.push(lp as u32);
                     }
                 }
                 map
@@ -18221,6 +18376,32 @@ impl Gfx1201LiveBackend {
         } else {
             None
         };
+        let pt_hash = paged_pt_u32
+            .as_deref()
+            .map_or(0u64, fnv1a_u32_slice);
+        let warm_pt_ok = if let Some(ref pt) = paged_pt_u32 {
+            pt.len() >= self.rt_qsa_bvh8_pages
+                && fnv1a_u32_slice(&pt[..self.rt_qsa_bvh8_pages]) == self.rt_qsa_bvh8_pt_hash
+        } else {
+            true
+        };
+        // Warm-turn fast path: if this slot already owns valid BVH8 trees at the
+        // same radius, identical physical page prefix, and <= 512 new pages were
+        // appended (scored directly via the unindexed tail retention loop inside
+        // `ferrite_rt_qsa_bvh8_select_top512_v1`), skip rebuild completely (`0.0 ms`).
+        if self.rt_qsa_bvh8_slot == Some(seq_slot)
+            && self.rt_qsa_bvh8_radius_bits == radius_bits
+            && copy_pages >= self.rt_qsa_bvh8_pages
+            && copy_pages - self.rt_qsa_bvh8_pages <= 512
+            && warm_pt_ok
+            && self.rt_qsa_bvh8_layers.len() == n_qsa_layers
+            && self.rt_qsa_bvh8_layers.iter().all(|l| l.is_some())
+        {
+            return Ok(0);
+        }
+
+        let paged_pt: Option<Vec<usize>> = paged_pt_u32
+            .map(|v| v.into_iter().map(|p| p as usize).collect());
         let max_phys_span = paged_pt
             .as_ref()
             .and_then(|m| m.iter().copied().max().map(|p| p + 1))
@@ -18319,6 +18500,7 @@ impl Gfx1201LiveBackend {
         self.rt_qsa_bvh8_slot = Some(seq_slot);
         self.rt_qsa_bvh8_pages = copy_pages;
         self.rt_qsa_bvh8_radius_bits = radius_bits;
+        self.rt_qsa_bvh8_pt_hash = pt_hash;
         self.invalidate_bvh8_caches();
         Ok(n_qsa_layers)
     }
@@ -19093,6 +19275,18 @@ impl ExecutionBackend for Gfx1201LiveBackend {
         self.steps += 1;
         Ok(self.samples_host[..n_rows].to_vec())
     }
+}
+
+/// Fast deterministic FNV-1a hash of a page-table slice used to detect when a
+/// slot's logical->physical mapping diverges from the resident RT-QSA BVH8 trees.
+#[inline]
+fn fnv1a_u32_slice(vals: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &v in vals {
+        h ^= v as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 // ---------------------------------------------------------------------------
@@ -20011,9 +20205,11 @@ long fake_get(const char* name) {{
         // + Wave 99 E17B (+1: ferrite_w99_moe_build_groups_m128_atomic)
         // + Live Micro-TTT (+1: ferrite_lora_fp8_pre_lm_head_v1)
         // + Resident AQL Multi-Layer FP8 LoRA (+1: ferrite_lora_fp8_resident_v1)
-        // + On-Card Multi-Layer Residual FP8 Micro-TTT (+1: ferrite_lora_fp8_resid_ttt_v1).
-        // -> 303 entry points.
-        assert_eq!(names.len(), 303, "the manifest carries 303 entry points");
+        // + On-Card Multi-Layer Residual FP8 Micro-TTT (+1: ferrite_lora_fp8_resid_ttt_v1)
+        // + Per-Layer Mixed-Precision AffineI8Bf16 MoE (+8: gate_up m16/m64/m128,
+        //   down m16/m64/m128 f32, down m64/m128 bf16).
+        // -> 311 entry points.
+        assert_eq!(names.len(), 311, "the manifest carries 311 entry points");
         let table = LoadedKernelTable::load_from_paths(
             &rt,
             &fake_module_specs()
@@ -20022,7 +20218,7 @@ long fake_get(const char* name) {{
                 .collect::<Vec<_>>(),
         )
         .expect("load_from_paths must resolve every entry point");
-        assert_eq!(table.len(), 303);
+        assert_eq!(table.len(), 311);
         assert!(!table.is_empty());
         for name in &names {
             let func = table.kernel(name).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -24566,7 +24762,7 @@ long fake_get(const char* name) {{
 
         let block_cases = [
             ("ferrite_w91_shexp_gate_up_silu_wmma_t16", 256u32, true),
-            ("ferrite_w91_shexp_fwht_down_f32_wmma_t16", 128u32, true),
+            ("ferrite_w91_shexp_fwht_down_f32_wmma_t16", 256u32, true),
             ("ferrite_w91_dense_bf16_proj_wmma_t16", 256u32, true),
             ("ferrite_w91_router_topk8_wmma_fused_buildgrp", 256u32, false),
         ];
@@ -24618,7 +24814,7 @@ long fake_get(const char* name) {{
                         lora_slot: None,
                     },
                     [128, 1, 1],
-                    [128, 1, 1],
+                    [256, 1, 1],
                     7usize,
                 ),
                 (
@@ -25798,5 +25994,44 @@ long fake_get(const char* name) {{
             rec_iu4.iter().any(|s| s.kernel == SWMMAC_24_IU4_GEMM_BF16_KERNEL && s.layer == Some(3) && s.args.count() == 9),
             "layer 3 ExactQsaQgProj at T=16 must dispatch row-major BF16 2:4 INT4 SWMMAC"
         );
+
+        // 4. Module #2 BVH8 lifecycle safety: slot reset and mismatched page-table
+        //    upload must immediately clear stale BVH8 trees so the next prompt's
+        //    prefill never dispatches a prior session's BVH8 trees.
+        let pt_a: Vec<u32> = (0..64).collect();
+        backend
+            .upload_page_table_slot(0, &pt_a)
+            .expect("upload pt_a");
+        backend.rt_qsa_bvh8_slot = Some(0);
+        backend.rt_qsa_bvh8_pages = 64;
+        backend.rt_qsa_bvh8_pt_hash = fnv1a_u32_slice(&pt_a);
+        // Clearing an unrelated slot preserves slot 0's live BVH8 trees.
+        backend.clear_rt_qsa_bvh8_for_slot(1);
+        assert_eq!(backend.rt_qsa_bvh8_ready_layers(), cfg.n_layers / 4);
+        // Warm-turn page-table extension with identical prefix keeps slot 0's BVH8 warm.
+        let pt_a_warm: Vec<u32> = (0..72).collect();
+        backend
+            .upload_page_table_slot(0, &pt_a_warm)
+            .expect("upload warm pt_a");
+        assert_eq!(backend.rt_qsa_bvh8_ready_layers(), cfg.n_layers / 4);
+        // Mismatched page table on slot 0 invalidates stale BVH8 immediately.
+        let pt_b: Vec<u32> = (100..164).collect();
+        backend
+            .upload_page_table_slot(0, &pt_b)
+            .expect("upload pt_b");
+        assert_eq!(backend.rt_qsa_bvh8_ready_layers(), 0);
+        assert_eq!(backend.rt_qsa_bvh8_slot, None);
+        // Re-install BVH8 on slot 0 and confirm `reset_decode_slot(0)` clears it.
+        for q in 0..(cfg.n_layers / 4) {
+            backend
+                .rebuild_rt_qsa_bvh8_layer(q, &dummy_k, 64, 0.20)
+                .expect("rebuild BVH8 layer after clear");
+        }
+        backend.rt_qsa_bvh8_slot = Some(0);
+        backend.rt_qsa_bvh8_pages = 64;
+        backend.rt_qsa_bvh8_pt_hash = fnv1a_u32_slice(&pt_b);
+        backend.reset_decode_slot(0).expect("reset_decode_slot 0");
+        assert_eq!(backend.rt_qsa_bvh8_ready_layers(), 0);
+        assert_eq!(backend.rt_qsa_bvh8_slot, None);
     }
 }
