@@ -1889,6 +1889,10 @@ struct ServeState {
     /// Per-layer bounded replay buffers for on-card multi-layer QSA residual
     /// FP8 Micro-TTT (`Layers [27, 31, 35, 39]`).
     ttt_resid_replay: [Vec<(Vec<f32>, Vec<f32>)>; 4],
+    /// Tracks `(slot, n_pages, fnv1a_page_gens)` owning the currently loaded
+    /// RT-QSA BVH8 trees so stale trees from a prior session never pollute prefill
+    /// or full-cache-hit decode, while same-session warm turns still reuse in 0 ms.
+    bvh8_owner_sig: Option<(usize, usize, u64)>,
     /// Keeps the per-slot DFlash2 scratch VRAM allocations alive for the
     /// lifetime of `runners`.
     _sbufs: Vec<ferrite_hal::hip_ffi::VramBuffer>,
@@ -2639,6 +2643,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         lm_head_scales,
         ttt_replay: initial_ttt_replay,
         ttt_resid_replay: initial_ttt_resid_replay,
+        bvh8_owner_sig: None,
         _sbufs: sbufs,
         _bbuf: bbuf,
         _token_embd_pin: token_embd_pin,
@@ -3280,7 +3285,8 @@ fn extract_prev_assistant_spans(
             && sb.len() >= 20
             && sa[sa.len() - 20..] == sb[sb.len() - 20..];
         let post_same = pa.len() >= 12 && pb.len() >= 12 && pa == pb;
-        prefix_same || tail_same || post_same
+        let exact_same = sa.len() >= 4 && sa == sb;
+        prefix_same || tail_same || post_same || exact_same
     };
     let mut prev_already_looped = false;
     // Detect Period-1 (`0 == 1`), Period-2 (`0 == 2` or `1 == 3`), or Period-3 (`0 == 3` etc.)
@@ -3346,7 +3352,14 @@ fn detect_inter_turn_copy_bans(
         if span.is_empty() {
             continue;
         }
-        let think_min = if prev_already_looped { 8 } else { 12 };
+        let think_end = think_close_id
+            .and_then(|cid| span.iter().position(|&t| t == cid))
+            .unwrap_or(span.len());
+        let think_min = if prev_already_looped {
+            3usize.min(think_end.max(1))
+        } else {
+            12
+        };
         if in_think && n >= think_min && n < span.len() && committed == &span[..n] {
             bans.push_unique(span[n]);
         }
@@ -3510,6 +3523,9 @@ fn verify_sequence_block_with_inter_turn<'a>(
     think_tokens: u32,
     budget: usize,
     repeat_cycle: Option<VerbatimRepeatCycle>,
+    committed: &[u32],
+    recent_turns: &[(Vec<u32>, Vec<u32>)],
+    prev_already_looped: bool,
     inter_turn_bans: InterTurnBans,
     loop_breaks: &mut u32,
     inter_turn_breaks: &mut u32,
@@ -3564,7 +3580,7 @@ fn verify_sequence_block_with_inter_turn<'a>(
         step_emitted.truncate(n_commit);
         return (0, n_commit, false);
     }
-    verify_sequence_block(
+    let (k_acc, n_commit, force_stop) = verify_sequence_block(
         block,
         out,
         row_base,
@@ -3580,12 +3596,92 @@ fn verify_sequence_block_with_inter_turn<'a>(
         budget,
         repeat_cycle,
         loop_breaks,
-        fill_topk,
+        &mut fill_topk,
         token_text,
         cands_buf,
         dist_buf,
         step_emitted,
-    )
+    );
+    // Mid-block inter-turn guard: prevent a multi-token speculative accept from
+    // jumping past a short `<think>` verbatim copy (e.g. Period-3 7-token `<think>`)
+    // or crossing `</think>` directly into a banned `<tool_call>` inside one block.
+    if !force_stop
+        && repeat_cycle.is_none()
+        && !recent_turns.is_empty()
+        && *inter_turn_breaks < 8
+        && step_emitted.len() > 1
+        && (prev_already_looped
+            || committed
+                .first()
+                .is_some_and(|t| recent_turns[0].0.first() == Some(t)))
+    {
+        let mut sim_committed = Vec::with_capacity(committed.len() + step_emitted.len());
+        sim_committed.extend_from_slice(committed);
+        let mut sim_in_think = in_think;
+        for i in 1..step_emitted.len() {
+            let prev_tok = step_emitted[i - 1];
+            sim_committed.push(prev_tok);
+            if Some(prev_tok) == think_open_id {
+                sim_in_think = true;
+            } else if Some(prev_tok) == think_close_id {
+                sim_in_think = false;
+            }
+            let mid_bans = detect_inter_turn_copy_bans(
+                &sim_committed,
+                recent_turns,
+                prev_already_looped,
+                sim_in_think,
+                think_close_id,
+            );
+            if !mid_bans.is_empty() && mid_bans.contains(step_emitted[i]) {
+                if track_seen {
+                    for &dropped in &step_emitted[i..] {
+                        if let Some(cnt) = seen_tokens.get_mut(&dropped) {
+                            if *cnt <= 1 {
+                                seen_tokens.remove(&dropped);
+                            } else {
+                                *cnt -= 1;
+                            }
+                        }
+                    }
+                }
+                *inter_turn_breaks = inter_turn_breaks.saturating_add(1);
+                *loop_breaks = loop_breaks.saturating_add(1);
+                let alt = if sim_in_think
+                    && *inter_turn_breaks >= 4
+                    && let Some(close_id) = think_close_id
+                {
+                    close_id
+                } else {
+                    fill_topk(row_base + i, cands_buf);
+                    cands_buf.retain(|&(id, _)| !mid_bans.contains(id));
+                    if use_sampling {
+                        sample_from_topk_with_buf(
+                            cands_buf,
+                            params,
+                            seen_tokens,
+                            None,
+                            rng_state,
+                            out[row_base + i].0,
+                            dist_buf,
+                        )
+                    } else {
+                        cands_buf
+                            .iter()
+                            .max_by(|a, b| a.1.total_cmp(&b.1))
+                            .map_or(out[row_base + i].0, |&(id, _)| id)
+                    }
+                };
+                step_emitted[i] = alt;
+                step_emitted.truncate(i + 1);
+                if track_seen {
+                    note_seen_token(seen_tokens, alt);
+                }
+                return (i, i + 1, false);
+            }
+        }
+    }
+    (k_acc, n_commit, force_stop)
 }
 
 /// Shared per-sequence speculative block verifier for BOTH `C=1` (`row_base = 0`)
@@ -4416,6 +4512,16 @@ fn apply_prefix_hit_to_slot(
                         .map_err(|e| {
                             SchedulerError::Global(format!("upload_page_table_slot {slot}: {e}"))
                         })?;
+                    if let Some((owner_slot, bvh_pages, owner_sig)) = st.bvh8_owner_sig
+                        && owner_slot == slot
+                    {
+                        let still_valid = vram_pages.len() >= bvh_pages
+                            && hash_page_gens(&vram_pages[..bvh_pages]) == owner_sig;
+                        if !still_valid {
+                            st.backend.clear_rt_qsa_bvh8_for_slot(slot);
+                            st.bvh8_owner_sig = None;
+                        }
+                    }
                     let ckpt_slot = &st.prefix.slots[slot_idx];
                     st.backend
                         .restore_recurrent_checkpoint_slot(slot, &ckpt_slot.ckpt)
@@ -4491,6 +4597,7 @@ fn apply_prefix_hit_to_slot(
                                     ))
                                 })?;
                         }
+                        st.bvh8_owner_sig = None;
                         let ram_load_ms = t_l.elapsed().as_secs_f64() * 1000.0;
                         let snap = st
                             .kv_pool
@@ -4549,6 +4656,9 @@ fn apply_prefix_hit_to_slot(
     st.backend
         .reset_decode_slot(slot)
         .map_err(|e| SchedulerError::Global(format!("reset_decode_slot {slot}: {e}")))?;
+    if st.bvh8_owner_sig.is_some_and(|(s, _, _)| s == slot) {
+        st.bvh8_owner_sig = None;
+    }
     Dflash2Runner::reset_slot_context_state(&mut st.runners, slot, other_active)
         .map_err(|e| SchedulerError::Global(format!("reset_slot_context_state cold {slot}: {e}")))?;
     Ok(PrefixApplyOutcome {
@@ -4880,6 +4990,71 @@ fn admit_pending_requests(
     Ok(())
 }
 
+/// Deterministic FNV-1a hash of `(phys_page, page_gen)` pairs so BVH8 warm-turn
+/// reuse distinguishes a true same-session prefix hit from a different session
+/// that reused identical physical page indices after eviction.
+#[inline]
+fn hash_page_gens(gens: &[(u32, u64)]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &(phys, page_gen) in gens {
+        h ^= phys as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        h ^= page_gen;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Sync or clear Module #2 (`FERRITE_RT_QSA_BVH8=1`) hardware BVH8 trees for
+/// `slot` right before entering Decode (handles BOTH chunked prefill completion
+/// and exact full-prompt VRAM/RAM prefix hits).
+fn sync_or_clear_rt_qsa_bvh8(st: &mut ServeState, slot: usize, hi: usize) {
+    if !st.backend.rt_qsa_bvh8_enabled() {
+        return;
+    }
+    let min_toks = bvh8_auto_sync_min_tokens();
+    if hi >= min_toks {
+        let n_pages = hi / 4;
+        let radius = st.backend.rt_qsa_bvh8_radius();
+        let gens = st
+            .kv_pool
+            .snapshot_page_gens(slot as u32, n_pages)
+            .ok()
+            .filter(|g| g.len() == n_pages);
+        let warm_ok = gens.as_ref().is_some_and(|g| {
+            st.bvh8_owner_sig.is_some_and(|(s, p, osig)| {
+                s == slot
+                    && n_pages >= p
+                    && n_pages - p <= 512
+                    && hash_page_gens(&g[..p]) == osig
+            })
+        });
+        if !warm_ok {
+            st.backend.clear_rt_qsa_bvh8();
+            st.bvh8_owner_sig = None;
+        }
+        let t_bvh = std::time::Instant::now();
+        match st.backend.sync_rt_qsa_bvh8_from_device(slot, n_pages, radius) {
+            Ok(n) if n > 0 => {
+                if let Some(ref g) = gens {
+                    st.bvh8_owner_sig = Some((slot, n_pages, hash_page_gens(g)));
+                }
+                eprintln!(
+                    "ferrited serve: RT-QSA BVH8 synced {n}/10 layers for slot={slot} ({n_pages} pages, R={radius:.2}) in {:.1} ms",
+                    t_bvh.elapsed().as_secs_f64() * 1e3
+                );
+            }
+            Ok(_) => {}
+            Err(e) => eprintln!("ferrited serve: RT-QSA BVH8 sync skipped (non-fatal): {e}"),
+        }
+    } else {
+        st.backend.clear_rt_qsa_bvh8_for_slot(slot);
+        if st.bvh8_owner_sig.is_some_and(|(s, _, _)| s == slot) {
+            st.bvh8_owner_sig = None;
+        }
+    }
+}
+
 /// Finalize prefill on `slot`: stream `first`, save end-of-prompt checkpoint,
 /// immediately ingest final DFlash2 taps (before `st.taps_dev` can be used by
 /// another slot), seed listed draft vocab & suffix drafter, and transition to
@@ -4955,6 +5130,7 @@ fn finish_prefill_to_decode(
     }
 
     if need_decode {
+        sync_or_clear_rt_qsa_bvh8(st, slot, hi);
         if let Some((base_off, start_pos, len, row_stride)) = pending_final_ingest {
             for (row_off, n, end) in
                 prefill_ingest_slices(start_pos, len, INGEST_PREFILL_MAX_T, row_stride)
@@ -5309,27 +5485,6 @@ fn step_prefill_chunk(
                 slot,
                 msg: format!("kv_pool set_committed_len final: {e}"),
             })?;
-        // Module #2 (`FERRITE_RT_QSA_BVH8=1`): rebuild device hardware BVH8 trees
-        // automatically after ultra-long prefills (>= `bvh8_auto_sync_min_tokens()`),
-        // or clear stale trees on shorter prompts so decode never uses a previous slot's BVH8.
-        if st.backend.rt_qsa_bvh8_enabled() {
-            let min_toks = bvh8_auto_sync_min_tokens();
-            if hi >= min_toks {
-                let n_pages = hi / 4;
-                let radius = st.backend.rt_qsa_bvh8_radius();
-                let t_bvh = std::time::Instant::now();
-                match st.backend.sync_rt_qsa_bvh8_from_device(slot, n_pages, radius) {
-                    Ok(n) if n > 0 => eprintln!(
-                        "ferrited serve: RT-QSA BVH8 synced {n}/10 layers for slot={slot} ({n_pages} pages, R={radius:.2}) in {:.1} ms",
-                        t_bvh.elapsed().as_secs_f64() * 1e3
-                    ),
-                    Ok(_) => {}
-                    Err(e) => eprintln!("ferrited serve: RT-QSA BVH8 sync skipped (non-fatal): {e}"),
-                }
-            } else {
-                st.backend.clear_rt_qsa_bvh8();
-            }
-        }
         let df_window_start = prompt_len.saturating_sub(DF_WINDOW);
         let pending_final_ingest = if should_ingest_prefill_chunk(hi, prompt_len, DF_WINDOW) {
             let skip = df_window_start.saturating_sub(start);
@@ -6142,6 +6297,9 @@ fn step_decode_c1(
         seq.think_tokens,
         budget,
         repeat_cycle,
+        &seq.committed,
+        &seq.recent_asst_turns,
+        seq.prev_already_looped,
         inter_turn_bans,
         &mut seq.loop_breaks,
         &mut seq.inter_turn_breaks,
@@ -7027,6 +7185,9 @@ fn step_decode_batch(
             seq.think_tokens,
             budget,
             repeat_cycle,
+            &seq.committed,
+            &seq.recent_asst_turns,
+            seq.prev_already_looped,
             inter_turn_bans,
             &mut seq.loop_breaks,
             &mut seq.inter_turn_breaks,
@@ -12340,6 +12501,9 @@ mod tests {
             10,
             512,
             None,
+            &think_body[..8],
+            &turns,
+            true,
             test_bans,
             &mut loop_breaks,
             &mut it_breaks,
@@ -12359,6 +12523,158 @@ mod tests {
         assert_eq!(emitted, vec![777]);
         assert_eq!(it_breaks, 1);
         assert_eq!(loop_breaks, 1);
+    }
+
+    #[test]
+    fn short_think_period3_loop_breaks_mid_spec_block() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+        let im_end = Some(151645u32);
+
+        // Model a 7-token `<think>` Period-3 cycle (`Step A: inspect alpha status.`)
+        // followed by a 16-token tool call.
+        let think_a: Vec<u32> = vec![10, 11, 12, 13, 14, 15, 16];
+        let tool_a: Vec<u32> = (200..216).collect();
+        let think_b: Vec<u32> = vec![10, 21, 12, 23, 24, 25];
+        let tool_b: Vec<u32> = (300..316).collect();
+        let think_c: Vec<u32> = vec![10, 31, 12, 33, 34, 35];
+        let tool_c: Vec<u32> = (400..416).collect();
+        let mut prompt = vec![1u32, 2, 3];
+        for _ in 0..2 {
+            for (th, tl) in [(&think_a, &tool_a), (&think_b, &tool_b), (&think_c, &tool_c)] {
+                prompt.push(151667);
+                prompt.extend_from_slice(th);
+                prompt.push(151668);
+                prompt.extend_from_slice(tl);
+                prompt.push(151645);
+            }
+        }
+        prompt.push(151667);
+
+        let (turns, looped) = extract_prev_assistant_spans(&prompt, open, close, im_end);
+        assert!(looped, "Period-3 short-<think> cycle must set prev_already_looped");
+        // Direct check at n = 3 (`[10, 11, 12]`) must ban token 13 BEFORE 7-token `<think>` finishes.
+        assert_eq!(
+            detect_inter_turn_copy_bans(&think_a[..3], &turns, true, true, close).as_slice(),
+            &[13]
+        );
+        // Non-looped history keeps `think_min = 12` untouched.
+        assert!(detect_inter_turn_copy_bans(&think_a[..3], &turns, false, true, close).is_empty());
+
+        // Simulate Step 1 greedy speculative verify where committed = `[10]` (n=1, so pos-0 bans
+        // are empty) and DFlash2 speculatively drafts the entire remaining 7-token `<think>` + `</think>`!
+        let committed = vec![10u32];
+        let block = vec![10u32, 11, 12, 13, 14, 15, 16, 151668];
+        let out: Vec<(u32, f32)> = vec![
+            (11, 12.0),
+            (12, 12.0),
+            (13, 12.0),
+            (14, 12.0),
+            (15, 12.0),
+            (16, 12.0),
+            (151668, 12.0),
+            (200, 12.0),
+        ];
+        let params = SamplingParams {
+            temperature: 0.0,
+            ..SamplingParams::default()
+        };
+        let mut seen = std::collections::HashMap::new();
+        let mut rng = 42u64;
+        let mut loop_breaks = 0u32;
+        let mut it_breaks = 0u32;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+        let pos0_bans = detect_inter_turn_copy_bans(&committed, &turns, true, true, close);
+        assert!(pos0_bans.is_empty());
+        let (k, nc, stop) = verify_sequence_block_with_inter_turn(
+            &block,
+            &out,
+            0,
+            false,
+            &params,
+            false,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            1,
+            512,
+            None,
+            &committed,
+            &turns,
+            true,
+            pos0_bans,
+            &mut loop_breaks,
+            &mut it_breaks,
+            |row, buf| {
+                buf.clear();
+                assert_eq!(row, 2, "must resample exact mid-block row predicting token 13");
+                buf.push((13, 12.0));
+                buf.push((888, 9.5));
+            },
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(!stop);
+        assert_eq!(k, 2, "must accept tokens 11, 12 and break before copying 13");
+        assert_eq!(nc, 3);
+        assert_eq!(emitted, vec![11, 12, 888]);
+        assert_eq!(it_breaks, 1);
+
+        // Also verify mid-block `</think>` -> `<tool_call>` crossing is caught inside one block!
+        let committed2 = vec![900u32, 901];
+        let block2 = vec![901u32, 151668, 200, 201];
+        let out2 = vec![(151668, 12.0), (200, 12.0), (201, 12.0), (202, 12.0)];
+        let mut emitted2 = Vec::new();
+        let (k2, nc2, stop2) = verify_sequence_block_with_inter_turn(
+            &block2,
+            &out2,
+            0,
+            false,
+            &params,
+            false,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            true,
+            2,
+            512,
+            None,
+            &committed2,
+            &turns,
+            true,
+            InterTurnBans::default(),
+            &mut loop_breaks,
+            &mut it_breaks,
+            |row, buf| {
+                buf.clear();
+                assert_eq!(row, 1, "must resample token 0 after </think> mid-block");
+                buf.push((200, 12.0));
+                buf.push((300, 11.0));
+                buf.push((400, 10.0));
+                buf.push((999, 8.0));
+            },
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted2,
+        );
+        assert!(!stop2);
+        assert_eq!(k2, 1);
+        assert_eq!(nc2, 2);
+        assert_eq!(emitted2, vec![151668, 999]);
+        assert_eq!(it_breaks, 2);
+
+        // Verify page-generation signature distinguishes reused physical pages.
+        let s1 = hash_page_gens(&[(0, 1), (1, 1), (2, 1)]);
+        let s2 = hash_page_gens(&[(0, 2), (1, 2), (2, 2)]);
+        assert_ne!(s1, s2);
     }
 
     #[test]

@@ -6352,6 +6352,9 @@ pub struct Gfx1201LiveBackend {
     rt_qsa_bvh8_pages: usize,
     /// `f32::to_bits()` radius used when building `rt_qsa_bvh8_layers`.
     rt_qsa_bvh8_radius_bits: u32,
+    /// FNV-1a hash of logical->physical `host_page_tables[slot][..rt_qsa_bvh8_pages]`
+    /// when `rt_qsa_bvh8_layers` was built (`0` when empty or non-paged).
+    rt_qsa_bvh8_pt_hash: u64,
     /// Module #4A device-resident 2:4 sparse SWMMAC projection weights (empty = 0 B when off).
     swmmac_24_layers: HashMap<(usize, Swmmac24ProjKind), Swmmac24DeviceLayer>,
     /// Module #3 coherent R9700 <-> Zen 5 cold-MoE runtime (`None` = 0 B when off).
@@ -6738,6 +6741,7 @@ impl Gfx1201LiveBackend {
             rt_qsa_bvh8_slot: None,
             rt_qsa_bvh8_pages: 0,
             rt_qsa_bvh8_radius_bits: 0,
+            rt_qsa_bvh8_pt_hash: 0,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -7067,6 +7071,7 @@ impl Gfx1201LiveBackend {
             rt_qsa_bvh8_slot: None,
             rt_qsa_bvh8_pages: 0,
             rt_qsa_bvh8_radius_bits: 0,
+            rt_qsa_bvh8_pt_hash: 0,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -8880,6 +8885,12 @@ impl Gfx1201LiveBackend {
             }
         }
         self.host_page_tables[slot][..pages.len()].copy_from_slice(pages);
+        if self.rt_qsa_bvh8_slot == Some(slot)
+            && (pages.len() < self.rt_qsa_bvh8_pages
+                || fnv1a_u32_slice(&pages[..self.rt_qsa_bvh8_pages]) != self.rt_qsa_bvh8_pt_hash)
+        {
+            self.clear_rt_qsa_bvh8();
+        }
         let bytes = pages.len() * std::mem::size_of::<u32>();
         let dev_off = (slot * pool_pages * std::mem::size_of::<u32>()) as u64;
         let sh = self.stream.handle();
@@ -9240,6 +9251,7 @@ impl Gfx1201LiveBackend {
         }
         self.prestaged_qsa_ctrl = None;
         self.prestaged_ctrl_snapshot = None;
+        self.clear_rt_qsa_bvh8_for_slot(slot);
         Ok(())
     }
 
@@ -10508,6 +10520,7 @@ impl Gfx1201LiveBackend {
             }
         }
         self.rt.stream_synchronize(sh)?;
+        self.clear_rt_qsa_bvh8();
         Ok(())
     }
 
@@ -11933,6 +11946,7 @@ impl Gfx1201LiveBackend {
             rt_qsa_bvh8_slot: None,
             rt_qsa_bvh8_pages: 0,
             rt_qsa_bvh8_radius_bits: 0,
+            rt_qsa_bvh8_pt_hash: 0,
             swmmac_24_layers: HashMap::new(),
             hybrid_moe_runtime: None,
             gpu_aql_autonomous: None,
@@ -18297,12 +18311,24 @@ impl Gfx1201LiveBackend {
     /// Module #2: clear built device BVH8 layers (e.g. when resetting a sequence slot),
     /// evicting ONLY BVH8-dependent tapes while keeping prewarmed spec-verify tapes hot.
     pub fn clear_rt_qsa_bvh8(&mut self) {
-        if !self.rt_qsa_bvh8_layers.is_empty() || self.rt_qsa_bvh8_slot.is_some() {
+        if !self.rt_qsa_bvh8_layers.is_empty()
+            || self.rt_qsa_bvh8_slot.is_some()
+            || self.rt_qsa_bvh8_pt_hash != 0
+        {
             self.rt_qsa_bvh8_layers.clear();
             self.rt_qsa_bvh8_slot = None;
             self.rt_qsa_bvh8_pages = 0;
             self.rt_qsa_bvh8_radius_bits = 0;
+            self.rt_qsa_bvh8_pt_hash = 0;
             self.invalidate_bvh8_caches();
+        }
+    }
+
+    /// Module #2: clear device hardware BVH8 trees only when `slot` owns them
+    /// (preserves another concurrent slot's live BVH8 trees).
+    pub fn clear_rt_qsa_bvh8_for_slot(&mut self, slot: usize) {
+        if self.rt_qsa_bvh8_slot == Some(slot) {
+            self.clear_rt_qsa_bvh8();
         }
     }
 
@@ -18333,30 +18359,16 @@ impl Gfx1201LiveBackend {
         };
         let copy_pages = n_pages.min(max_pages);
         let radius_bits = box_radius.to_bits();
-        // Warm-turn fast path: if this slot already owns valid BVH8 trees at the
-        // same radius and <= 512 new pages were appended (scored directly via the
-        // unindexed tail retention loop inside `ferrite_rt_qsa_bvh8_select_top512_v1`),
-        // skip rebuild completely (`0.0 ms`).
-        if self.rt_qsa_bvh8_slot == Some(seq_slot)
-            && self.rt_qsa_bvh8_radius_bits == radius_bits
-            && copy_pages >= self.rt_qsa_bvh8_pages
-            && copy_pages - self.rt_qsa_bvh8_pages <= 512
-            && self.rt_qsa_bvh8_layers.len() == n_qsa_layers
-            && self.rt_qsa_bvh8_layers.iter().all(|l| l.is_some())
-        {
-            return Ok(0);
-        }
-
         // In paged QSA mode, resolve logical->physical page mapping via `host_page_tables[seq_slot]`.
-        let paged_pt: Option<Vec<usize>> = if self.paged_qsa_mode {
+        let paged_pt_u32: Option<Vec<u32>> = if self.paged_qsa_mode {
             self.host_page_tables.get(seq_slot).map(|pt| {
                 let mut map = Vec::with_capacity(copy_pages);
                 for lp in 0..copy_pages {
                     let phys = pt.get(lp).copied().unwrap_or(u32::MAX);
                     if phys != u32::MAX && (phys as usize) < max_pages {
-                        map.push(phys as usize);
+                        map.push(phys);
                     } else {
-                        map.push(lp);
+                        map.push(lp as u32);
                     }
                 }
                 map
@@ -18364,6 +18376,32 @@ impl Gfx1201LiveBackend {
         } else {
             None
         };
+        let pt_hash = paged_pt_u32
+            .as_deref()
+            .map_or(0u64, fnv1a_u32_slice);
+        let warm_pt_ok = if let Some(ref pt) = paged_pt_u32 {
+            pt.len() >= self.rt_qsa_bvh8_pages
+                && fnv1a_u32_slice(&pt[..self.rt_qsa_bvh8_pages]) == self.rt_qsa_bvh8_pt_hash
+        } else {
+            true
+        };
+        // Warm-turn fast path: if this slot already owns valid BVH8 trees at the
+        // same radius, identical physical page prefix, and <= 512 new pages were
+        // appended (scored directly via the unindexed tail retention loop inside
+        // `ferrite_rt_qsa_bvh8_select_top512_v1`), skip rebuild completely (`0.0 ms`).
+        if self.rt_qsa_bvh8_slot == Some(seq_slot)
+            && self.rt_qsa_bvh8_radius_bits == radius_bits
+            && copy_pages >= self.rt_qsa_bvh8_pages
+            && copy_pages - self.rt_qsa_bvh8_pages <= 512
+            && warm_pt_ok
+            && self.rt_qsa_bvh8_layers.len() == n_qsa_layers
+            && self.rt_qsa_bvh8_layers.iter().all(|l| l.is_some())
+        {
+            return Ok(0);
+        }
+
+        let paged_pt: Option<Vec<usize>> = paged_pt_u32
+            .map(|v| v.into_iter().map(|p| p as usize).collect());
         let max_phys_span = paged_pt
             .as_ref()
             .and_then(|m| m.iter().copied().max().map(|p| p + 1))
@@ -18462,6 +18500,7 @@ impl Gfx1201LiveBackend {
         self.rt_qsa_bvh8_slot = Some(seq_slot);
         self.rt_qsa_bvh8_pages = copy_pages;
         self.rt_qsa_bvh8_radius_bits = radius_bits;
+        self.rt_qsa_bvh8_pt_hash = pt_hash;
         self.invalidate_bvh8_caches();
         Ok(n_qsa_layers)
     }
@@ -19236,6 +19275,18 @@ impl ExecutionBackend for Gfx1201LiveBackend {
         self.steps += 1;
         Ok(self.samples_host[..n_rows].to_vec())
     }
+}
+
+/// Fast deterministic FNV-1a hash of a page-table slice used to detect when a
+/// slot's logical->physical mapping diverges from the resident RT-QSA BVH8 trees.
+#[inline]
+fn fnv1a_u32_slice(vals: &[u32]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &v in vals {
+        h ^= v as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
 }
 
 // ---------------------------------------------------------------------------
@@ -25943,5 +25994,44 @@ long fake_get(const char* name) {{
             rec_iu4.iter().any(|s| s.kernel == SWMMAC_24_IU4_GEMM_BF16_KERNEL && s.layer == Some(3) && s.args.count() == 9),
             "layer 3 ExactQsaQgProj at T=16 must dispatch row-major BF16 2:4 INT4 SWMMAC"
         );
+
+        // 4. Module #2 BVH8 lifecycle safety: slot reset and mismatched page-table
+        //    upload must immediately clear stale BVH8 trees so the next prompt's
+        //    prefill never dispatches a prior session's BVH8 trees.
+        let pt_a: Vec<u32> = (0..64).collect();
+        backend
+            .upload_page_table_slot(0, &pt_a)
+            .expect("upload pt_a");
+        backend.rt_qsa_bvh8_slot = Some(0);
+        backend.rt_qsa_bvh8_pages = 64;
+        backend.rt_qsa_bvh8_pt_hash = fnv1a_u32_slice(&pt_a);
+        // Clearing an unrelated slot preserves slot 0's live BVH8 trees.
+        backend.clear_rt_qsa_bvh8_for_slot(1);
+        assert_eq!(backend.rt_qsa_bvh8_ready_layers(), cfg.n_layers / 4);
+        // Warm-turn page-table extension with identical prefix keeps slot 0's BVH8 warm.
+        let pt_a_warm: Vec<u32> = (0..72).collect();
+        backend
+            .upload_page_table_slot(0, &pt_a_warm)
+            .expect("upload warm pt_a");
+        assert_eq!(backend.rt_qsa_bvh8_ready_layers(), cfg.n_layers / 4);
+        // Mismatched page table on slot 0 invalidates stale BVH8 immediately.
+        let pt_b: Vec<u32> = (100..164).collect();
+        backend
+            .upload_page_table_slot(0, &pt_b)
+            .expect("upload pt_b");
+        assert_eq!(backend.rt_qsa_bvh8_ready_layers(), 0);
+        assert_eq!(backend.rt_qsa_bvh8_slot, None);
+        // Re-install BVH8 on slot 0 and confirm `reset_decode_slot(0)` clears it.
+        for q in 0..(cfg.n_layers / 4) {
+            backend
+                .rebuild_rt_qsa_bvh8_layer(q, &dummy_k, 64, 0.20)
+                .expect("rebuild BVH8 layer after clear");
+        }
+        backend.rt_qsa_bvh8_slot = Some(0);
+        backend.rt_qsa_bvh8_pages = 64;
+        backend.rt_qsa_bvh8_pt_hash = fnv1a_u32_slice(&pt_b);
+        backend.reset_decode_slot(0).expect("reset_decode_slot 0");
+        assert_eq!(backend.rt_qsa_bvh8_ready_layers(), 0);
+        assert_eq!(backend.rt_qsa_bvh8_slot, None);
     }
 }
