@@ -7519,7 +7519,7 @@ impl Gfx1201LiveBackend {
         self.exact_graph_seen.insert(key, count);
     }
 
-    fn w92_plan_options(&self) -> ForwardPlanOptions {
+    pub fn w92_plan_options(&self) -> ForwardPlanOptions {
         let (gdn_in_proj_affine_i8, qsa_qg_proj_affine_i8, moe_gate_up_i8_mask, moe_down_i8_mask) =
             self.bindings
                 .as_ref()
