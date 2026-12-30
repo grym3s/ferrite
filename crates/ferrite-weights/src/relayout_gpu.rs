@@ -456,6 +456,164 @@ pub fn w4nl64a8h_device_row(plane: &PackedW4Nl64A8H, row: usize, out: &mut [f32]
     }
 }
 
+/// Bit-exact CPU twin of `ferrite_w65_repack_trellis_u4_unit`: converts
+/// `[out_dim, k_dim / 2]` row-major u4 codes into the 1024-byte unit-tiled
+/// layout `[out_dim / 16, k_dim / 128, 32, 8]` (32 lanes × 8 LE u32 words).
+pub fn repack_trellis_u4_unit_cpu(
+    src_codes: &[u8],
+    out_dim: usize,
+    k_dim: usize,
+    dst_units: &mut [u8],
+) {
+    debug_assert!(out_dim % 16 == 0 && k_dim % 128 == 0);
+    let row_bytes = k_dim >> 1;
+    let total_bytes = out_dim * row_bytes;
+    assert_eq!(src_codes.len(), total_bytes);
+    assert_eq!(dst_units.len(), total_bytes);
+    let n_rt = out_dim >> 4;
+    let nkb = k_dim >> 7;
+    for rt in 0..n_rt {
+        let src_base = (rt * 16) * row_bytes;
+        for kb in 0..nkb {
+            let unit_idx = rt * nkb + kb;
+            let dst_unit = &mut dst_units[unit_idx * 1024..(unit_idx + 1) * 1024];
+            let col_kb = kb * 64;
+            for lane in 0..32usize {
+                let col_off = col_kb + lane * 2;
+                let (mut d0, mut d1, mut d2, mut d3) = (0u32, 0u32, 0u32, 0u32);
+                let (mut d4, mut d5, mut d6, mut d7) = (0u32, 0u32, 0u32, 0u32);
+                for q in 0..8usize {
+                    let off = src_base + (15 - q) * row_bytes + col_off;
+                    let w = u16::from_le_bytes([src_codes[off], src_codes[off + 1]]) as u32;
+                    let sh = (q * 4) as u32;
+                    d0 |= (w & 0xF) << sh;
+                    d2 |= ((w >> 4) & 0xF) << sh;
+                    d4 |= ((w >> 8) & 0xF) << sh;
+                    d6 |= ((w >> 12) & 0xF) << sh;
+                }
+                for q in 0..8usize {
+                    let off = src_base + (7 - q) * row_bytes + col_off;
+                    let w = u16::from_le_bytes([src_codes[off], src_codes[off + 1]]) as u32;
+                    let sh = (q * 4) as u32;
+                    d1 |= (w & 0xF) << sh;
+                    d3 |= ((w >> 4) & 0xF) << sh;
+                    d5 |= ((w >> 8) & 0xF) << sh;
+                    d7 |= ((w >> 12) & 0xF) << sh;
+                }
+                let o = lane * 32;
+                dst_unit[o..o + 4].copy_from_slice(&d0.to_le_bytes());
+                dst_unit[o + 4..o + 8].copy_from_slice(&d1.to_le_bytes());
+                dst_unit[o + 8..o + 12].copy_from_slice(&d2.to_le_bytes());
+                dst_unit[o + 12..o + 16].copy_from_slice(&d3.to_le_bytes());
+                dst_unit[o + 16..o + 20].copy_from_slice(&d4.to_le_bytes());
+                dst_unit[o + 20..o + 24].copy_from_slice(&d5.to_le_bytes());
+                dst_unit[o + 24..o + 28].copy_from_slice(&d6.to_le_bytes());
+                dst_unit[o + 28..o + 32].copy_from_slice(&d7.to_le_bytes());
+            }
+        }
+    }
+}
+
+/// Bit-exact CPU twin of `ferrite_w66_repack_trellis_u5_unit`: converts
+/// `[out_dim, k_dim * 5 / 8]` row-major u5 codes into the 1280-byte unit-tiled
+/// layout `[out_dim / 16, k_dim / 128, 32, 10]` (32 lanes × 10 LE u32 words).
+pub fn repack_trellis_u5_unit_cpu(
+    src_codes: &[u8],
+    out_dim: usize,
+    k_dim: usize,
+    dst_units: &mut [u8],
+) {
+    debug_assert!(out_dim % 16 == 0 && k_dim % 128 == 0);
+    let row_bytes = (k_dim * 5) / 8;
+    let total_bytes = out_dim * row_bytes;
+    assert_eq!(src_codes.len(), total_bytes);
+    assert_eq!(dst_units.len(), total_bytes);
+    let n_rt = out_dim >> 4;
+    let nkb = k_dim >> 7;
+    for rt in 0..n_rt {
+        let src_base = (rt * 16) * row_bytes;
+        for kb in 0..nkb {
+            let unit_idx = rt * nkb + kb;
+            let dst_unit = &mut dst_units[unit_idx * 1280..(unit_idx + 1) * 1280];
+            for lane in 0..32usize {
+                let bit0 = lane * 20;
+                let col_byte_off = kb * 80 + ((bit0 >> 5) << 2);
+                let sh = (bit0 & 31) as u32;
+                let (mut c0_lo, mut c1_lo, mut c2_lo, mut c3_lo) = (0u64, 0u64, 0u64, 0u64);
+                let (mut c0_hi, mut c1_hi, mut c2_hi, mut c3_hi) = (0u32, 0u32, 0u32, 0u32);
+                for q in 0..16usize {
+                    let r = 15 - q;
+                    let off = src_base + r * row_bytes + col_byte_off;
+                    let w_lo = u32::from_le_bytes([
+                        src_codes[off],
+                        src_codes[off + 1],
+                        src_codes[off + 2],
+                        src_codes[off + 3],
+                    ]);
+                    let w20 = if sh <= 12 {
+                        w_lo >> sh
+                    } else {
+                        let w_hi = u32::from_le_bytes([
+                            src_codes[off + 4],
+                            src_codes[off + 5],
+                            src_codes[off + 6],
+                            src_codes[off + 7],
+                        ]);
+                        ((((w_hi as u64) << 32) | (w_lo as u64)) >> sh) as u32
+                    };
+                    let v0 = w20 & 31;
+                    let v1 = (w20 >> 5) & 31;
+                    let v2 = (w20 >> 10) & 31;
+                    let v3 = (w20 >> 15) & 31;
+                    if q < 12 {
+                        let b = (q * 5) as u32;
+                        c0_lo |= (v0 as u64) << b;
+                        c1_lo |= (v1 as u64) << b;
+                        c2_lo |= (v2 as u64) << b;
+                        c3_lo |= (v3 as u64) << b;
+                    } else if q == 12 {
+                        c0_lo |= (v0 as u64) << 60;
+                        c0_hi |= v0 >> 4;
+                        c1_lo |= (v1 as u64) << 60;
+                        c1_hi |= v1 >> 4;
+                        c2_lo |= (v2 as u64) << 60;
+                        c2_hi |= v2 >> 4;
+                        c3_lo |= (v3 as u64) << 60;
+                        c3_hi |= v3 >> 4;
+                    } else {
+                        let b = (q * 5 - 64) as u32;
+                        c0_hi |= v0 << b;
+                        c1_hi |= v1 << b;
+                        c2_hi |= v2 << b;
+                        c3_hi |= v3 << b;
+                    }
+                }
+                let d0 = c0_lo as u32;
+                let d1 = (c0_lo >> 32) as u32;
+                let d2 = c0_hi | ((c1_lo as u32) << 16);
+                let d3 = (c1_lo >> 16) as u32;
+                let d4 = ((c1_lo >> 48) as u32) | (c1_hi << 16);
+                let d5 = c2_lo as u32;
+                let d6 = (c2_lo >> 32) as u32;
+                let d7 = c2_hi | ((c3_lo as u32) << 16);
+                let d8 = (c3_lo >> 16) as u32;
+                let d9 = ((c3_lo >> 48) as u32) | (c3_hi << 16);
+                let o = lane * 40;
+                dst_unit[o..o + 4].copy_from_slice(&d0.to_le_bytes());
+                dst_unit[o + 4..o + 8].copy_from_slice(&d1.to_le_bytes());
+                dst_unit[o + 8..o + 12].copy_from_slice(&d2.to_le_bytes());
+                dst_unit[o + 12..o + 16].copy_from_slice(&d3.to_le_bytes());
+                dst_unit[o + 16..o + 20].copy_from_slice(&d4.to_le_bytes());
+                dst_unit[o + 20..o + 24].copy_from_slice(&d5.to_le_bytes());
+                dst_unit[o + 24..o + 28].copy_from_slice(&d6.to_le_bytes());
+                dst_unit[o + 28..o + 32].copy_from_slice(&d7.to_le_bytes());
+                dst_unit[o + 32..o + 36].copy_from_slice(&d8.to_le_bytes());
+                dst_unit[o + 36..o + 40].copy_from_slice(&d9.to_le_bytes());
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -890,5 +1048,96 @@ mod tests {
         assert_eq!(out[1], -22.0 * W4NL_GLOBAL_SCALE);
         assert_eq!(out[2], 22.0 * W4NL_GLOBAL_SCALE);
         assert_eq!(out[3], -22.0 * W4NL_GLOBAL_SCALE);
+    }
+
+    #[test]
+    fn cpu_trellis_u4_and_u5_repack_preserve_every_code_bit_exact() {
+        // U4: 16x128 single unit (1024 bytes). Set distinct nibbles per (row, col).
+        let mut u4_src = vec![0u8; 16 * 64];
+        for r in 0..16usize {
+            for b in 0..64usize {
+                let lo = ((r * 3 + b * 2) & 0xF) as u8;
+                let hi = ((r * 5 + b * 2 + 1) & 0xF) as u8;
+                u4_src[r * 64 + b] = lo | (hi << 4);
+            }
+        }
+        let mut u4_dst = vec![0u8; 1024];
+        repack_trellis_u4_unit_cpu(&u4_src, 16, 128, &mut u4_dst);
+        for lane in 0..32usize {
+            let o = lane * 32;
+            let words: [u32; 8] = std::array::from_fn(|i| {
+                u32::from_le_bytes(u4_dst[o + i * 4..o + i * 4 + 4].try_into().unwrap())
+            });
+            for c_in_lane in 0..4usize {
+                let col = lane * 4 + c_in_lane;
+                let w_hi = words[c_in_lane * 2]; // rows 15..8 in nibbles 0..7
+                let w_lo = words[c_in_lane * 2 + 1]; // rows 7..0 in nibbles 0..7
+                for r in 0..16usize {
+                    let expected = if col % 2 == 0 {
+                        u4_src[r * 64 + col / 2] & 0xF
+                    } else {
+                        u4_src[r * 64 + col / 2] >> 4
+                    } as u32;
+                    let got = if r >= 8 {
+                        (w_hi >> ((15 - r) * 4)) & 0xF
+                    } else {
+                        (w_lo >> ((7 - r) * 4)) & 0xF
+                    };
+                    assert_eq!(got, expected, "u4 mismatch at r={r} col={col}");
+                }
+            }
+        }
+
+        // U5: 16x128 single unit (1280 bytes). Verify every 5-bit code in every lane.
+        let mut u5_src = vec![0u8; 16 * 80];
+        let mut expected_u5 = [[0u32; 128]; 16];
+        for r in 0..16usize {
+            for col in 0..128usize {
+                let val = ((r * 17 + col * 7 + 3) & 31) as u32;
+                expected_u5[r][col] = val;
+                let bit = col * 5;
+                let byte_i = bit / 8;
+                let bit_off = bit % 8;
+                u5_src[r * 80 + byte_i] |= ((val << bit_off) & 0xFF) as u8;
+                if bit_off + 5 > 8 {
+                    u5_src[r * 80 + byte_i + 1] |= (val >> (8 - bit_off)) as u8;
+                }
+            }
+        }
+        let mut u5_dst = vec![0u8; 1280];
+        repack_trellis_u5_unit_cpu(&u5_src, 16, 128, &mut u5_dst);
+        for lane in 0..32usize {
+            let o = lane * 40;
+            let d: [u32; 10] = std::array::from_fn(|i| {
+                u32::from_le_bytes(u5_dst[o + i * 4..o + i * 4 + 4].try_into().unwrap())
+            });
+            let streams = [
+                ((d[0] as u64) | ((d[1] as u64) << 32), d[2] & 0xFFFF),
+                (
+                    ((d[2] >> 16) as u64) | ((d[3] as u64) << 16) | (((d[4] & 0xFFFF) as u64) << 48),
+                    d[4] >> 16,
+                ),
+                ((d[5] as u64) | ((d[6] as u64) << 32), d[7] & 0xFFFF),
+                (
+                    ((d[7] >> 16) as u64) | ((d[8] as u64) << 16) | (((d[9] & 0xFFFF) as u64) << 48),
+                    d[9] >> 16,
+                ),
+            ];
+            for (c_in_lane, &(lo, hi)) in streams.iter().enumerate() {
+                let col = lane * 4 + c_in_lane;
+                for q in 0..16usize {
+                    let r = 15 - q;
+                    let b = q * 5;
+                    let got = if b + 5 <= 64 {
+                        ((lo >> b) & 31) as u32
+                    } else if b < 64 {
+                        (((lo >> b) | ((hi as u64) << (64 - b))) & 31) as u32
+                    } else {
+                        (hi >> (b - 64)) & 31
+                    };
+                    assert_eq!(got, expected_u5[r][col], "u5 mismatch at r={r} col={col}");
+                }
+            }
+        }
     }
 }

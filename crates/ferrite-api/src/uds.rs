@@ -4,7 +4,7 @@
 //! per connection, no async runtime. Frames are the length-prefixed binary
 //! frames from [`crate::protocol`] — zero JSON parsing on the hot path.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -172,12 +172,36 @@ impl Drop for FerriteIpcServer {
     }
 }
 
+/// Cheap, lock-free handle to poll whether a request was cancelled via
+/// `FrameKind::Cancel` or UDS disconnect.
+#[derive(Clone)]
+pub struct CancelToken {
+    req_cancelled: Arc<AtomicBool>,
+    conn_closed: Arc<AtomicBool>,
+}
+
+impl CancelToken {
+    /// Returns a token that is never cancelled (for unit tests).
+    pub fn never() -> Self {
+        Self {
+            req_cancelled: Arc::new(AtomicBool::new(false)),
+            conn_closed: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    /// Returns `true` when this request was cancelled by `FrameKind::Cancel`
+    /// or the underlying UDS connection closed.
+    pub fn is_cancelled(&self) -> bool {
+        self.req_cancelled.load(Ordering::Acquire) || self.conn_closed.load(Ordering::Acquire)
+    }
+}
+
 /// Server-side reply sender for one active request, supporting single-token
 /// and batched frame emission over the connection writer channel.
 pub struct ReplySender {
     seq: u64,
     tx: Sender<Vec<u8>>,
-    cancelled: Arc<Mutex<HashSet<u64>>>,
+    req_cancelled: Arc<AtomicBool>,
     conn_closed: Arc<AtomicBool>,
     stats: Arc<Mutex<EngineStats>>,
     sent: AtomicU32,
@@ -189,14 +213,14 @@ impl ReplySender {
     fn new(
         seq: u64,
         tx: Sender<Vec<u8>>,
-        cancelled: Arc<Mutex<HashSet<u64>>>,
+        req_cancelled: Arc<AtomicBool>,
         conn_closed: Arc<AtomicBool>,
         stats: Arc<Mutex<EngineStats>>,
     ) -> Self {
         Self {
             seq,
             tx,
-            cancelled,
+            req_cancelled,
             conn_closed,
             stats,
             sent: AtomicU32::new(0),
@@ -205,11 +229,19 @@ impl ReplySender {
         }
     }
 
+    /// Returns a lock-free [`CancelToken`] that flips synchronously when
+    /// `FrameKind::Cancel` arrives on the UDS socket or the peer disconnects.
+    pub fn cancel_token(&self) -> CancelToken {
+        CancelToken {
+            req_cancelled: self.req_cancelled.clone(),
+            conn_closed: self.conn_closed.clone(),
+        }
+    }
+
     /// Returns `true` when this request was cancelled by `FrameKind::Cancel`
     /// or the underlying UDS connection closed.
     pub fn is_cancelled(&self) -> bool {
-        self.conn_closed.load(Ordering::Acquire)
-            || self.cancelled.lock().unwrap().contains(&self.seq)
+        self.req_cancelled.load(Ordering::Acquire) || self.conn_closed.load(Ordering::Acquire)
     }
 
     /// Set the `Finish` status code and human-readable detail emitted when
@@ -228,9 +260,7 @@ impl ReplySender {
     /// `TokenBatch` if `len > 1`), checking cancellation and UDS disconnect
     /// even when `tokens.is_empty()`.
     pub fn send_batch(&self, tokens: &[u32]) -> Result<(), ()> {
-        if self.conn_closed.load(Ordering::Acquire)
-            || self.cancelled.lock().unwrap().contains(&self.seq)
-        {
+        if self.is_cancelled() {
             self.status.store(FINISH_CANCELLED, Ordering::Relaxed);
             return Err(());
         }
@@ -254,9 +284,7 @@ impl ReplySender {
     /// Send prefix-cache metadata (`FrameKind::PrefillMeta`) once before the
     /// first generated token. Does not count toward sent tokens or stats.
     pub fn send_prefill_meta(&self, cached_tokens: u32) -> Result<(), ()> {
-        if self.conn_closed.load(Ordering::Acquire)
-            || self.cancelled.lock().unwrap().contains(&self.seq)
-        {
+        if self.is_cancelled() {
             self.status.store(FINISH_CANCELLED, Ordering::Relaxed);
             return Err(());
         }
@@ -300,7 +328,8 @@ fn handle_connection(
         }
         writer_closed.store(true, Ordering::Release);
     });
-    let cancelled: Arc<Mutex<HashSet<u64>>> = Arc::new(Mutex::new(HashSet::new()));
+    let active_cancels: Arc<Mutex<HashMap<u64, Arc<AtomicBool>>>> =
+        Arc::new(Mutex::new(HashMap::new()));
 
     loop {
         let (header, payload) = match read_frame(&mut &stream) {
@@ -326,7 +355,9 @@ fn handle_connection(
                 }
             }
             FrameKind::Cancel => {
-                cancelled.lock().unwrap().insert(seq);
+                if let Some(flag) = active_cancels.lock().unwrap().get(&seq) {
+                    flag.store(true, Ordering::Release);
+                }
             }
             FrameKind::SubmitTokens | FrameKind::SubmitWithParams => {
                 let (params, tokens) = if kind == FrameKind::SubmitWithParams {
@@ -357,16 +388,21 @@ fn handle_connection(
                     s.requests += 1;
                     s.prompt_tokens += tokens.len() as u64;
                 }
-                let cancelled = cancelled.clone();
+                let req_cancelled = Arc::new(AtomicBool::new(false));
+                active_cancels
+                    .lock()
+                    .unwrap()
+                    .insert(seq, req_cancelled.clone());
+                let active_cancels = active_cancels.clone();
                 let conn_closed = conn_closed.clone();
                 let stats = stats.clone();
                 let tx = tx.clone();
                 let generator_fn = generator.clone();
                 std::thread::spawn(move || {
-                    let reply = ReplySender::new(seq, tx.clone(), cancelled.clone(), conn_closed, stats);
+                    let reply = ReplySender::new(seq, tx.clone(), req_cancelled, conn_closed, stats);
                     generator_fn(&tokens, params, &reply);
                     let (status, sent, detail) = reply.finish();
-                    cancelled.lock().unwrap().remove(&seq);
+                    active_cancels.lock().unwrap().remove(&seq);
                     let fin = encode_finish(status, sent, &detail);
                     let _ = send(&tx, FrameKind::Finish, seq, &fin);
                 });

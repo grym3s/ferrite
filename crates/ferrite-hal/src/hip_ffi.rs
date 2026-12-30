@@ -278,6 +278,7 @@ type FnEventCreateWithFlags = unsafe extern "C" fn(*mut *mut c_void, c_uint) -> 
 type FnEventDestroy = unsafe extern "C" fn(*mut c_void) -> c_int;
 type FnEventRecord = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 type FnStreamWaitEvent = unsafe extern "C" fn(*mut c_void, *mut c_void, c_uint) -> c_int;
+type FnEventSynchronize = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 /// Resolve one symbol; errors name the missing entry point.
 fn resolve<T>(lib: &Library, name: &'static str) -> Result<T, String>
@@ -332,6 +333,7 @@ pub struct HipRuntime {
     f_event_destroy: Option<FnEventDestroy>,
     f_event_record: Option<FnEventRecord>,
     f_stream_wait_event: Option<FnStreamWaitEvent>,
+    f_event_synchronize: Option<FnEventSynchronize>,
     pub counters: Arc<AllocationCounters>,
 }
 
@@ -403,6 +405,8 @@ impl HipRuntime {
         let f_event_destroy = resolve::<FnEventDestroy>(&library, "hipEventDestroy").ok();
         let f_event_record = resolve::<FnEventRecord>(&library, "hipEventRecord").ok();
         let f_stream_wait_event = resolve::<FnStreamWaitEvent>(&library, "hipStreamWaitEvent").ok();
+        let f_event_synchronize =
+            resolve::<FnEventSynchronize>(&library, "hipEventSynchronize").ok();
         Ok(Self {
             library,
             lib_name: name,
@@ -438,6 +442,7 @@ impl HipRuntime {
             f_event_destroy,
             f_event_record,
             f_stream_wait_event,
+            f_event_synchronize,
             counters: Arc::new(AllocationCounters::default()),
         })
     }
@@ -668,6 +673,21 @@ impl HipRuntime {
         })?;
         let code = unsafe { f(event, stream) };
         self.hip("hipEventRecord", code).map(|_| ())
+    }
+
+    /// Whether `hipEventSynchronize` is resolved alongside the event ops.
+    pub fn has_event_sync(&self) -> bool {
+        self.has_event_ops() && self.f_event_synchronize.is_some()
+    }
+
+    /// `hipEventSynchronize`.
+    pub fn event_synchronize(&self, event: *mut c_void) -> Result<(), HalError> {
+        let f = self.f_event_synchronize.ok_or_else(|| HalError::LibraryLoad {
+            lib: self.lib_name,
+            msg: "hipEventSynchronize: symbol not resolved".to_string(),
+        })?;
+        let code = unsafe { f(event) };
+        self.hip("hipEventSynchronize", code).map(|_| ())
     }
 
     /// `hipStreamWaitEvent`.
@@ -1095,6 +1115,11 @@ impl HipEventGuard {
     /// `hipEventRecord` onto a raw stream handle.
     pub fn record_raw(&self, stream: *mut c_void) -> Result<(), HalError> {
         self.rt.event_record(self.event, stream)
+    }
+
+    /// `hipEventSynchronize` on this event.
+    pub fn synchronize(&self) -> Result<(), HalError> {
+        self.rt.event_synchronize(self.event)
     }
 }
 

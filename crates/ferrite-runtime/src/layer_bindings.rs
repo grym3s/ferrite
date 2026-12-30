@@ -1680,6 +1680,34 @@ impl ActivationScratchLayout {
         kv_dtype: ferrite_kv::KvDtype,
         with_lora: bool,
     ) -> Result<Self, HalError> {
+        Self::carve_with_lora_t(carver, cfg, max_t, kv_dtype, with_lora, max_t)
+    }
+
+    /// Compact carve for exact paged serve mode: exact execution reads
+    /// `ExactScratchLayout` for every trunk activation plane and only touches
+    /// `ActivationScratchLayout::lora_side_branch` (+ `gdn_state_ping` head-count
+    /// metadata). Carving the 36 unused legacy planes at `t = 1` while sizing
+    /// `lora_side_branch` for `lora_max_t` reclaims ~395 MiB VRAM with zero
+    /// impact on Live FP8 Micro-TTT or consolidated FP8 LoRA.
+    pub fn carve_for_exact_paged<C: ScratchCarver + ?Sized>(
+        carver: &mut C,
+        cfg: &Qwen4ModelConfig,
+        kv_dtype: ferrite_kv::KvDtype,
+        with_lora: bool,
+        lora_max_t: usize,
+    ) -> Result<Self, HalError> {
+        Self::carve_with_lora_t(carver, cfg, 1, kv_dtype, with_lora, lora_max_t)
+    }
+
+    fn carve_with_lora_t<C: ScratchCarver + ?Sized>(
+        carver: &mut C,
+        cfg: &Qwen4ModelConfig,
+        max_t: usize,
+        kv_dtype: ferrite_kv::KvDtype,
+        with_lora: bool,
+        lora_max_t: usize,
+    ) -> Result<Self, HalError> {
+        let lora_t = lora_max_t.max(1);
         let scale_mult = if kv_dtype == ferrite_kv::KvDtype::I4R {
             2
         } else {
@@ -1777,7 +1805,7 @@ impl ActivationScratchLayout {
                     LORA_DESC_BYTES
                         + LORA_A_BYTES
                         + LORA_B_BYTES
-                        + t * LORA_MAX_IN * 4
+                        + lora_t * LORA_MAX_IN * 4
                         + LORA_MAX_OUT * 4
                         + 256
                 } else {
@@ -2222,6 +2250,14 @@ pub const QSA_IDX_SCORES_FLOOR_PAGES: usize = 4096;
 /// Wave 92: 40 MiB minimum byte floor for `qsa_idx_scores_f32` when
 /// `qsa_pages >= 4096` (also covers the 6.32 MiB `usel` alias after selection).
 pub const QSA_IDX_SCORES_MIN_BYTES: usize = 40 * 1024 * 1024;
+/// Whether screened nibble-plane LM-head scratch (`lm_head_i8p_*`, ~493 MiB)
+/// should be carved in paged serve mode. Default `false` (screened LM head is
+/// opt-in via `FERRITE_LM_HEAD_SCREENED=1` or `FERRITE_GREEDY_SCREENED=1`).
+pub fn lm_head_screened_from_env() -> bool {
+    std::env::var("FERRITE_LM_HEAD_SCREENED").is_ok_and(|v| v == "1")
+        || std::env::var("FERRITE_GREEDY_SCREENED").is_ok_and(|v| v == "1")
+}
+
 /// Wave 92: `qsa_sel_scratch` size for `C <= 32, T <= 16` chunk select
 /// (`chunk_ids` 1 MiB + `chunk_scores` 1 MiB + `chunk_counts` 2 KiB = 2,099,200 B).
 pub const QSA_SEL_SCRATCH_MIN_BYTES: usize = 2 * 1024 * 1024 + 2048;
@@ -2269,6 +2305,7 @@ impl ExactScratchLayout {
             qsa_max_pages,
             false,
             ferrite_kv::KvDtype::from_env(),
+            true,
         )
     }
 
@@ -2283,7 +2320,16 @@ impl ExactScratchLayout {
         qsa_max_pages: usize,
         kv_dtype: ferrite_kv::KvDtype,
     ) -> Result<Self, HalError> {
-        Self::carve_exact_impl(carver, cfg, max_batch, n_seqs, qsa_max_pages, false, kv_dtype)
+        Self::carve_exact_impl(
+            carver,
+            cfg,
+            max_batch,
+            n_seqs,
+            qsa_max_pages,
+            false,
+            kv_dtype,
+            true,
+        )
     }
 
     /// Wave 97 / v0.2 — live continuous-batching carve (`C = 1..=4`) with one
@@ -2313,6 +2359,7 @@ impl ExactScratchLayout {
             pool_pages,
             true,
             ferrite_kv::KvDtype::I8,
+            lm_head_screened_from_env(),
         )
     }
 
@@ -2325,6 +2372,7 @@ impl ExactScratchLayout {
         qsa_max_pages: usize,
         shared_qsa_pool: bool,
         kv_dtype: ferrite_kv::KvDtype,
+        with_lm_head_screened: bool,
     ) -> Result<Self, HalError> {
         let scale_mult = if kv_dtype == ferrite_kv::KvDtype::I4R {
             2
@@ -2415,22 +2463,35 @@ impl ExactScratchLayout {
             moe_slot_f32: carver.carve_scratch_f32(t * top_k * hidden)?,
             shexp_gate_f32: carver.carve_scratch_f32(t)?,
             shexp_down_f32: carver.carve_scratch_f32(t * hidden)?,
-            lm_head_logits: carver.carve_scratch_f32(t * n_chunks)?,
-            lm_head_ids: carver.carve_scratch_bytes(t * n_chunks * 4, 256)?,
-            // Wave 75B: the load-time bit-plane repack region (the 4+4
-            // nibble split preserves the byte count: hidden / 2 +
-            // hidden / 2 = hidden bytes per row), the stage-1 upper-bound
-            // plane, the Wave 76A chunk-max summary and the packed state +
-            // done words. Wave 81: the screened LM head only runs at T <= 8
-            // (`forward_plan.rs`), so cap the per-token scratch at `t.min(8)`
-            // (~8 MiB instead of ~254 MiB at T = 256).
+            // Paged serve only runs LM head on <= 32 spec-verify rows or 1 prefill tail row.
+            lm_head_logits: carver.carve_scratch_f32(
+                if shared_qsa_pool { t.min(64) } else { t } * n_chunks,
+            )?,
+            lm_head_ids: carver.carve_scratch_bytes(
+                if shared_qsa_pool { t.min(64) } else { t } * n_chunks * 4,
+                256,
+            )?,
+            // Wave 75B: screened nibble-plane LM head (~493 MiB) is only carved
+            // when `with_lm_head_screened` is enabled (opt-in in paged serve),
+            // leaving 256-byte aligned non-empty sentinels when disabled.
             lm_head_i8p_bitplanes: carver.carve_scratch_bytes(
-                cfg.vocab_size as usize * cfg.hidden_size, 256,
+                if with_lm_head_screened {
+                    cfg.vocab_size as usize * cfg.hidden_size
+                } else {
+                    256
+                },
+                256,
             )?,
-            lm_head_i8p_upper: carver.carve_scratch_f32(t.min(8) * cfg.vocab_size as usize)?,
-            lm_head_i8p_chunk_upper: carver.carve_scratch_f32(
-                t.min(8) * (cfg.vocab_size as usize).div_ceil(32),
-            )?,
+            lm_head_i8p_upper: carver.carve_scratch_f32(if with_lm_head_screened {
+                t.min(8) * cfg.vocab_size as usize
+            } else {
+                64
+            })?,
+            lm_head_i8p_chunk_upper: carver.carve_scratch_f32(if with_lm_head_screened {
+                t.min(8) * (cfg.vocab_size as usize).div_ceil(32)
+            } else {
+                64
+            })?,
             lm_head_i8p_state: carver.carve_scratch_bytes(t.min(8) * 4, 256)?,
             lm_head_i8p_done: carver.carve_scratch_bytes(t.min(8) * 4, 256)?,
             ple_e_bf16: carver.carve_scratch_bytes(t * PLE_EMBED_DIM * 2, 256)?,

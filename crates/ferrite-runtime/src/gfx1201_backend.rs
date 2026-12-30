@@ -102,6 +102,7 @@ use ferrite_hal::kernel_args::KernelArgs;
 use ferrite_kernels::GFX1201_BUNDLES;
 use ferrite_weights::{
     MappingTier, RadContainer, VRAM_ALIGN, WeightUploadPlan, decode_bf16_to_f32,
+    prepare_tensor_for_device, repack_trellis_u4_unit_cpu, repack_trellis_u5_unit_cpu,
     stream_prepared_chunks,
 };
 
@@ -410,7 +411,7 @@ fn aql_prefill_default() -> bool {
 /// (`FERRITE_MAX_AQL_TAPES` overrides). Sized at 256 so prewarmed greedy +
 /// sampling decode tapes (`C=1..=4, widths=4..=8, buckets=5`) coexist with
 /// prefill tapes with zero evictions.
-const DEFAULT_MAX_AQL_TAPES: usize = 256;
+const DEFAULT_MAX_AQL_TAPES: usize = 512;
 const DEFAULT_MAX_AQL_PREFILL_TAPES: usize = 32;
 
 fn aql_all_prefill_default() -> bool {
@@ -5394,6 +5395,29 @@ impl LoadedKernelTable {
         Self::load_from_paths(rt, &modules)
     }
 
+    /// Load only the named subset of bundles from [`GFX1201_BUNDLES`], avoiding
+    /// duplicate GPU code-object loads when a subsystem (e.g. DFlash2) only
+    /// needs a small subset of HSACO modules.
+    pub fn load_bundles(rt: &Arc<HipRuntime>, bundle_names: &[&str]) -> Result<Self, EngineError> {
+        let mut modules: Vec<(&str, &[&'static str])> = Vec::with_capacity(bundle_names.len());
+        for &wanted in bundle_names {
+            let bundle = GFX1201_BUNDLES
+                .iter()
+                .find(|b| b.bundle_name == wanted)
+                .ok_or_else(|| {
+                    EngineError::Backend(format!("unknown GFX1201 bundle `{wanted}`"))
+                })?;
+            let path = bundle.hsaco_path.ok_or_else(|| {
+                EngineError::Backend(format!(
+                    "bundle {} has no compiled HSACO path; rebuild ferrite-kernels with ROCm 10.1",
+                    bundle.bundle_name
+                ))
+            })?;
+            modules.push((path, bundle.expected_kernels));
+        }
+        Self::load_from_paths(rt, &modules)
+    }
+
     /// Load `(hsaco_path, kernel names)` pairs and resolve every listed
     /// entry point. The production route is [`LoadedKernelTable::load`] over
     /// the manifest; explicit paths are the CPU-test seam over the fake
@@ -8196,37 +8220,6 @@ impl Gfx1201LiveBackend {
     /// crosses the link; it stays in host RAM (ADR 0002). Returns the total
     /// device bytes uploaded.
     ///
-    /// Ensure `repack_scratch` holds at least `need_bytes` and return its
-    /// device pointer (temporarily unfreezing counters if needed; freed before
-    /// `upload_weights` returns for zero extra steady-state VRAM).
-    fn ensure_repack_scratch(
-        &self,
-        repack_scratch: &mut Option<ferrite_hal::hip_ffi::VramBuffer>,
-        need_bytes: usize,
-    ) -> Result<u64, EngineError> {
-        if let Some(buf) = repack_scratch.as_ref()
-            && buf.bytes() >= need_bytes
-        {
-            return Ok(buf.ptr() as u64);
-        }
-        if let Some(buf) = repack_scratch.take() {
-            self.stream.synchronize().map_err(EngineError::Hal)?;
-            drop(buf);
-        }
-        let was_frozen = self.rt.counters.is_frozen();
-        if was_frozen {
-            self.rt.counters.unfreeze();
-        }
-        let alloc_res = ferrite_hal::hip_ffi::VramBuffer::alloc(&self.rt, need_bytes);
-        if was_frozen {
-            self.rt.counters.freeze();
-        }
-        let buf = alloc_res.map_err(EngineError::Hal)?;
-        let ptr = buf.ptr() as u64;
-        *repack_scratch = Some(buf);
-        Ok(ptr)
-    }
-
     /// [`stream_prepared_chunks`]: ferrite_weights::stream_prepared_chunks
     /// [`DevicePlaneLayout`]: ferrite_weights::DevicePlaneLayout
     pub fn upload_weights(
@@ -8241,47 +8234,64 @@ impl Gfx1201LiveBackend {
         for p in plan.placements.iter().filter(|p| p.tier == MappingTier::VramResident) {
             by_entry.insert(p.entry_idx, p);
         }
-        // One reused staging Vec for prepare_tensor_for_device + a reusable
-        // 16 MiB PinnedHost ring buffer so HIP avoids synchronous pageable
-        // bounce copies over OCuLink (falling back to pageable Vec only when
-        // PinnedHost allocation fails).
-        struct PinnedStagingRing<'a> {
-            pin: PinnedHost,
-            stream: &'a HipStreamGuard,
-            off: usize,
-            in_flight: bool,
+
+        // Validate zero-overlap & arena bounds in layout order up front, and
+        // build per-job direct-I/O source plans so `O_DIRECT` sequential reads
+        // bypass Linux page cache completely (zero `ple_ngram` eviction, ~6.8 GB/s
+        // raw NVMe read overlapped with 16-thread CPU repack + async H2D DMA).
+        #[derive(Clone, Copy)]
+        enum CpuRepack {
+            None,
+            TrellisU4 {
+                out_dim: usize,
+                k_dim: usize,
+                codes_bytes: usize,
+            },
+            TrellisU5 {
+                out_dim: usize,
+                k_dim: usize,
+                codes_offset: usize,
+                codes_bytes: usize,
+            },
         }
-        impl Drop for PinnedStagingRing<'_> {
-            fn drop(&mut self) {
-                if self.in_flight && self.stream.synchronize().is_err() {
-                    self.pin.mark_faulted();
-                }
-            }
+        #[derive(Clone, Copy)]
+        enum DirectSource {
+            /// Raw byte-identical slice `[off, off + len)`.
+            Raw { off: u64, len: usize },
+            /// Trellis U4 codes + optional scale plane (repacked on CPU directly from I/O buf).
+            TrellisU4 {
+                codes_off: u64,
+                codes_len: usize,
+                scale_off: u64,
+                scale_len: usize,
+                out_dim: usize,
+                k_dim: usize,
+            },
+            /// Trellis U5 codes + optional scale plane (repacked on CPU directly from I/O buf).
+            TrellisU5 {
+                codes_off: u64,
+                codes_len: usize,
+                scale_off: u64,
+                scale_len: usize,
+                out_dim: usize,
+                k_dim: usize,
+            },
+            /// Uncommon layout (e.g. W4Nl64A8H): use `prepare_tensor_for_device` fallback.
+            Fallback,
         }
-        let max_entry_bytes = entries
-            .iter()
-            .map(|e| e.layout.device_bytes as usize)
-            .max()
-            .unwrap_or(0);
-        let pinned_cap = max_entry_bytes.clamp(64 * 1024, 16 * 1024 * 1024);
-        let mut pinned_ring = PinnedHost::alloc(&self.rt, pinned_cap).ok().map(|pin| {
-            PinnedStagingRing {
-                pin,
-                stream: &self.stream,
-                off: 0,
-                in_flight: false,
-            }
-        });
-        let mut staging: Vec<u8> = Vec::new();
-        let mut uploaded = 0u64;
+        struct UploadJob<'a> {
+            placement: &'a ferrite_weights::WeightPlacement,
+            dst_base: u64,
+            device_bytes: usize,
+            file_start: u64,
+            file_end: u64,
+            repack: CpuRepack,
+            direct: DirectSource,
+            lm_head_repack: Option<(u64, u32, u32, u64)>,
+        }
+        let mut jobs: Vec<UploadJob<'_>> = Vec::with_capacity(entries.len());
         let mut prev_end = 0u64;
-        // Wave 65B: lazy reusable tiny GPU scratch buffer (1 MiB, freed
-        // before returning — zero extra steady-state VRAM) for in-place
-        // 1024-byte unit-tile repack of TrellisU4 MoE expert `codes` planes.
-        let mut repack_scratch: Option<ferrite_hal::hip_ffi::VramBuffer> = None;
         for entry in &entries {
-            // Zero-overlap assertion on the device layout (belt and braces
-            // over compute_device_layout's cursor walk).
             if entry.device_offset < prev_end {
                 return Err(EngineError::Backend(format!(
                     "device layout overlap at entry {}: offset {} < previous end {prev_end}",
@@ -8289,7 +8299,7 @@ impl Gfx1201LiveBackend {
                 )));
             }
             prev_end = entry.device_offset + entry.layout.device_bytes;
-            let placement = by_entry.get(&entry.entry_idx).ok_or_else(|| {
+            let placement = *by_entry.get(&entry.entry_idx).ok_or_else(|| {
                 EngineError::Backend(format!(
                     "device layout entry {} missing from the plan",
                     entry.entry_idx
@@ -8303,128 +8313,29 @@ impl Gfx1201LiveBackend {
                     dst_base + entry.layout.device_bytes - arena_end
                 )));
             }
-            let mut written = 0u64;
-            let mut first_err: Option<ferrite_hal::HalError> = None;
-            {
-                let rt = &self.rt;
-                let stream = self.stream.handle();
-                let emit = |chunk: &[u8]| {
-                    if first_err.is_some() {
-                        return;
-                    }
-                    if let Some(ring) = pinned_ring.as_mut() {
-                        let cap = ring.pin.bytes();
-                        for sub in chunk.chunks(cap) {
-                            if ring.off + sub.len() > cap {
-                                if ring.in_flight {
-                                    if let Err(e) = ring.stream.synchronize() {
-                                        first_err = Some(e);
-                                        return;
-                                    }
-                                    ring.in_flight = false;
-                                }
-                                ring.off = 0;
-                            }
-                            ring.pin.as_mut_bytes()[ring.off..ring.off + sub.len()]
-                                .copy_from_slice(sub);
-                            let src = unsafe {
-                                ring.pin
-                                    .as_ptr()
-                                    .cast::<u8>()
-                                    .add(ring.off)
-                                    .cast::<std::ffi::c_void>()
-                            };
-                            match rt.memcpy_htod_async(
-                                (dst_base + written) as *mut std::ffi::c_void,
-                                src,
-                                sub.len(),
-                                stream,
-                            ) {
-                                Ok(()) => {
-                                    ring.off += sub.len();
-                                    ring.in_flight = true;
-                                    written += sub.len() as u64;
-                                }
-                                Err(e) => {
-                                    first_err = Some(e);
-                                    return;
-                                }
-                            }
-                        }
-                    } else {
-                        match rt.memcpy_htod_async(
-                            (dst_base + written) as *mut std::ffi::c_void,
-                            chunk.as_ptr() as *const std::ffi::c_void,
-                            chunk.len(),
-                            stream,
-                        ) {
-                            Ok(()) => written += chunk.len() as u64,
-                            Err(e) => first_err = Some(e),
-                        }
-                    }
-                };
-                stream_prepared_chunks(rad, placement, &mut staging, emit)
-                    .map_err(|e| EngineError::Backend(format!("{}: {e}", placement.name)))?;
-            }
-            if let Some(e) = first_err {
-                return Err(EngineError::Hal(e));
-            }
-            if written != entry.layout.device_bytes {
-                return Err(EngineError::Backend(format!(
-                    "{}: streamed {written} B != layout device_bytes {}",
-                    placement.name, entry.layout.device_bytes
-                )));
-            }
-            // In-place unit-tile repack for MoE routed-expert TrellisU4 codes.
+            let rad_e = rad.entry_raw(entry.entry_idx);
+            let enc = rad.encoding_raw(rad_e.enc);
+            let scheme = ferrite_weights::encoding_scheme(&enc);
+            let mut repack = CpuRepack::None;
+            let mut lm_head_repack = None;
             if (placement.name.contains(".ffn_gate_up_exps.")
                 || placement.name.contains(".ffn_down_exps."))
                 && let Some(codes_bytes) = entry.layout.scales_offset
             {
-                let rad_e = rad.entry_raw(entry.entry_idx);
-                let enc = rad.encoding_raw(rad_e.enc);
-                let scheme = ferrite_weights::encoding_scheme(&enc);
                 if (scheme == "trellis.mad" || scheme == "trellis") && rad_e.rank >= 2 {
-                    let out_dim = rad_e.shape[0] as u32;
-                    let k_dim = rad_e.shape[1] as u32;
+                    let out_dim = rad_e.shape[0] as usize;
+                    let k_dim = rad_e.shape[1] as usize;
                     if out_dim > 0
                         && k_dim > 0
                         && out_dim % 16 == 0
                         && k_dim % 128 == 0
                         && (out_dim as u64) * (k_dim as u64) / 2 == codes_bytes
                     {
-                        let f_repack = self
-                            .kernels
-                            .kernel("ferrite_w65_repack_trellis_u4_unit")?;
-                        let scratch_ptr = self.ensure_repack_scratch(
-                            &mut repack_scratch,
-                            (codes_bytes as usize).max(1_048_576),
-                        )?;
-                        let n_units = (out_dim / 16) * (k_dim / 128);
-                        let mut ra = KernelArgs::new();
-                        ra.push(dst_base)
-                            .push(scratch_ptr)
-                            .push(1u32)
-                            .push(out_dim)
-                            .push(k_dim)
-                            .push(codes_bytes)
-                            .push(codes_bytes);
-                        ferrite_hal::hip_ffi::launch_kernel(
-                            f_repack,
-                            [n_units.div_ceil(4), 1, 1],
-                            [128, 1, 1],
-                            0,
-                            self.stream.handle(),
-                            &mut ra,
-                        )
-                        .map_err(EngineError::Hal)?;
-                        self.rt
-                            .memcpy_dtod_async(
-                                dst_base as *mut std::ffi::c_void,
-                                scratch_ptr as *const std::ffi::c_void,
-                                codes_bytes as usize,
-                                self.stream.handle(),
-                            )
-                            .map_err(EngineError::Hal)?;
+                        repack = CpuRepack::TrellisU4 {
+                            out_dim,
+                            k_dim,
+                            codes_bytes: codes_bytes as usize,
+                        };
                     }
                 }
             } else if !placement.name.starts_with("dflash.")
@@ -8434,64 +8345,28 @@ impl Gfx1201LiveBackend {
                     || placement.name.contains(".attn_q."))
                 && entry.layout.encoding_kind == ferrite_weights::EncodingKind::TrellisU5
             {
-                // Wave 67A: in-place 1280-byte unit-tile repack for TrellisU5
-                // `ssm_inz` and `attn_qg` codes planes.
-                let rad_e = rad.entry_raw(entry.entry_idx);
                 let codes_bytes = entry.layout.codes_bytes;
                 if rad_e.rank >= 2 {
-                    let out_dim = rad_e.shape[0] as u32;
-                    let k_dim = rad_e.shape[1] as u32;
+                    let out_dim = rad_e.shape[0] as usize;
+                    let k_dim = rad_e.shape[1] as usize;
                     if out_dim > 0
                         && k_dim > 0
                         && out_dim % 16 == 0
                         && k_dim % 128 == 0
                         && (out_dim as u64) * (k_dim as u64) * 5 / 8 == codes_bytes
                     {
-                        let codes_ptr = dst_base + entry.layout.codes_offset;
-                        let f_repack = self
-                            .kernels
-                            .kernel("ferrite_w66_repack_trellis_u5_unit")?;
-                        let scratch_ptr = self.ensure_repack_scratch(
-                            &mut repack_scratch,
-                            (codes_bytes as usize).max(1_048_576),
-                        )?;
-                        let n_units = (out_dim / 16) * (k_dim / 128);
-                        let mut ra = KernelArgs::new();
-                        ra.push(codes_ptr)
-                            .push(scratch_ptr)
-                            .push(out_dim)
-                            .push(k_dim);
-                        ferrite_hal::hip_ffi::launch_kernel(
-                            f_repack,
-                            [n_units.div_ceil(4), 1, 1],
-                            [128, 1, 1],
-                            0,
-                            self.stream.handle(),
-                            &mut ra,
-                        )
-                        .map_err(EngineError::Hal)?;
-                        self.rt
-                            .memcpy_dtod_async(
-                                codes_ptr as *mut std::ffi::c_void,
-                                scratch_ptr as *const std::ffi::c_void,
-                                codes_bytes as usize,
-                                self.stream.handle(),
-                            )
-                            .map_err(EngineError::Hal)?;
+                        repack = CpuRepack::TrellisU5 {
+                            out_dim,
+                            k_dim,
+                            codes_offset: entry.layout.codes_offset as usize,
+                            codes_bytes: codes_bytes as usize,
+                        };
                     }
                 }
             } else if placement.name == "output.weight"
                 && entry.layout.encoding_kind == ferrite_weights::EncodingKind::AffineI8Bf16
                 && let Some(exact) = self.exact_scratch.as_ref()
             {
-                // Wave 75B/76A: the load-time i8 -> 4+4 nibble-plane repack
-                // of the LM head (ferrite_repack_i8_to_bitplanes). The plane
-                // region is the frozen lm_head_i8p_bitplanes carve (the
-                // nibble split preserves the byte count: hidden / 2 +
-                // hidden / 2 = hidden bytes per row); the ORIGINAL i8 plane
-                // stays resident — the exact pass scores survivors from it
-                // verbatim. One launch, no dtod copy-back.
-                let rad_e = rad.entry_raw(entry.entry_idx);
                 if rad_e.rank >= 2 {
                     let out_dim = rad_e.shape[0] as u32;
                     let k_dim = rad_e.shape[1] as u32;
@@ -8500,41 +8375,986 @@ impl Gfx1201LiveBackend {
                         && k_dim > 0
                         && k_dim % 512 == 0
                         && (out_dim as u64) * (k_dim as u64) == codes_bytes
+                        && exact.lm_head_i8p_bitplanes.byte_len >= codes_bytes as usize
                     {
-                        let codes_ptr = dst_base + entry.layout.codes_offset;
-                        let planes_ptr =
-                            self.arena.slice_device_ptr(&exact.lm_head_i8p_bitplanes);
-                        let f_repack = self
-                            .kernels
-                            .kernel("ferrite_repack_i8_to_bitplanes")?;
-                        let mut ra = KernelArgs::new();
-                        ra.push(codes_ptr).push(planes_ptr).push(k_dim).push(out_dim);
-                        ferrite_hal::hip_ffi::launch_kernel(
-                            f_repack,
-                            [out_dim.div_ceil(8), 1, 1],
-                            [256, 1, 1],
-                            0,
-                            self.stream.handle(),
-                            &mut ra,
-                        )
-                        .map_err(EngineError::Hal)?;
+                        lm_head_repack = Some((
+                            dst_base + entry.layout.codes_offset,
+                            k_dim,
+                            out_dim,
+                            self.arena.slice_device_ptr(&exact.lm_head_i8p_bitplanes),
+                        ));
                     }
                 }
             }
-            uploaded += written;
+
+            let device_bytes = entry.layout.device_bytes as usize;
+            let mut file_start = rad_e.offset;
+            let mut file_end = rad_e.offset.saturating_add(rad_e.bytes);
+            let mut direct = DirectSource::Fallback;
+            match repack {
+                CpuRepack::TrellisU4 {
+                    out_dim,
+                    k_dim,
+                    codes_bytes,
+                } => {
+                    if rad_e.n_planes >= 1
+                        && ferrite_weights::plane_role(&enc.plane[0]) == "codes"
+                    {
+                        let p0 = rad.plane_raw(rad_e.plane_first);
+                        if p0.bytes as usize == codes_bytes {
+                            if codes_bytes == device_bytes {
+                                file_start = p0.offset;
+                                file_end = p0.offset + p0.bytes;
+                                direct = DirectSource::TrellisU4 {
+                                    codes_off: p0.offset,
+                                    codes_len: codes_bytes,
+                                    scale_off: p0.offset,
+                                    scale_len: 0,
+                                    out_dim,
+                                    k_dim,
+                                };
+                            } else {
+                                for pi in 1..rad_e.n_planes as usize {
+                                    if ferrite_weights::plane_role(&enc.plane[pi]) == "scale" {
+                                        let ps = rad.plane_raw(rad_e.plane_first + pi as u64);
+                                        if ps.bytes as usize == device_bytes - codes_bytes {
+                                            file_start = p0.offset.min(ps.offset);
+                                            file_end = (p0.offset + p0.bytes).max(ps.offset + ps.bytes);
+                                            direct = DirectSource::TrellisU4 {
+                                                codes_off: p0.offset,
+                                                codes_len: codes_bytes,
+                                                scale_off: ps.offset,
+                                                scale_len: ps.bytes as usize,
+                                                out_dim,
+                                                k_dim,
+                                            };
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                CpuRepack::TrellisU5 {
+                    out_dim,
+                    k_dim,
+                    codes_offset,
+                    codes_bytes,
+                } => {
+                    if codes_offset == 0
+                        && rad_e.n_planes >= 1
+                        && ferrite_weights::plane_role(&enc.plane[0]) == "codes"
+                    {
+                        let p0 = rad.plane_raw(rad_e.plane_first);
+                        if p0.bytes as usize == codes_bytes {
+                            if codes_bytes == device_bytes {
+                                file_start = p0.offset;
+                                file_end = p0.offset + p0.bytes;
+                                direct = DirectSource::TrellisU5 {
+                                    codes_off: p0.offset,
+                                    codes_len: codes_bytes,
+                                    scale_off: p0.offset,
+                                    scale_len: 0,
+                                    out_dim,
+                                    k_dim,
+                                };
+                            } else {
+                                for pi in 1..rad_e.n_planes as usize {
+                                    if ferrite_weights::plane_role(&enc.plane[pi]) == "scale" {
+                                        let ps = rad.plane_raw(rad_e.plane_first + pi as u64);
+                                        if ps.bytes as usize == device_bytes - codes_bytes {
+                                            file_start = p0.offset.min(ps.offset);
+                                            file_end = (p0.offset + p0.bytes).max(ps.offset + ps.bytes);
+                                            direct = DirectSource::TrellisU5 {
+                                                codes_off: p0.offset,
+                                                codes_len: codes_bytes,
+                                                scale_off: ps.offset,
+                                                scale_len: ps.bytes as usize,
+                                                out_dim,
+                                                k_dim,
+                                            };
+                                        }
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                CpuRepack::None => {
+                    if matches!(
+                        ferrite_weights::classify_upload_transform(scheme),
+                        ferrite_weights::UploadTransform::RawPassthrough
+                    ) && rad_e.bytes as usize == device_bytes
+                    {
+                        file_start = rad_e.offset;
+                        file_end = rad_e.offset + rad_e.bytes;
+                        direct = DirectSource::Raw {
+                            off: rad_e.offset,
+                            len: device_bytes,
+                        };
+                    }
+                }
+            }
+
+            jobs.push(UploadJob {
+                placement,
+                dst_base,
+                device_bytes,
+                file_start,
+                file_end,
+                repack,
+                direct,
+                lm_head_repack,
+            });
         }
-        if let Some(buf) = repack_scratch.take() {
+
+        // Fast overlapped `O_DIRECT` + 16-thread RAM-to-pinned CPU repack + 4-slot
+        // async H2D DMA pipeline. Falls back cleanly for fake HAL test harnesses
+        // without `hipEventSynchronize` / pinned allocations.
+        const NUM_SLOTS: usize = 4;
+        const SLOT_CAP: usize = 32 * 1024 * 1024;
+        const IO_SPAN_CAP: usize = 40 * 1024 * 1024;
+        const IO_GAP_MAX: u64 = 1024 * 1024;
+        const IO_ALIGN: usize = 4096;
+
+        let can_fast_parallel = self.rt.has_event_sync() && jobs.len() >= 16;
+        let mut fast_slots: Option<(Vec<PinnedHost>, Vec<HipEventGuard>)> = if can_fast_parallel {
+            let mut pins = Vec::with_capacity(NUM_SLOTS);
+            let mut evs = Vec::with_capacity(NUM_SLOTS);
+            let mut ok = true;
+            for _ in 0..NUM_SLOTS {
+                match (
+                    PinnedHost::alloc(&self.rt, SLOT_CAP),
+                    HipEventGuard::create_disable_timing(&self.rt),
+                ) {
+                    (Ok(p), Ok(e)) => {
+                        pins.push(p);
+                        evs.push(e);
+                    }
+                    _ => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok { Some((pins, evs)) } else { None }
+        } else {
+            None
+        };
+
+        if let Some((mut pins, evs)) = fast_slots.take() {
+            use std::os::unix::fs::OpenOptionsExt;
+            use std::os::unix::io::AsRawFd;
+
+            struct AlignedBuf {
+                ptr: *mut u8,
+                cap: usize,
+            }
+            unsafe impl Send for AlignedBuf {}
+            unsafe impl Sync for AlignedBuf {}
+            impl AlignedBuf {
+                fn new(cap: usize) -> Result<Self, EngineError> {
+                    let aligned_cap = cap.div_ceil(IO_ALIGN) * IO_ALIGN;
+                    let layout = std::alloc::Layout::from_size_align(aligned_cap, IO_ALIGN)
+                        .map_err(|e| EngineError::Backend(format!("aligned io layout: {e}")))?;
+                    let ptr = unsafe { std::alloc::alloc(layout) };
+                    if ptr.is_null() {
+                        return Err(EngineError::Backend("aligned io alloc failed".into()));
+                    }
+                    Ok(Self {
+                        ptr,
+                        cap: aligned_cap,
+                    })
+                }
+                fn as_slice(&self, len: usize) -> &[u8] {
+                    unsafe { std::slice::from_raw_parts(self.ptr, len) }
+                }
+                fn as_mut_slice(&mut self, len: usize) -> &mut [u8] {
+                    unsafe { std::slice::from_raw_parts_mut(self.ptr, len) }
+                }
+            }
+            impl Drop for AlignedBuf {
+                fn drop(&mut self) {
+                    if !self.ptr.is_null() {
+                        if let Ok(layout) = std::alloc::Layout::from_size_align(self.cap, IO_ALIGN)
+                        {
+                            unsafe { std::alloc::dealloc(self.ptr, layout) };
+                        }
+                    }
+                }
+            }
+
+            // Read `[aligned_start, aligned_start + aligned_len)` with up to 4 parallel
+            // `pread` slices on the same fd to saturate NVMe queue depth (~6.8 GB/s).
+            fn pread_range_parallel(
+                fd: std::os::unix::io::RawFd,
+                is_direct: bool,
+                aligned_start: u64,
+                min_needed: usize,
+                dst: &mut [u8],
+            ) -> Result<(), String> {
+                let total = dst.len();
+                let n_slices = if total >= 16 * 1024 * 1024 {
+                    4
+                } else if total >= 4 * 1024 * 1024 {
+                    2
+                } else {
+                    1
+                };
+                let slice_sz = total.div_ceil(n_slices).div_ceil(IO_ALIGN) * IO_ALIGN;
+                let first_err: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+                std::thread::scope(|s| {
+                    let mut rem = dst;
+                    let mut rel = 0usize;
+                    while !rem.is_empty() {
+                        let take = slice_sz.min(rem.len());
+                        let (part, next) = rem.split_at_mut(take);
+                        rem = next;
+                        let part_off = aligned_start + rel as u64;
+                        let part_min = min_needed.saturating_sub(rel).min(take);
+                        rel += take;
+                        let err_ref = &first_err;
+                        s.spawn(move || {
+                            let mut done = 0usize;
+                            while done < part_min {
+                                let rc = unsafe {
+                                    libc::pread(
+                                        fd,
+                                        part.as_mut_ptr().add(done).cast::<std::ffi::c_void>(),
+                                        part.len() - done,
+                                        (part_off + done as u64) as libc::off_t,
+                                    )
+                                };
+                                if rc < 0 {
+                                    let err = std::io::Error::last_os_error();
+                                    if err.kind() == std::io::ErrorKind::Interrupted {
+                                        continue;
+                                    }
+                                    let mut g = err_ref.lock().unwrap();
+                                    if g.is_none() {
+                                        *g = Some(format!(
+                                            "pread(off={}, len={}, direct={is_direct}): {err}",
+                                            part_off + done as u64,
+                                            part.len() - done
+                                        ));
+                                    }
+                                    return;
+                                }
+                                if rc == 0 {
+                                    let mut g = err_ref.lock().unwrap();
+                                    if g.is_none() {
+                                        *g = Some(format!(
+                                            "unexpected EOF in pread at off={} (read {done}/{part_min})",
+                                            part_off + done as u64
+                                        ));
+                                    }
+                                    return;
+                                }
+                                done += rc as usize;
+                            }
+                        });
+                    }
+                });
+                if !is_direct {
+                    unsafe {
+                        libc::posix_fadvise(
+                            fd,
+                            aligned_start as libc::off_t,
+                            total as libc::off_t,
+                            libc::POSIX_FADV_DONTNEED,
+                        );
+                    }
+                }
+                if let Some(msg) = first_err.into_inner().unwrap() {
+                    return Err(msg);
+                }
+                Ok(())
+            }
+
+            // Open a dedicated `O_DIRECT` fd on the `.rad` file (falling back to
+            // buffered `O_RDONLY` + immediate `POSIX_FADV_DONTNEED` on tmpfs/etc).
+            let (io_file, is_direct) = match std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_DIRECT)
+                .open(rad.path())
+            {
+                Ok(f) => (f, true),
+                Err(_) => {
+                    let f = std::fs::File::open(rad.path()).map_err(|e| {
+                        EngineError::Backend(format!("open {} for upload: {e}", rad.path().display()))
+                    })?;
+                    (f, false)
+                }
+            };
+            let io_fd = io_file.as_raw_fd();
+
+            // Sort jobs by source file offset so NVMe reads are strictly sequential.
+            jobs.sort_by_key(|j| j.file_start);
+
+            // Partition jobs into I/O-friendly work items: either a batch of consecutive
+            // small jobs (bridging gaps <= 1 MiB, total file span <= 40 MiB, device bytes
+            // <= 32 MiB) or a single chunk of an oversized raw tensor (> 32 MiB, e.g.
+            // `output.weight` 508 MiB) or a rare oversized non-raw fallback tensor.
+            enum WorkItem {
+                Batch {
+                    start: usize,
+                    end: usize,
+                    device_bytes: usize,
+                    aligned_start: u64,
+                    aligned_len: usize,
+                    min_needed: usize,
+                    needs_io: bool,
+                },
+                BigRawChunk {
+                    dst_addr: u64,
+                    file_off: u64,
+                    len: usize,
+                    aligned_start: u64,
+                    aligned_len: usize,
+                    min_needed: usize,
+                },
+                BigFallback {
+                    job_idx: usize,
+                },
+            }
+
+            let mut items: Vec<WorkItem> = Vec::new();
+            let mut pending_lm_repack: Option<(u64, u32, u32, u64)> = None;
+            let mut ji = 0usize;
+            while ji < jobs.len() {
+                if let Some(lm) = jobs[ji].lm_head_repack {
+                    pending_lm_repack = Some(lm);
+                }
+                if jobs[ji].device_bytes > SLOT_CAP {
+                    if let DirectSource::Raw { off, len } = jobs[ji].direct {
+                        let mut rel = 0usize;
+                        while rel < len {
+                            let take = (len - rel).min(SLOT_CAP);
+                            let foff = off + rel as u64;
+                            let fend = foff + take as u64;
+                            let a_start = foff & !(IO_ALIGN as u64 - 1);
+                            let a_end = fend.div_ceil(IO_ALIGN as u64) * IO_ALIGN as u64;
+                            items.push(WorkItem::BigRawChunk {
+                                dst_addr: jobs[ji].dst_base + rel as u64,
+                                file_off: foff,
+                                len: take,
+                                aligned_start: a_start,
+                                aligned_len: (a_end - a_start) as usize,
+                                min_needed: (fend - a_start) as usize,
+                            });
+                            rel += take;
+                        }
+                    } else {
+                        items.push(WorkItem::BigFallback { job_idx: ji });
+                    }
+                    ji += 1;
+                    continue;
+                }
+
+                let batch_start = ji;
+                let mut batch_bytes = jobs[ji].device_bytes;
+                let mut span_start = jobs[ji].file_start;
+                let mut span_end = jobs[ji].file_end;
+                let mut needs_io = !matches!(jobs[ji].direct, DirectSource::Fallback);
+                ji += 1;
+                while ji < jobs.len() {
+                    let next = &jobs[ji];
+                    if next.device_bytes > SLOT_CAP || batch_bytes + next.device_bytes > SLOT_CAP {
+                        break;
+                    }
+                    let new_start = span_start.min(next.file_start);
+                    let new_end = span_end.max(next.file_end);
+                    let gap = next.file_start.saturating_sub(span_end);
+                    let a_start = new_start & !(IO_ALIGN as u64 - 1);
+                    let a_end = new_end.div_ceil(IO_ALIGN as u64) * IO_ALIGN as u64;
+                    if gap > IO_GAP_MAX || (a_end - a_start) as usize > IO_SPAN_CAP {
+                        break;
+                    }
+                    if let Some(lm) = next.lm_head_repack {
+                        pending_lm_repack = Some(lm);
+                    }
+                    batch_bytes += next.device_bytes;
+                    span_start = new_start;
+                    span_end = new_end;
+                    needs_io |= !matches!(next.direct, DirectSource::Fallback);
+                    ji += 1;
+                }
+                let a_start = span_start & !(IO_ALIGN as u64 - 1);
+                let a_end = span_end.div_ceil(IO_ALIGN as u64) * IO_ALIGN as u64;
+                items.push(WorkItem::Batch {
+                    start: batch_start,
+                    end: ji,
+                    device_bytes: batch_bytes,
+                    aligned_start: a_start,
+                    aligned_len: (a_end - a_start) as usize,
+                    min_needed: (span_end - a_start) as usize,
+                    needs_io,
+                });
+            }
+
+            // Double-buffered NVMe I/O reader channel: I/O thread prefetches item `i + 1`
+            // directly into an aligned 40 MiB RAM buffer while 16 CPU worker threads
+            // repack item `i` into pinned staging and the GPU runs async H2D DMA.
+            let io_buf_cap = IO_SPAN_CAP + 2 * IO_ALIGN;
+            let (free_tx, free_rx) = std::sync::mpsc::channel::<AlignedBuf>();
+            let (ready_tx, ready_rx) =
+                std::sync::mpsc::channel::<Result<(usize, AlignedBuf), String>>();
+            for _ in 0..2 {
+                free_tx
+                    .send(AlignedBuf::new(io_buf_cap)?)
+                    .map_err(|_| EngineError::Backend("io buf init send failed".into()))?;
+            }
+
+            // Pre-extract lightweight read descriptors for the I/O thread.
+            let io_reqs: Vec<Option<(u64, usize, usize)>> = items
+                .iter()
+                .map(|it| match *it {
+                    WorkItem::Batch {
+                        aligned_start,
+                        aligned_len,
+                        min_needed,
+                        needs_io,
+                        ..
+                    } if needs_io => Some((aligned_start, aligned_len, min_needed)),
+                    WorkItem::BigRawChunk {
+                        aligned_start,
+                        aligned_len,
+                        min_needed,
+                        ..
+                    } => Some((aligned_start, aligned_len, min_needed)),
+                    _ => None,
+                })
+                .collect();
+
+            let n_workers = std::thread::available_parallelism()
+                .map(|n| n.get())
+                .unwrap_or(8)
+                .clamp(2, 16);
+            let mut slot_in_flight = [false; NUM_SLOTS];
+            let mut cur_slot = 0usize;
+            let mut uploaded = 0u64;
+
+            let io_res: Result<(), EngineError> = std::thread::scope(|outer| {
+                let io_handle = outer.spawn(move || {
+                    for (idx, req) in io_reqs.into_iter().enumerate() {
+                        let Some((a_start, a_len, min_needed)) = req else {
+                            continue;
+                        };
+                        let Ok(mut buf) = free_rx.recv() else {
+                            break;
+                        };
+                        let res = pread_range_parallel(
+                            io_fd,
+                            is_direct,
+                            a_start,
+                            min_needed,
+                            buf.as_mut_slice(a_len),
+                        );
+                        match res {
+                            Ok(()) => {
+                                if ready_tx.send(Ok((idx, buf))).is_err() {
+                                    break;
+                                }
+                            }
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(e));
+                                break;
+                            }
+                        }
+                    }
+                });
+
+                let mut loop_err: Option<EngineError> = None;
+                for (item_idx, item) in items.iter().enumerate() {
+                    match *item {
+                        WorkItem::BigRawChunk {
+                            dst_addr,
+                            file_off,
+                            len,
+                            aligned_start,
+                            aligned_len,
+                            ..
+                        } => {
+                            let io_buf = match ready_rx.recv() {
+                                Ok(Ok((got_idx, b))) if got_idx == item_idx => b,
+                                Ok(Ok((got_idx, _))) => {
+                                    loop_err = Some(EngineError::Backend(format!(
+                                        "upload io order mismatch: got {got_idx}, expected {item_idx}"
+                                    )));
+                                    break;
+                                }
+                                Ok(Err(e)) => {
+                                    loop_err = Some(EngineError::Backend(e));
+                                    break;
+                                }
+                                Err(_) => {
+                                    loop_err = Some(EngineError::Backend(
+                                        "upload io thread terminated early".into(),
+                                    ));
+                                    break;
+                                }
+                            };
+                            if slot_in_flight[cur_slot] {
+                                if let Err(e) = evs[cur_slot].synchronize() {
+                                    loop_err = Some(EngineError::Hal(e));
+                                    break;
+                                }
+                                slot_in_flight[cur_slot] = false;
+                            }
+                            let rel_off = (file_off - aligned_start) as usize;
+                            let src_chunk = &io_buf.as_slice(aligned_len)[rel_off..rel_off + len];
+                            let dst_pin = &mut pins[cur_slot].as_mut_bytes()[..len];
+                            let cp_t = n_workers.min(8);
+                            let cp_chunk = len.div_ceil(cp_t);
+                            std::thread::scope(|s| {
+                                let mut drem = dst_pin;
+                                let mut soff = 0usize;
+                                while soff < len {
+                                    let take = cp_chunk.min(len - soff);
+                                    let (dpart, dnext) = drem.split_at_mut(take);
+                                    drem = dnext;
+                                    let spart = &src_chunk[soff..soff + take];
+                                    soff += take;
+                                    s.spawn(move || dpart.copy_from_slice(spart));
+                                }
+                            });
+                            let _ = free_tx.send(io_buf);
+                            if let Err(e) = self.rt.memcpy_htod_async(
+                                dst_addr as *mut std::ffi::c_void,
+                                pins[cur_slot].as_ptr(),
+                                len,
+                                self.stream.handle(),
+                            ) {
+                                loop_err = Some(EngineError::Hal(e));
+                                break;
+                            }
+                            if let Err(e) = evs[cur_slot].record(&self.stream) {
+                                loop_err = Some(EngineError::Hal(e));
+                                break;
+                            }
+                            slot_in_flight[cur_slot] = true;
+                            cur_slot = (cur_slot + 1) % NUM_SLOTS;
+                            uploaded += len as u64;
+                        }
+                        WorkItem::BigFallback { job_idx } => {
+                            let job = &jobs[job_idx];
+                            let mut raw_buf = Vec::new();
+                            if let Err(e) = prepare_tensor_for_device(rad, job.placement, &mut raw_buf) {
+                                loop_err = Some(EngineError::Backend(format!(
+                                    "{}: {e}",
+                                    job.placement.name
+                                )));
+                                break;
+                            }
+                            if raw_buf.len() != job.device_bytes {
+                                loop_err = Some(EngineError::Backend(format!(
+                                    "{}: staged {} B != layout {}",
+                                    job.placement.name,
+                                    raw_buf.len(),
+                                    job.device_bytes
+                                )));
+                                break;
+                            }
+                            match job.repack {
+                                CpuRepack::None => {}
+                                CpuRepack::TrellisU4 {
+                                    out_dim,
+                                    k_dim,
+                                    codes_bytes,
+                                } => {
+                                    let mut tmp = vec![0u8; codes_bytes];
+                                    repack_trellis_u4_unit_cpu(
+                                        &raw_buf[..codes_bytes],
+                                        out_dim,
+                                        k_dim,
+                                        &mut tmp,
+                                    );
+                                    raw_buf[..codes_bytes].copy_from_slice(&tmp);
+                                }
+                                CpuRepack::TrellisU5 {
+                                    out_dim,
+                                    k_dim,
+                                    codes_offset,
+                                    codes_bytes,
+                                } => {
+                                    let mut tmp = vec![0u8; codes_bytes];
+                                    repack_trellis_u5_unit_cpu(
+                                        &raw_buf[codes_offset..codes_offset + codes_bytes],
+                                        out_dim,
+                                        k_dim,
+                                        &mut tmp,
+                                    );
+                                    raw_buf[codes_offset..codes_offset + codes_bytes]
+                                        .copy_from_slice(&tmp);
+                                }
+                            }
+                            let mut off = 0usize;
+                            while off < raw_buf.len() {
+                                let len = (raw_buf.len() - off).min(SLOT_CAP);
+                                if slot_in_flight[cur_slot] {
+                                    if let Err(e) = evs[cur_slot].synchronize() {
+                                        loop_err = Some(EngineError::Hal(e));
+                                        break;
+                                    }
+                                    slot_in_flight[cur_slot] = false;
+                                }
+                                pins[cur_slot].as_mut_bytes()[..len]
+                                    .copy_from_slice(&raw_buf[off..off + len]);
+                                if let Err(e) = self.rt.memcpy_htod_async(
+                                    (job.dst_base + off as u64) as *mut std::ffi::c_void,
+                                    pins[cur_slot].as_ptr(),
+                                    len,
+                                    self.stream.handle(),
+                                ) {
+                                    loop_err = Some(EngineError::Hal(e));
+                                    break;
+                                }
+                                if let Err(e) = evs[cur_slot].record(&self.stream) {
+                                    loop_err = Some(EngineError::Hal(e));
+                                    break;
+                                }
+                                slot_in_flight[cur_slot] = true;
+                                cur_slot = (cur_slot + 1) % NUM_SLOTS;
+                                off += len;
+                            }
+                            if loop_err.is_some() {
+                                break;
+                            }
+                            uploaded += job.device_bytes as u64;
+                        }
+                        WorkItem::Batch {
+                            start,
+                            end,
+                            device_bytes: batch_bytes,
+                            aligned_start,
+                            aligned_len,
+                            needs_io,
+                            ..
+                        } => {
+                            let io_buf = if needs_io {
+                                match ready_rx.recv() {
+                                    Ok(Ok((got_idx, b))) if got_idx == item_idx => Some(b),
+                                    Ok(Ok((got_idx, _))) => {
+                                        loop_err = Some(EngineError::Backend(format!(
+                                            "upload io order mismatch: got {got_idx}, expected {item_idx}"
+                                        )));
+                                        break;
+                                    }
+                                    Ok(Err(e)) => {
+                                        loop_err = Some(EngineError::Backend(e));
+                                        break;
+                                    }
+                                    Err(_) => {
+                                        loop_err = Some(EngineError::Backend(
+                                            "upload io thread terminated early".into(),
+                                        ));
+                                        break;
+                                    }
+                                }
+                            } else {
+                                None
+                            };
+
+                            if slot_in_flight[cur_slot] {
+                                if let Err(e) = evs[cur_slot].synchronize() {
+                                    loop_err = Some(EngineError::Hal(e));
+                                    break;
+                                }
+                                slot_in_flight[cur_slot] = false;
+                            }
+
+                            let batch = &jobs[start..end];
+                            let io_slice: &[u8] =
+                                io_buf.as_ref().map_or(&[], |b| b.as_slice(aligned_len));
+                            let slot_buf = &mut pins[cur_slot].as_mut_bytes()[..batch_bytes];
+                            let threads = n_workers.min(batch.len().max(1));
+                            let jobs_per_thread = batch.len().div_ceil(threads);
+                            let first_err: std::sync::Mutex<Option<String>> =
+                                std::sync::Mutex::new(None);
+                            std::thread::scope(|s| {
+                                let mut rem_slice = slot_buf;
+                                let mut job_off = 0usize;
+                                while job_off < batch.len() {
+                                    let sub_end = (job_off + jobs_per_thread).min(batch.len());
+                                    let sub_jobs = &batch[job_off..sub_end];
+                                    let sub_bytes: usize =
+                                        sub_jobs.iter().map(|j| j.device_bytes).sum();
+                                    let (my_buf, next_buf) = rem_slice.split_at_mut(sub_bytes);
+                                    rem_slice = next_buf;
+                                    job_off = sub_end;
+                                    let first_err_ref = &first_err;
+                                    s.spawn(move || {
+                                        let mut local_tmp: Vec<u8> = Vec::new();
+                                        let mut pos = 0usize;
+                                        for job in sub_jobs {
+                                            let dst = &mut my_buf[pos..pos + job.device_bytes];
+                                            pos += job.device_bytes;
+                                            match job.direct {
+                                                DirectSource::TrellisU4 {
+                                                    codes_off,
+                                                    codes_len,
+                                                    scale_off,
+                                                    scale_len,
+                                                    out_dim,
+                                                    k_dim,
+                                                } => {
+                                                    let c0 = (codes_off - aligned_start) as usize;
+                                                    repack_trellis_u4_unit_cpu(
+                                                        &io_slice[c0..c0 + codes_len],
+                                                        out_dim,
+                                                        k_dim,
+                                                        &mut dst[..codes_len],
+                                                    );
+                                                    if scale_len > 0 {
+                                                        let s0 =
+                                                            (scale_off - aligned_start) as usize;
+                                                        dst[codes_len..].copy_from_slice(
+                                                            &io_slice[s0..s0 + scale_len],
+                                                        );
+                                                    }
+                                                    continue;
+                                                }
+                                                DirectSource::TrellisU5 {
+                                                    codes_off,
+                                                    codes_len,
+                                                    scale_off,
+                                                    scale_len,
+                                                    out_dim,
+                                                    k_dim,
+                                                } => {
+                                                    let c0 = (codes_off - aligned_start) as usize;
+                                                    repack_trellis_u5_unit_cpu(
+                                                        &io_slice[c0..c0 + codes_len],
+                                                        out_dim,
+                                                        k_dim,
+                                                        &mut dst[..codes_len],
+                                                    );
+                                                    if scale_len > 0 {
+                                                        let s0 =
+                                                            (scale_off - aligned_start) as usize;
+                                                        dst[codes_len..].copy_from_slice(
+                                                            &io_slice[s0..s0 + scale_len],
+                                                        );
+                                                    }
+                                                    continue;
+                                                }
+                                                DirectSource::Raw { off, len } => {
+                                                    let r0 = (off - aligned_start) as usize;
+                                                    dst.copy_from_slice(&io_slice[r0..r0 + len]);
+                                                    continue;
+                                                }
+                                                DirectSource::Fallback => {}
+                                            }
+                                            if let Err(e) = prepare_tensor_for_device(
+                                                rad,
+                                                job.placement,
+                                                &mut local_tmp,
+                                            ) {
+                                                let mut g = first_err_ref.lock().unwrap();
+                                                if g.is_none() {
+                                                    *g = Some(format!(
+                                                        "{}: {e}",
+                                                        job.placement.name
+                                                    ));
+                                                }
+                                                return;
+                                            }
+                                            if local_tmp.len() != job.device_bytes {
+                                                let mut g = first_err_ref.lock().unwrap();
+                                                if g.is_none() {
+                                                    *g = Some(format!(
+                                                        "{}: staged {} B != layout {}",
+                                                        job.placement.name,
+                                                        local_tmp.len(),
+                                                        job.device_bytes
+                                                    ));
+                                                }
+                                                return;
+                                            }
+                                            match job.repack {
+                                                CpuRepack::None => {
+                                                    dst.copy_from_slice(&local_tmp);
+                                                }
+                                                CpuRepack::TrellisU4 {
+                                                    out_dim,
+                                                    k_dim,
+                                                    codes_bytes,
+                                                } => {
+                                                    repack_trellis_u4_unit_cpu(
+                                                        &local_tmp[..codes_bytes],
+                                                        out_dim,
+                                                        k_dim,
+                                                        &mut dst[..codes_bytes],
+                                                    );
+                                                    if codes_bytes < job.device_bytes {
+                                                        dst[codes_bytes..].copy_from_slice(
+                                                            &local_tmp[codes_bytes..],
+                                                        );
+                                                    }
+                                                }
+                                                CpuRepack::TrellisU5 {
+                                                    out_dim,
+                                                    k_dim,
+                                                    codes_offset,
+                                                    codes_bytes,
+                                                } => {
+                                                    if codes_offset > 0 {
+                                                        dst[..codes_offset].copy_from_slice(
+                                                            &local_tmp[..codes_offset],
+                                                        );
+                                                    }
+                                                    repack_trellis_u5_unit_cpu(
+                                                        &local_tmp
+                                                            [codes_offset..codes_offset + codes_bytes],
+                                                        out_dim,
+                                                        k_dim,
+                                                        &mut dst
+                                                            [codes_offset..codes_offset + codes_bytes],
+                                                    );
+                                                    let tail = codes_offset + codes_bytes;
+                                                    if tail < job.device_bytes {
+                                                        dst[tail..].copy_from_slice(&local_tmp[tail..]);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    });
+                                }
+                            });
+                            if let Some(buf) = io_buf {
+                                let _ = free_tx.send(buf);
+                            }
+                            if let Some(msg) = first_err.into_inner().unwrap() {
+                                loop_err = Some(EngineError::Backend(msg));
+                                break;
+                            }
+
+                            // Dispatch coalesced async H2D DMAs for contiguous (src, dst) runs.
+                            let pin_base = pins[cur_slot].as_ptr().cast::<u8>();
+                            let mut src_pos = 0usize;
+                            let mut bi = 0usize;
+                            while bi < batch.len() {
+                                let run_src = src_pos;
+                                let run_dst = batch[bi].dst_base;
+                                let mut run_len = batch[bi].device_bytes;
+                                src_pos += batch[bi].device_bytes;
+                                bi += 1;
+                                while bi < batch.len()
+                                    && batch[bi].dst_base == run_dst + run_len as u64
+                                {
+                                    run_len += batch[bi].device_bytes;
+                                    src_pos += batch[bi].device_bytes;
+                                    bi += 1;
+                                }
+                                let src_ptr =
+                                    unsafe { pin_base.add(run_src).cast::<std::ffi::c_void>() };
+                                if let Err(e) = self.rt.memcpy_htod_async(
+                                    run_dst as *mut std::ffi::c_void,
+                                    src_ptr,
+                                    run_len,
+                                    self.stream.handle(),
+                                ) {
+                                    loop_err = Some(EngineError::Hal(e));
+                                    break;
+                                }
+                            }
+                            if loop_err.is_some() {
+                                break;
+                            }
+                            if let Err(e) = evs[cur_slot].record(&self.stream) {
+                                loop_err = Some(EngineError::Hal(e));
+                                break;
+                            }
+                            slot_in_flight[cur_slot] = true;
+                            cur_slot = (cur_slot + 1) % NUM_SLOTS;
+                            uploaded += batch_bytes as u64;
+                        }
+                    }
+                }
+                drop(free_tx);
+                drop(ready_rx);
+                let _ = io_handle.join();
+                if let Some(e) = loop_err {
+                    Err(e)
+                } else {
+                    Ok(())
+                }
+            });
+            drop(io_file);
+            io_res?;
+
+            if let Some((codes_ptr, k_dim, out_dim, planes_ptr)) = pending_lm_repack {
+                let f_repack = self.kernels.kernel("ferrite_repack_i8_to_bitplanes")?;
+                let mut ra = KernelArgs::new();
+                ra.push(codes_ptr).push(planes_ptr).push(k_dim).push(out_dim);
+                ferrite_hal::hip_ffi::launch_kernel(
+                    f_repack,
+                    [out_dim.div_ceil(8), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    self.stream.handle(),
+                    &mut ra,
+                )
+                .map_err(EngineError::Hal)?;
+            }
+
+            // Ensure all DMAs complete before dropping the temporary pinned staging slots.
             self.stream.synchronize().map_err(EngineError::Hal)?;
-            if let Some(ring) = pinned_ring.as_mut() {
-                ring.in_flight = false;
-            }
-            drop(buf);
+            return Ok(uploaded);
         }
-        if let Some(mut ring) = pinned_ring.take() {
-            if ring.in_flight {
-                ring.stream.synchronize().map_err(EngineError::Hal)?;
-                ring.in_flight = false;
+
+        // Fallback serial path (used by mock/fake HAL unit tests without events).
+        let mut staging: Vec<u8> = Vec::new();
+        let mut uploaded = 0u64;
+        for job in &jobs {
+            let mut written = 0u64;
+            let mut first_err: Option<ferrite_hal::HalError> = None;
+            {
+                let rt = &self.rt;
+                let stream = self.stream.handle();
+                let emit = |chunk: &[u8]| {
+                    if first_err.is_some() {
+                        return;
+                    }
+                    match rt.memcpy_htod_async(
+                        (job.dst_base + written) as *mut std::ffi::c_void,
+                        chunk.as_ptr() as *const std::ffi::c_void,
+                        chunk.len(),
+                        stream,
+                    ) {
+                        Ok(()) => written += chunk.len() as u64,
+                        Err(e) => first_err = Some(e),
+                    }
+                };
+                stream_prepared_chunks(rad, job.placement, &mut staging, emit)
+                    .map_err(|e| EngineError::Backend(format!("{}: {e}", job.placement.name)))?;
             }
+            if let Some(e) = first_err {
+                return Err(EngineError::Hal(e));
+            }
+            if written != job.device_bytes as u64 {
+                return Err(EngineError::Backend(format!(
+                    "{}: streamed {written} B != layout device_bytes {}",
+                    job.placement.name, job.device_bytes
+                )));
+            }
+            if let Some((codes_ptr, k_dim, out_dim, planes_ptr)) = job.lm_head_repack {
+                let f_repack = self.kernels.kernel("ferrite_repack_i8_to_bitplanes")?;
+                let mut ra = KernelArgs::new();
+                ra.push(codes_ptr).push(planes_ptr).push(k_dim).push(out_dim);
+                ferrite_hal::hip_ffi::launch_kernel(
+                    f_repack,
+                    [out_dim.div_ceil(8), 1, 1],
+                    [256, 1, 1],
+                    0,
+                    self.stream.handle(),
+                    &mut ra,
+                )
+                .map_err(EngineError::Hal)?;
+            }
+            uploaded += written;
         }
         Ok(uploaded)
     }
@@ -11705,14 +12525,25 @@ impl Gfx1201LiveBackend {
         let ple_dev = arena.carve_f32(PLE_INJECT_WORDS)?;
         let samples_dev =
             arena.carve_bytes(SAMPLED_TOKEN_CAPACITY * std::mem::size_of::<u32>(), 256)?;
-        let scratch = ActivationScratchLayout::carve_with_options(
-            &mut arena,
-            cfg,
-            max_t,
-            ferrite_kv::KvDtype::from_env(),
-            with_lora,
-        )
-        .map_err(EngineError::Hal)?;
+        let scratch = if paged_qsa_mode {
+            ActivationScratchLayout::carve_for_exact_paged(
+                &mut arena,
+                cfg,
+                ferrite_kv::KvDtype::from_env(),
+                with_lora,
+                max_t,
+            )
+            .map_err(EngineError::Hal)?
+        } else {
+            ActivationScratchLayout::carve_with_options(
+                &mut arena,
+                cfg,
+                max_t,
+                ferrite_kv::KvDtype::from_env(),
+                with_lora,
+            )
+            .map_err(EngineError::Hal)?
+        };
         let exact_scratch = if paged_qsa_mode {
             ExactScratchLayout::carve_exact_shared_paged(
                 &mut arena, cfg, max_t, n_seqs, qsa_pages,
@@ -13289,12 +14120,23 @@ impl Gfx1201LiveBackend {
                 let skv_base = p(&exact.qsa_splitkv_scratch);
                 let max_splits =
                     (exact.qsa_splitkv_scratch.byte_len / (t_tokens * 16 * 258 * 4)).max(1) as u32;
-                let desired_splits = if c == 1 {
-                    8u32
+                let full_cu_splits = std::env::var("FERRITE_QSA_PAIR_FULL_CU")
+                    .map(|v| v != "0")
+                    .unwrap_or(true);
+                let (desired_splits, use_block32) = if c == 1 && full_cu_splits {
+                    if t_tokens <= 2 {
+                        (32u32, true)
+                    } else if t_tokens <= 8 {
+                        (16u32, true)
+                    } else {
+                        (8u32, false)
+                    }
+                } else if c == 1 {
+                    (8u32, false)
                 } else if t_tokens <= 16 {
-                    8
+                    (8u32, false)
                 } else {
-                    4
+                    (4u32, false)
                 };
                 let n_splits = desired_splits.min(max_splits).max(1);
                 let o_bytes = (t_tokens as u64) * 16 * (n_splits as u64) * 256 * 4;
@@ -13304,7 +14146,9 @@ impl Gfx1201LiveBackend {
                 let l_part = m_part + ml_bytes;
                 let pt_dev = p(&exact.qsa_page_table_dev);
                 let pt_stride = pages as u32;
-                let tiles_per_seq = (tok_per_seq as c_uint).div_ceil(8);
+                let block_threads: c_uint = if use_block32 { 32 } else { 128 };
+                let toks_per_tile: c_uint = if use_block32 { 2 } else { 8 };
+                let tiles_per_seq = (tok_per_seq as c_uint).div_ceil(toks_per_tile);
 
                 let mut a_skv = KernelArgs::new();
                 a_skv.push(p(&exact.qsa_q_normed_bf16));
@@ -13331,7 +14175,7 @@ impl Gfx1201LiveBackend {
                     PlanPhase::ExactQsaAttn,
                     step.layer,
                     [2, tiles_per_seq * c as c_uint, n_splits],
-                    [128, 1, 1],
+                    [block_threads, 1, 1],
                     0,
                     a_skv,
                 )?;
@@ -13378,10 +14222,23 @@ impl Gfx1201LiveBackend {
                 let arena_base = ctx.arena_base;
                 let p = |s: &VramSlice| arena_base + s.byte_offset as u64;
                 let skv_base = p(&exact.qsa_splitkv_scratch);
+                let full_cu_splits = std::env::var("FERRITE_QSA_PAIR_FULL_CU")
+                    .map(|v| v != "0")
+                    .unwrap_or(true);
+                let n_splits: u32 = if full_cu_splits {
+                    if t_tokens <= 2 {
+                        32
+                    } else if t_tokens <= 8 {
+                        16
+                    } else {
+                        8
+                    }
+                } else {
+                    8
+                };
                 let o_part = skv_base;
                 let m_part = skv_base + 2_097_152;
                 let l_part = skv_base + 2_105_344;
-                let n_splits = 8u32;
 
                 let mut a_skv = KernelArgs::new();
                 a_skv.push(p(&exact.qsa_q_normed_bf16));
@@ -22802,7 +23659,7 @@ long fake_get(const char* name) {{
             };
             assert_eq!(
                 batched_seen,
-                if (t >= 4 && t <= 8) || t >= 16 {
+                if (t >= 2 && t <= 8) || t >= 16 {
                     264 - qsa_kv_delta + gdn_ab_w91_delta
                 } else {
                     183 - qsa_kv_delta + gdn_ab_w91_delta
@@ -25482,7 +26339,7 @@ long fake_get(const char* name) {{
         assert_eq!(ple_c1.args.count(), 9);
         assert!(rec_c1.iter().any(|s| s.kernel == "ferrite_w97_qsa_index_bkey_update_paged_bf16" && s.args.count() == 14));
         assert!(rec_c1.iter().any(|s| s.kernel == "ferrite_w97_qsa_score_pages_paged_bf16_wmma" && s.args.count() == 10));
-        assert!(rec_c1.iter().any(|s| s.kernel == "ferrite_w97_attn_qsa_pair_splitkv_i8_paged" && s.grid == [2, 1, 8] && s.block == [128, 1, 1] && s.args.count() == 17));
+        assert!(rec_c1.iter().any(|s| s.kernel == "ferrite_w97_attn_qsa_pair_splitkv_i8_paged" && s.grid == [2, 4, 16] && s.block == [32, 1, 1] && s.args.count() == 17));
         assert!(rec_c1.iter().any(|s| s.phase == PlanPhase::ExactQsaQkNormRopeKv && !s.barrier));
         assert!(!rec_c1.iter().any(|s| s.kernel.ends_with("_multiseq")));
 

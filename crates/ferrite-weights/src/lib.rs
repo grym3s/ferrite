@@ -19,7 +19,7 @@ pub use promote::{
     Bf16SafetensorsStore, LayerCensusRow, PromoteError, PromoteSummary, census_rad_moe_vs_bf16,
     decode_fwht128_i8_bf16_matrix, decode_trellis_u4_expert_logical, f32_to_bf16_rne,
     find_affine_i8_fwht128_encoding, promote_rad_moe_layers, quantize_fwht128_i8_bf16_row,
-    relative_l2,
+    realign_rad_4k, relative_l2,
 };
 pub use quant_ref::{
     TRELLIS_MAD_A, TRELLIS_MAD_B, TRELLIS_U5_CODES_PER_STATE, TRELLIS_U5_RUN_ROWS, W4NL_CODEBOOK,
@@ -38,7 +38,8 @@ pub use relayout::{
 pub use relayout_gpu::{
     DevicePlaneLayout, EncodingKind, PackedW4Nl64A8H, U4_CODES_PER_WORD,
     cpu_verify_packed_trellis_dot, compute_plane_offsets, pack_trellis_u4_words,
-    pack_w4nl64a8h_device, w4nl64a8h_device_row,
+    pack_w4nl64a8h_device, repack_trellis_u4_unit_cpu, repack_trellis_u5_unit_cpu,
+    w4nl64a8h_device_row,
 };
 pub use tokenizer::RadTokenizer;
 pub use uploader::{

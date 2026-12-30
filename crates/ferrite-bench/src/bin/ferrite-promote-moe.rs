@@ -14,7 +14,7 @@ use ferrite_runtime::{
 };
 use ferrite_weights::{
     RadContainer, WeightUploadPlan, census_rad_moe_vs_bf16, encoding_scheme, encoding_transform,
-    promote_rad_moe_layers,
+    promote_rad_moe_layers, realign_rad_4k,
 };
 
 fn parse_layer_list(raw: &str) -> Result<Vec<usize>, String> {
@@ -38,7 +38,8 @@ fn usage() {
          ferrite-promote-moe census --base <model.rad> --bf16-dir <dir> [--stride 8]\n  \
          ferrite-promote-moe promote --base <model.rad> --bf16-dir <dir> \
          [--down-layers 0,1,2,3,4,37,38,39] [--gate-up-layers 0,1,39] --out <out.rad>\n  \
-         ferrite-promote-moe verify --base <model.rad> --promoted <out.rad>"
+         ferrite-promote-moe verify --base <model.rad> --promoted <out.rad>\n  \
+         ferrite-promote-moe realign --base <in.rad> --out <out.rad>"
     );
 }
 
@@ -372,6 +373,28 @@ fn main() -> ExitCode {
                 bindings.moe_gate_up_i8_mask, bindings.moe_down_i8_mask
             );
             ExitCode::SUCCESS
+        }
+        "realign" => {
+            let Some(out_path) = out_path else {
+                eprintln!("ERROR: realign requires --base and --out");
+                usage();
+                return ExitCode::FAILURE;
+            };
+            let t0 = Instant::now();
+            match realign_rad_4k(&base, &out_path) {
+                Ok((bytes, realigned)) => {
+                    println!(
+                        "REALIGN OK ({:.1}s): bytes={bytes} ({:.2} GiB) realigned_entries={realigned}",
+                        t0.elapsed().as_secs_f64(),
+                        bytes as f64 / 1073741824.0
+                    );
+                    ExitCode::SUCCESS
+                }
+                Err(e) => {
+                    eprintln!("ERROR: realign failed: {e}");
+                    ExitCode::FAILURE
+                }
+            }
         }
         other => {
             eprintln!("ERROR: unknown subcommand `{other}`");

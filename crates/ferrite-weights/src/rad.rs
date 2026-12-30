@@ -302,6 +302,7 @@ pub struct RadSummary {
 }
 
 pub struct RadContainer {
+    path: PathBuf,
     mmap: Mmap,
     header: RadFileHeader,
     by_name: HashMap<String, usize>,
@@ -385,6 +386,7 @@ impl RadContainer {
         )?;
 
         let mut tmp = Self {
+            path: path.to_path_buf(),
             mmap,
             header,
             by_name: HashMap::new(),
@@ -424,6 +426,12 @@ impl RadContainer {
 
     pub fn header(&self) -> &RadFileHeader {
         &self.header
+    }
+
+    /// Filesystem path this `.rad` container was opened from.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
     }
 
     pub fn has_dflash2(&self) -> bool {

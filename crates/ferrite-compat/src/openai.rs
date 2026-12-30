@@ -1761,7 +1761,7 @@ struct WaitConfig {
 impl Default for WaitConfig {
     fn default() -> Self {
         Self {
-            poll_timeout: Duration::from_millis(250),
+            poll_timeout: Duration::from_millis(2),
             header_keepalive_after: Duration::from_secs(10),
             keepalive_interval: Duration::from_secs(15),
             max_wait: Duration::from_secs(600),
@@ -2063,6 +2063,10 @@ fn run_generation<D: PushFlush>(
     let mut first_tok_at: Option<Instant> = None;
 
     while generated < max_tokens {
+        if !writer.is_client_alive() {
+            let _ = client.cancel(stream.seq());
+            return GenOutcome::ClientDisconnected;
+        }
         let sampled = match poll_next_token(
             stream,
             client,

@@ -27,7 +27,7 @@ use crate::{
     relayout::decode_bf16_to_f32,
 };
 
-const DATA_ALIGN: u64 = 256;
+const DATA_ALIGN: u64 = 4096;
 
 #[derive(Debug, Error)]
 pub enum PromoteError {
@@ -709,7 +709,7 @@ pub fn promote_rad_moe_layers(
     let mut err_max = 0.0f64;
 
     for e in &mut entries {
-        // Align each entry start to 256 bytes.
+        // Align each entry start to 4096 bytes (RAD2 RAD_ALIGN_UNIT).
         let aligned = align_up(cursor, DATA_ALIGN);
         if aligned > cursor {
             writer
@@ -887,7 +887,7 @@ pub fn promote_rad_moe_layers(
         }
     }
 
-    // Pad final file size to 256-byte boundary.
+    // Pad final file size to 4096-byte boundary.
     let final_bytes = align_up(cursor, DATA_ALIGN);
     if final_bytes > cursor {
         writer
@@ -973,6 +973,167 @@ pub fn promote_rad_moe_layers(
         base_file_bytes: hdr.file_bytes,
         out_file_bytes: final_bytes,
     })
+}
+
+/// Rewrite a `.rad` v2 container byte-for-byte so every non-empty tensor entry
+/// starts on a 4096-byte page boundary (`RAD_ALIGN_UNIT`), preventing page
+/// boundary straddling on mmap reads (`ple_ngram`, `token_embd`) and ensuring
+/// strict RAD2 validator compatibility (`rad-info`).
+pub fn realign_rad_4k(src_rad_path: &Path, out_rad_path: &Path) -> Result<(u64, usize), PromoteError> {
+    let rad = RadContainer::open(src_rad_path)?;
+    let hdr = *rad.header();
+    let src_bytes = rad.mmap_slice();
+    let data_off = hdr.data_off;
+    if (data_off as usize) > src_bytes.len() || (data_off % DATA_ALIGN) != 0 {
+        return Err(PromoteError::Invariant(format!(
+            "source data_off {} invalid or unaligned (file len {})",
+            data_off,
+            src_bytes.len()
+        )));
+    }
+
+    let mut entries: Vec<RadFileEntry> = (0..hdr.dir_count as usize)
+        .map(|i| rad.entry_raw(i))
+        .collect();
+    let mut planes: Vec<RadFilePlane> = (0..hdr.plane_count)
+        .map(|i| rad.plane_raw(i))
+        .collect();
+
+    let out_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(out_rad_path)
+        .map_err(|source| PromoteError::Io {
+            path: out_rad_path.to_path_buf(),
+            source,
+        })?;
+    let mut writer = BufWriter::with_capacity(16 * 1024 * 1024, out_file);
+    writer
+        .write_all(&src_bytes[..data_off as usize])
+        .map_err(|source| PromoteError::Io {
+            path: out_rad_path.to_path_buf(),
+            source,
+        })?;
+
+    let mut cursor = data_off;
+    let zero_pad = [0u8; DATA_ALIGN as usize];
+    let mut realigned = 0usize;
+
+    for e in &mut entries {
+        if e.bytes == 0 {
+            continue;
+        }
+        let aligned = align_up(cursor, DATA_ALIGN);
+        if aligned > cursor {
+            writer
+                .write_all(&zero_pad[..(aligned - cursor) as usize])
+                .map_err(|source| PromoteError::Io {
+                    path: out_rad_path.to_path_buf(),
+                    source,
+                })?;
+            cursor = aligned;
+        }
+        let entry_start = cursor;
+        let old_base = e.offset;
+        if old_base % DATA_ALIGN != 0 {
+            realigned += 1;
+        }
+        let old_end = old_base
+            .checked_add(e.bytes)
+            .ok_or_else(|| PromoteError::Invariant("entry offset overflow".to_owned()))?;
+        if (old_end as usize) > src_bytes.len() {
+            return Err(PromoteError::Invariant(format!(
+                "source span [{old_base}, {old_end}) out of bounds"
+            )));
+        }
+        writer
+            .write_all(&src_bytes[old_base as usize..old_end as usize])
+            .map_err(|source| PromoteError::Io {
+                path: out_rad_path.to_path_buf(),
+                source,
+            })?;
+        let pf = e.plane_first as usize;
+        let delta = entry_start as i128 - old_base as i128;
+        for p in 0..e.n_planes as usize {
+            let new_off = planes[pf + p].offset as i128 + delta;
+            if new_off < 0 {
+                return Err(PromoteError::Invariant(format!(
+                    "plane {p} shifted negative ({new_off})"
+                )));
+            }
+            planes[pf + p].offset = new_off as u64;
+        }
+        e.offset = entry_start;
+        cursor = entry_start + e.bytes;
+    }
+
+    let final_bytes = align_up(cursor, DATA_ALIGN);
+    if final_bytes > cursor {
+        writer
+            .write_all(&zero_pad[..(final_bytes - cursor) as usize])
+            .map_err(|source| PromoteError::Io {
+                path: out_rad_path.to_path_buf(),
+                source,
+            })?;
+    }
+    writer.flush().map_err(|source| PromoteError::Io {
+        path: out_rad_path.to_path_buf(),
+        source,
+    })?;
+
+    let mut file = writer.into_inner().map_err(|e| PromoteError::Io {
+        path: out_rad_path.to_path_buf(),
+        source: e.into_error(),
+    })?;
+
+    let mut new_hdr = hdr;
+    new_hdr.file_bytes = final_bytes;
+    new_hdr.data_bytes = final_bytes - data_off;
+    file.seek(SeekFrom::Start(0))
+        .and_then(|_| file.write_all(as_bytes(&new_hdr)))
+        .map_err(|source| PromoteError::Io {
+            path: out_rad_path.to_path_buf(),
+            source,
+        })?;
+    file.seek(SeekFrom::Start(hdr.dir_off))
+        .map_err(|source| PromoteError::Io {
+            path: out_rad_path.to_path_buf(),
+            source,
+        })?;
+    let dir_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            entries.as_ptr().cast::<u8>(),
+            entries.len() * std::mem::size_of::<RadFileEntry>(),
+        )
+    };
+    file.write_all(dir_bytes)
+        .map_err(|source| PromoteError::Io {
+            path: out_rad_path.to_path_buf(),
+            source,
+        })?;
+    file.seek(SeekFrom::Start(hdr.plane_off))
+        .map_err(|source| PromoteError::Io {
+            path: out_rad_path.to_path_buf(),
+            source,
+        })?;
+    let plane_bytes: &[u8] = unsafe {
+        std::slice::from_raw_parts(
+            planes.as_ptr().cast::<u8>(),
+            planes.len() * std::mem::size_of::<RadFilePlane>(),
+        )
+    };
+    file.write_all(plane_bytes)
+        .map_err(|source| PromoteError::Io {
+            path: out_rad_path.to_path_buf(),
+            source,
+        })?;
+    file.flush().map_err(|source| PromoteError::Io {
+        path: out_rad_path.to_path_buf(),
+        source,
+    })?;
+
+    Ok((final_bytes, realigned))
 }
 
 #[cfg(test)]
@@ -1276,6 +1437,12 @@ mod tests {
         assert_eq!(out_rad.entry_raw(1).enc, 1);
         assert_eq!(out_rad.entry_raw(2).enc, 0);
         assert_eq!(out_rad.entry_raw(3).enc, 0);
+        for idx in 0..out_rad.header().dir_count as usize {
+            let er = out_rad.entry_raw(idx);
+            if er.bytes > 0 {
+                assert_eq!(er.offset % 4096, 0, "entry {idx} offset not 4096-aligned");
+            }
+        }
         let decoded_l0_e1 = decode_expert_entry_logical(&out_rad, 1).unwrap();
         let rel = relative_l2(&decoded_l0_e1, &l0_e1_ref);
         assert!(rel < 0.008, "promoted L0 ex1 rel_l2 too high: {rel}");

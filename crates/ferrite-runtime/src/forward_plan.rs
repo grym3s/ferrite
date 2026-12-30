@@ -1275,7 +1275,11 @@ impl DecodeGraphPlan {
         // (`T=64/128/256` wide prefill), `grid.y >= 4` (>= 256 CTAs) can
         // deadlock the inter-CTA spin barrier; T > 32 falls back cleanly to
         // the barrier-free 3-kernel BF16 WMMA HC path.
-        let k_hc_fused = batched && t >= 4 && t <= 32;
+        // With `ferrite_w90_hc_write_*_norm_read_fused_64cu` collapsing write +
+        // rmsnorm + down + up + FWHT + i8 quant into 1 launch, `T = 2..=3` also
+        // uses fused HC (saving 160 launches/step and keeping WMMA parity uniform
+        // across all verify widths `T = 2..=8`).
+        let k_hc_fused = batched && t >= 2 && t <= 32;
         let k_hc_write_f32_fused = if w90_hc_64cu {
             "ferrite_w90_hc_write_f32_norm_read_fused_64cu"
         } else {
@@ -3668,7 +3672,7 @@ mod tests {
             // 0.580-0.850, f64 oracle parity preserved); T = 2 KEEPS the
             // singles (B/A 1.048 — the fused grid is latency-bound there)
             // and T = 3 is unmeasured (keeps the singles).
-            if (t >= 4 && t <= 8) || t >= 16 {
+            if (t >= 2 && t <= 8) || t >= 16 {
                 assert!(plan.steps.iter().any(|s| s.kernel == "ferrite_w56_hc_read_fused"));
                 assert!(plan.steps.iter().any(|s| s.kernel == "ferrite_w71_hc_write_bf16_norm_read_fused"));
                 assert!(plan.steps.iter().any(|s| s.kernel == "ferrite_w71_hc_write_f32_norm_read_fused"));

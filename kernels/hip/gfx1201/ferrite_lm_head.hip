@@ -226,8 +226,70 @@ void ferrite_lm_head_i8_argmax_batched_scalar(
     // Each wave scores its 4 vocab rows; per row all 32 lanes stream
     // w_i8[vocab_id, 0..hidden] ONCE via non-temporal uint4 loads (`TH_LOAD_NT`)
     // and fold the step's 4 sudot4 partials into the staged tokens' accumulators.
-    // Specialize `t_cnt <= 4` (`T = 2..=4` adaptive spec decode) so we never
-    // waste 2x LDS reads, sudot4s, and wave reductions on inactive tokens 4..7.
+    // Specialize `t_cnt <= 2` (`T = 2` hard-token spec decode) and `t_cnt <= 4`
+    // (`T = 3..4`) so we never waste 2-4x LDS reads, sudot4s, and wave reductions
+    // on inactive tokens.
+    if (t_cnt <= 2u) {
+        float best[2] = {-1e30f, -1e30f};
+        int32_t best_id[2] = {-1, -1};
+        for (uint32_t r = 0; r < 4u; ++r) {
+            const uint32_t vocab_id = chunk * 32u + wave * 4u + r;
+            if (vocab_id >= vocab) break;
+            const int8_t* w_row = w_i8 + static_cast<uint64_t>(vocab_id) * hidden;
+            const uint16_t* ws_row = w_scales_bf16 + static_cast<uint64_t>(vocab_id) * groups;
+            float acc[2] = {0.0f, 0.0f};
+            #pragma unroll 1
+            for (uint32_t step = 0; step * 512u < hidden; ++step) {
+                const uint32_t byte0 = step * 512u + lane * 16u;
+                const uint4 wv = ferrite_lm_load_nt_u4(w_row + byte0);
+                const uint32_t g = step * 4u + (lane >> 3);
+                const float wsc = ferrite_bf16_to_f32(ferrite_lm_load_nt_u16(ws_row + g));
+                #pragma unroll
+                for (uint32_t tt = 0u; tt < 2u; ++tt) {
+                    const uint4 xv = *reinterpret_cast<const uint4*>(s_x + tt * 2048 + byte0);
+                    int32_t iacc = 0;
+                    iacc = __builtin_amdgcn_sudot4(true, wv.x, true, xv.x, iacc, false);
+                    iacc = __builtin_amdgcn_sudot4(true, wv.y, true, xv.y, iacc, false);
+                    iacc = __builtin_amdgcn_sudot4(true, wv.z, true, xv.z, iacc, false);
+                    iacc = __builtin_amdgcn_sudot4(true, wv.w, true, xv.w, iacc, false);
+                    acc[tt] = fmaf(static_cast<float>(iacc), s_xs[tt * 32 + g] * wsc, acc[tt]);
+                }
+            }
+            #pragma unroll
+            for (uint32_t tt = 0u; tt < 2u; ++tt) {
+                const float score = wave32_reduce_sum(acc[tt]);
+                if (score > best[tt]) {
+                    best[tt] = score;
+                    best_id[tt] = static_cast<int32_t>(vocab_id);
+                }
+            }
+        }
+        if (lane == 0u) {
+            #pragma unroll
+            for (uint32_t tt = 0u; tt < 2u; ++tt) {
+                s_best_val[wave * 8u + tt] = best[tt];
+                s_best_id[wave * 8u + tt] = best_id[tt];
+            }
+        }
+        __syncthreads();
+        if (tid == 0u) {
+            for (uint32_t tt = 0u; tt < t_cnt; ++tt) {
+                float gmax = -1e30f;
+                int32_t gid = -1;
+                for (uint32_t w = 0; w < n_waves; ++w) {
+                    if (s_best_val[w * 8u + tt] > gmax) {
+                        gmax = s_best_val[w * 8u + tt];
+                        gid = s_best_id[w * 8u + tt];
+                    }
+                }
+                const uint64_t p = (static_cast<uint64_t>(t0) + tt) * n_chunks + chunk;
+                partial_max_logit[p] = gmax;
+                partial_argmax_id[p] = gid;
+            }
+        }
+        return;
+    }
+
     if (t_cnt <= 4u) {
         float best[4];
         int32_t best_id[4];

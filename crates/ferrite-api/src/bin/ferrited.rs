@@ -74,7 +74,7 @@ const GFX1201_LOCK: &str = "/tmp/ferrite-gfx1201.lock";
 /// Extra arena bytes past the weight total: covers the backend's startup
 /// carves (control slot + PLE injection + sampled-token slices) and leaves
 /// headroom for the device-plane KV when the ghost consumer lands.
-const LIVE_ARENA_SLACK: usize = 64 * 1024 * 1024;
+const LIVE_ARENA_SLACK: usize = 16 * 1024 * 1024;
 /// Gate 4 (ADR 0004): minimum free VRAM the live one-shot run needs
 /// (19.93 GiB resident weights + activation scratch + KV) before it may
 /// touch the card. Below this the run fails closed, GPU untouched.
@@ -288,6 +288,11 @@ struct AdaptiveDraft {
     /// factor identically for every `k` and recovers immediately from `k = 3`.
     ema_acc: f64,
     ema_trials: f64,
+    /// Matched right-censored EMA of DFlash2 actual accepts vs predicted
+    /// confidence sum (`ema_df_acc / ema_df_pred`) for online calibration of
+    /// `gamma` when a fine-tuned trunk diverges from a frozen drafter.
+    ema_df_acc: f64,
+    ema_df_pred: f64,
 }
 
 const ADAPT_MAX_K: usize = 7;
@@ -327,11 +332,14 @@ impl AdaptiveDraft {
             held: 0,
             hold: hold.max(1),
             min_k: min_k.clamp(1, ADAPT_MAX_K),
-            // Weak neutral prior at p0 = 0.60 (2.0 effective trials): immediately
-            // avoids wasted T=32 M-tile-cliff startup steps at C=4 while starting
-            // at k=4..5 on C=1 and adapting within 2-3 verifies.
+            // Weak neutral prior at p0 = 0.60 (2.0 effective trials) and
+            // gamma0 = 0.90 (1.2 / 1.3333): immediately avoids wasted T=32
+            // M-tile-cliff startup steps at C=4 while starting at k=4..5 on
+            // C=1 and calibrating online within 4-6 verifies.
             ema_acc: 1.2,
             ema_trials: 2.0,
+            ema_df_acc: 1.2,
+            ema_df_pred: 1.2 / 0.90,
         }
     }
 
@@ -339,6 +347,12 @@ impl AdaptiveDraft {
     /// them were accepted (prefix). Updates the position estimates and,
     /// past the hold, moves the depth to the stop rule's answer.
     fn observe(&mut self, drafted: usize, accepted: usize) {
+        self.observe_with_confs(drafted, accepted, None);
+    }
+
+    /// Same as [`Self::observe`], plus matched online drafter confidence
+    /// calibration when `confs` carries the step's DFlash2 probabilities.
+    fn observe_with_confs(&mut self, drafted: usize, accepted: usize, confs: Option<&[f32]>) {
         let d_cap = drafted.min(ADAPT_MAX_K);
         let acc_cap = accepted.min(d_cap);
         // Right-censored Geometric MLE update (EMA alpha = 0.12, half-life ~5.4 steps).
@@ -347,6 +361,15 @@ impl AdaptiveDraft {
             const MLE_ALPHA: f64 = 0.12;
             self.ema_acc += MLE_ALPHA * (acc_cap as f64 - self.ema_acc);
             self.ema_trials += MLE_ALPHA * (trials as f64 - self.ema_trials);
+            if let Some(c) = confs {
+                let pred_sum: f64 = c
+                    .iter()
+                    .take(trials)
+                    .map(|&v| (v as f64).clamp(0.0, 1.0))
+                    .sum();
+                self.ema_df_acc += MLE_ALPHA * (acc_cap as f64 - self.ema_df_acc);
+                self.ema_df_pred += MLE_ALPHA * (pred_sum - self.ema_df_pred);
+            }
         }
         // Half-life = 16 verifies: w = 1 - 2^(-1/16).
         let w = 1.0 - 0.5f64.powf(1.0 / 16.0);
@@ -385,6 +408,14 @@ impl AdaptiveDraft {
         (self.ema_acc / self.ema_trials.max(1e-6)).clamp(0.05, 0.98)
     }
 
+    /// Online calibrated confidence multiplier (`ema_df_acc / ema_df_pred`),
+    /// clamped to `0.55..=base_gamma`. Stays near `base_gamma` (`0.90`) on
+    /// well-calibrated prompts and smoothly shrinks when a fine-tuned trunk
+    /// causes a frozen drafter to be overconfident.
+    fn calibrated_gamma(&self, base_gamma: f64) -> f64 {
+        (self.ema_df_acc / self.ema_df_pred.max(1e-6)).clamp(0.55, base_gamma)
+    }
+
     /// Throughput-optimal C=1 verify draft depth (`min_k..=7`) using calibrated
     /// RDNA4 (gfx1201) step latency and expected committed tokens `(1-p^(k+1))/(1-p)`.
     fn optimal_k_c1(&self, seq_pos: usize) -> usize {
@@ -392,15 +423,10 @@ impl AdaptiveDraft {
             return self.next_k();
         }
         let p = self.p_hat();
-        let (base_ms, slope_ms) = if seq_pos > 8192 {
-            (10.89, 0.54)
-        } else {
-            (9.96, 0.54)
-        };
         let mut best_k = self.min_k;
         let mut best_tps = -1.0f64;
         for k in self.min_k..=ADAPT_MAX_K {
-            let step_ms = base_ms + slope_ms * (k as f64 - 3.0);
+            let step_ms = rdna4_c1_step_ms(k, seq_pos);
             let tps = expected_committed_geom(k, p) / step_ms;
             if tps > best_tps {
                 best_tps = tps;
@@ -408,6 +434,25 @@ impl AdaptiveDraft {
             }
         }
         best_k
+    }
+}
+
+/// Calibrated RDNA4 (gfx1201) C=1 speculative decode step latency (ms)
+/// including sunk async draft wait (~1.08ms), measured live with 64-CU QSA
+/// pair split-KV and fused HC across `T = 2..=8` (`d = 1..=7`).
+fn rdna4_c1_step_ms(d: usize, seq_pos: usize) -> f64 {
+    if seq_pos > 8192 {
+        match d {
+            0 | 1 => 8.97,
+            2 => 9.53,
+            _ => 9.85 + 0.36 * (d as f64 - 3.0),
+        }
+    } else {
+        match d {
+            0 | 1 => 8.20,
+            2 => 8.70,
+            _ => 9.05 + 0.38 * (d as f64 - 3.0),
+        }
     }
 }
 
@@ -490,29 +535,44 @@ fn batch_conf_gate_enabled() -> bool {
     })
 }
 
-fn conf_gate_gamma() -> f64 {
-    static GAMMA: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+fn conf_gate_gamma_override() -> Option<f64> {
+    static GAMMA: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
     *GAMMA.get_or_init(|| {
         std::env::var("FERRITE_CONF_GAMMA")
             .ok()
             .and_then(|v| v.parse::<f64>().ok())
             .filter(|g| g.is_finite() && *g > 0.1 && *g <= 1.05)
-            .unwrap_or(0.90)
     })
 }
 
+fn conf_gate_gamma() -> f64 {
+    conf_gate_gamma_override().unwrap_or(0.90)
+}
+
 /// Information-theoretic DFlash2 draft depth ceiling before zero-lag
-/// confidence truncation: avoid paying DFlash2 Stage-B compute for tail
-/// positions whose tail probability `p_hat^k` is negligible (`< 1.8%`).
+/// confidence truncation: at `C = 1` all `k = 1..=7` fit in ONE 16-row Stage-B
+/// WMMA tile (overlapped with anchor PLE + prestage), so keep `cap >= 6` even
+/// at low `p_hat` to unlock high-confidence `k = 4..7` bursts while allowing
+/// `optimal_k_from_conf_c1` to shrink down to `k = 1..2` on hard tokens.
 fn conf_gate_draft_cap(p_hat: f64, min_k: usize) -> usize {
     let cap = if p_hat < 0.35 {
-        3
-    } else if p_hat < 0.45 {
-        5
+        6
     } else {
         ADAPT_MAX_K
     };
     cap.max(min_k.clamp(1, ADAPT_MAX_K))
+}
+
+/// Minimum C=1 verify draft depth for zero-lag confidence gating (`T = 1 + k`).
+/// Independent of `FERRITE_ADAPTIVE_MIN_K` (which floors `C >= 2` batches at
+/// `k = 3`, `T = 16` WMMA M-tile): `FERRITE_C1_ADAPTIVE_MIN_K` defaults to `1`
+/// so prewarmed fused-HC `T = 2..=3` + 64-CU QSA unlock sub-9ms hard steps.
+fn c1_conf_min_k(_seq_min_k: usize) -> usize {
+    std::env::var("FERRITE_C1_ADAPTIVE_MIN_K")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|k| (1..=ADAPT_MAX_K).contains(k))
+        .unwrap_or(1)
 }
 
 /// Zero-lag per-step optimal draft count `k* in min_k..=k_draft` using DFlash2's
@@ -527,8 +587,6 @@ fn optimal_k_from_conf_c1(
 ) -> usize {
     let hi = k_draft.clamp(1, ADAPT_MAX_K).min(confs.len());
     let lo = min_k.clamp(1, hi);
-    let base_ms = if seq_pos > 8192 { 10.89 } else { 9.96 };
-    let slope_ms = 0.54;
     let mut best_k = lo;
     let mut best_tps = -1.0f64;
     let mut cum_p = 1.0f64;
@@ -538,7 +596,7 @@ fn optimal_k_from_conf_c1(
         cum_p *= p_step;
         exp_tok += cum_p;
         if d >= lo {
-            let t_ms = base_ms + slope_ms * (d as f64 - 3.0);
+            let t_ms = rdna4_c1_step_ms(d, seq_pos);
             let tps = exp_tok / t_ms;
             if tps > best_tps {
                 best_tps = tps;
@@ -1985,6 +2043,7 @@ fn validate_paged_serve_kv_dtype(dtype: ferrite_kv::KvDtype) -> Result<(), Strin
 /// open `.rad` -> exact backend -> weights -> DFlash2), kept warm across
 /// requests.
 fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
+    let setup_t0 = std::time::Instant::now();
     // Fail closed before touching any lock or GPU device if an unsupported KV dtype is requested.
     validate_paged_serve_kv_dtype(ferrite_kv::KvDtype::from_env())?;
     // Gate 2: exclusive non-blocking flock (AGENTS.md §1.4).
@@ -2004,7 +2063,9 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     let rad: &'static ferrite_weights::RadContainer =
         Box::leak(Box::new(RadContainer::open(model).map_err(|e| format!("{}.rad: {e}", model.display()))?));
     let cfg = Qwen4ModelConfig::from_rad(rad);
+    let tok_t0 = std::time::Instant::now();
     let tok = RadTokenizer::from_container(rad).map_err(|e| format!("tokenizer: {e}"))?;
+    let tok_ms = tok_t0.elapsed().as_secs_f64() * 1000.0;
     let think_open_id = {
         let ids = tok.encode("<think>");
         if ids.len() == 1 { Some(ids[0]) } else { None }
@@ -2019,7 +2080,9 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         .map_err(|e| format!("upload plan: {e}"))?;
     let (_dev_entries, dev_total) = ferrite_runtime::layer_bindings::compute_device_layout(rad, &plan)
         .map_err(|e| format!("device layout: {e}"))?;
-    let weight_span = plan.vram_total_bytes.max(dev_total);
+    // `new_with_bindings_exact_inner` carves `dev_total` (dropped inert trellis
+    // tables & scale.col planes save ~1.26 GiB vs raw `plan.vram_total_bytes`).
+    let weight_span = dev_total;
     let max_t = SERVE_MAX_T;
     let max_seqs = if args.batch_seqs_set {
         args.batch_seqs.clamp(1, MAX_SERVE_SEQS)
@@ -2035,12 +2098,12 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         use ferrite_hal::arena::VramArenaPlanner;
         use ferrite_runtime::layer_bindings::{ActivationScratchLayout, ExactScratchLayout};
         let mut planner = VramArenaPlanner::new(usize::MAX);
-        let _layout = ActivationScratchLayout::carve_with_options(
+        let _layout = ActivationScratchLayout::carve_for_exact_paged(
             &mut planner,
             &cfg,
-            max_t,
             ferrite_kv::KvDtype::from_env(),
             with_lora,
+            max_t,
         )
         .map_err(|e| format!("scratch probe: {e}"))?;
         let _exact_layout = ExactScratchLayout::carve_exact_shared_paged(
@@ -2058,7 +2121,10 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     };
     let weight_reserve = scratch_floor.max(WEIGHT_RESERVE_SLACK);
     let capacity = weight_span as usize + weight_reserve + LIVE_ARENA_SLACK;
+    let kload_t0 = std::time::Instant::now();
     let kernels = LoadedKernelTable::load(&rt).map_err(|e| format!("kernel table: {e}"))?;
+    let kload_ms = kload_t0.elapsed().as_secs_f64() * 1000.0;
+    let be_t0 = std::time::Instant::now();
     let mut backend = Gfx1201LiveBackend::new_with_bindings_exact_paged_with_lora(
         rt.clone(),
         kernels,
@@ -2072,6 +2138,8 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         Some(rad),
     )
     .map_err(|e| format!("live backend: {e}"))?;
+    let be_ms = be_t0.elapsed().as_secs_f64() * 1000.0;
+    let mods_t0 = std::time::Instant::now();
     if let Some(lora_path) = args.lora.as_deref() {
         backend
             .load_lora_adapter("served", lora_path)
@@ -2155,6 +2223,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
             Err(e) => eprintln!("ferrited serve: Module #5B VPE 6.1 vision skipped (non-fatal): {e}"),
         }
     }
+    let mods_ms = mods_t0.elapsed().as_secs_f64() * 1000.0;
     let pool_pages = backend.qsa_pool_pages();
     // Paged QSA serve mode runs i8 paged kernels (`i4r` is rejected fail-closed
     // at startup by `validate_paged_serve_kv_dtype`).
@@ -2183,7 +2252,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     eprintln!(
         "ferrited serve: streamed {uploaded} B of repacked device bytes into a {capacity} B arena in {upload_ms:.0} ms"
     );
-    drop_rad_page_cache(rad, model);
+    drop_rad_gpu_weight_page_cache(rad, model, &plan);
 
     // Warm `token_embd` synchronously across 8 threads (page-cache read-only,
     // no mlock) and launch a parallel background warmer for `ple_ngram` without
@@ -2364,6 +2433,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         None
     };
 
+    let df_t0 = std::time::Instant::now();
     // DFlash2 wiring — the one-shot chain path at C=1.
     use ferrite_hal::hip_ffi::VramBuffer;
     use ferrite_runtime::dflash2_runner::{
@@ -2413,9 +2483,12 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     let wbase = backend.arena().base_ptr() as u64 + backend.weight_region_offset();
     let df_bindings = Dflash2Bindings::resolve(rad, &df_plan, wbase)
         .map_err(|e| format!("dflash bindings: {e}"))?;
-    // Leak the second kernel-table load (one-time) so the runner is 'static.
-    let df_kernels: &'static LoadedKernelTable =
-        Box::leak(Box::new(LoadedKernelTable::load(&rt).map_err(|e| format!("dflash kernel table: {e}"))?));
+    // Load ONLY the 2 DFlash2 HSACO bundles once (reusing across all runners via
+    // `new_with_shared_kernels` — avoids reloading 46 bundles + 4 extra copies).
+    let df_kernels: &'static LoadedKernelTable = Box::leak(Box::new(
+        LoadedKernelTable::load_bundles(&rt, &["ferrite_dflash2", "ferrite_dflash2_drafter"])
+            .map_err(|e| format!("dflash kernel table: {e}"))?,
+    ));
     let kfn = |name: &str| df_kernels.kernel(name).map_err(|e| format!("kernel {name}: {e}"));
     let ktab = Dflash2KernelTable {
         rmsnorm: kfn("ferrite_dflash_rmsnorm_bf16")?,
@@ -2453,19 +2526,32 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     let use_draft_vocab = std::env::var_os("FERRITE_DF_DRAFT_VOCAB")
         .map(|v| v != "0" && !v.eq_ignore_ascii_case("false"))
         .unwrap_or(true);
-    for _ in 0..max_seqs {
-        let sbuf = VramBuffer::alloc(&rt, ferrite_runtime::dflash2_runner::DF_SCRATCH_CAP)
-            .map_err(|e| format!("dflash scratch: {e}"))?;
-        let mut splanner = ferrite_hal::arena::VramArenaPlanner::new(
-            ferrite_runtime::dflash2_runner::DF_SCRATCH_CAP,
-        );
-        let scratch = Dflash2Scratch::carve(sbuf.ptr() as u64, &mut splanner)
-            .map_err(|e| format!("dflash scratch carve: {e}"))?;
+    let mut primary_df_scratch: Option<Dflash2Scratch> = None;
+    for slot_i in 0..max_seqs {
+        let (sbuf, scratch) = if let Some(shared) = primary_df_scratch.as_ref() {
+            let cap = ferrite_runtime::dflash2_runner::DF_SHARED_SLOT_SCRATCH_CAP;
+            let sbuf = VramBuffer::alloc(&rt, cap)
+                .map_err(|e| format!("dflash shared slot {slot_i} scratch: {e}"))?;
+            let mut splanner = ferrite_hal::arena::VramArenaPlanner::new(cap);
+            let scratch = Dflash2Scratch::carve_shared_slot(sbuf.ptr() as u64, &mut splanner, shared)
+                .map_err(|e| format!("dflash shared slot {slot_i} carve: {e}"))?;
+            (sbuf, scratch)
+        } else {
+            let cap = ferrite_runtime::dflash2_runner::DF_SCRATCH_CAP;
+            let sbuf = VramBuffer::alloc(&rt, cap)
+                .map_err(|e| format!("dflash scratch: {e}"))?;
+            let mut splanner = ferrite_hal::arena::VramArenaPlanner::new(cap);
+            let scratch = Dflash2Scratch::carve(sbuf.ptr() as u64, &mut splanner)
+                .map_err(|e| format!("dflash scratch carve: {e}"))?;
+            primary_df_scratch = Some(scratch.clone());
+            (sbuf, scratch)
+        };
         // Production daemon defaults `draft_vocab` ON (opt-out `FERRITE_DF_DRAFT_VOCAB=0`).
-        let mut runner = Dflash2Runner::new(
+        let mut runner = Dflash2Runner::new_with_shared_kernels(
             rt.clone(),
             backend.stream_handle(),
             ktab,
+            df_kernels,
             df_bindings.clone(),
             scratch,
         )
@@ -2491,6 +2577,7 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         }
     }
     backend.freeze_allocs();
+    let df_ms = df_t0.elapsed().as_secs_f64() * 1000.0;
     let mut mask_row = vec![0u16; DF_HIDDEN];
     lookup
         .embed_token_bf16(rad, MASK_TOKEN, &mut mask_row)
@@ -2542,8 +2629,9 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
     if prewarm_spec && (backend.exact_hip_graph() || backend.aql_tape_enabled()) {
         let max_ctx_tokens = pool_pages * ferrite_runtime::layer_bindings::EXACT_QSA_PAGE_SLOTS;
         let widths: &[usize] = if adaptive_draft { &[4, 5, 6, 7, 8] } else { &[8] };
+        let c1_extra_widths: &[usize] = if adaptive_draft { &[2, 3] } else { &[] };
         let active_c_values: Vec<usize> = (1..=max_seqs).collect();
-        let bucket_positions: Vec<usize> = [0usize, 30_000, 50_000, 68_000, 180_000]
+        let bucket_positions: Vec<usize> = [0usize, 12_000, 30_000, 44_000, 50_000, 68_000, 180_000]
             .into_iter()
             .filter(|&p| p + 8 <= max_ctx_tokens)
             .collect();
@@ -2551,23 +2639,34 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
             let pw_t0 = std::time::Instant::now();
             // Prewarm BOTH greedy (`lm_topk_gpu = false`) and sampling (`true`)
             // so neither temperature=0 nor temperature>0 pays cold AQL compile
-            // stalls on its first wave.
+            // stalls on its first wave. Include `T = 2, 3` for `C = 1` so zero-lag
+            // confidence gating hits prewarmed AQL PassTapes on hard tokens.
             backend.set_lm_topk_gpu(false);
             let mut n_graphs = backend
                 .prewarm_spec_verify_graphs_paged(&active_c_values, widths, &bucket_positions)
                 .map_err(|e| format!("prewarm_spec_verify_graphs_paged (greedy): {e}"))?;
+            if !c1_extra_widths.is_empty() {
+                n_graphs += backend
+                    .prewarm_spec_verify_graphs_paged(&[1], c1_extra_widths, &bucket_positions)
+                    .map_err(|e| format!("prewarm_spec_verify_graphs_paged (greedy c1 T=2..3): {e}"))?;
+            }
             backend.set_lm_topk_gpu(true);
             n_graphs += backend
                 .prewarm_spec_verify_graphs_paged(&active_c_values, widths, &bucket_positions)
                 .map_err(|e| format!("prewarm_spec_verify_graphs_paged (sampling): {e}"))?;
+            if !c1_extra_widths.is_empty() {
+                n_graphs += backend
+                    .prewarm_spec_verify_graphs_paged(&[1], c1_extra_widths, &bucket_positions)
+                    .map_err(|e| format!("prewarm_spec_verify_graphs_paged (sampling c1 T=2..3): {e}"))?;
+            }
             eprintln!(
-                "ferrited serve: prewarmed {n_graphs} paged spec-verify {} (greedy+sampling, C=1..={max_seqs}, widths={widths:?}, pos={bucket_positions:?}) in {:.0} ms",
+                "ferrited serve: prewarmed {n_graphs} paged spec-verify {} (greedy+sampling, C=1..={max_seqs}, widths={widths:?}+c1:{c1_extra_widths:?}, pos={bucket_positions:?}) in {:.0} ms",
                 if backend.aql_tape_enabled() { "AQL PassTapes" } else { "HIP graphs" },
                 pw_t0.elapsed().as_secs_f64() * 1000.0,
             );
         }
         let df_pw_t0 = std::time::Instant::now();
-        let df_ks: &[usize] = if adaptive_draft { &[3, 4, 5, 6, 7] } else { &[7] };
+        let df_ks: &[usize] = if adaptive_draft { &[1, 2, 3, 4, 5, 6, 7] } else { &[7] };
         let n_df_graphs = Dflash2Runner::prewarm_draft_graphs(&mut runners, df_ks)
             .map_err(|e| format!("prewarm_draft_graphs: {e}"))?;
         if n_df_graphs > 0 {
@@ -2593,6 +2692,11 @@ fn setup_live_serve(args: &Args) -> Result<ServeState, String> {
         );
     }
 
+    eprintln!(
+        "ferrited serve: startup ready in {:.0} ms (tok={tok_ms:.0} ms, kload={kload_ms:.0} ms, backend={be_ms:.0} ms, mods={mods_ms:.0} ms, upload={upload_ms:.0} ms, df={df_ms:.0} ms, arena={:.2} GiB)",
+        setup_t0.elapsed().as_secs_f64() * 1000.0,
+        capacity as f64 / (1u64 << 30) as f64,
+    );
     Ok(ServeState {
         backend,
         runners,
@@ -2670,24 +2774,67 @@ fn format_prefault_diag(
     )
 }
 
-/// Evict already-uploaded `.rad` pages from both this process's PTEs
-/// (`MADV_DONTNEED`) and Linux's inode page cache (`POSIX_FADV_DONTNEED`), so
-/// subsequent `token_embd` + `ple_ngram` warming fits cleanly in page cache.
-fn drop_rad_page_cache(rad: &RadContainer, path: &std::path::Path) {
+/// Evict ONLY GPU-resident `.rad` weight ranges from PTEs (`MADV_DONTNEED`) and
+/// Linux page cache (`POSIX_FADV_DONTNEED`), preserving `ple_ngram` (`CpuMmapOnly`)
+/// and `token_embd` so warm restarts keep 19.07 GiB + 0.95 GiB hot in RAM.
+fn drop_rad_gpu_weight_page_cache(
+    rad: &RadContainer,
+    path: &std::path::Path,
+    plan: &WeightUploadPlan,
+) {
     use std::os::unix::io::AsRawFd;
     let slice = rad.mmap_slice();
-    if !slice.is_empty() {
-        unsafe {
-            libc::madvise(
-                slice.as_ptr().cast_mut().cast(),
-                slice.len(),
-                libc::MADV_DONTNEED,
-            );
+    if slice.is_empty() {
+        return;
+    }
+    let mut ranges: Vec<(u64, u64)> = plan
+        .placements
+        .iter()
+        .filter(|p| {
+            p.tier == ferrite_weights::MappingTier::VramResident
+                && !p.name.contains("token_embd")
+        })
+        .map(|p| (p.file_offset, p.file_offset.saturating_add(p.bytes)))
+        .collect();
+    if ranges.is_empty() {
+        return;
+    }
+    ranges.sort_unstable_by_key(|r| r.0);
+    // Merge adjacent/overlapping ranges so we issue only a handful of syscalls.
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(16);
+    for (s, e) in ranges {
+        if let Some(last) = merged.last_mut()
+            && s <= last.1 + 64 * 1024
+        {
+            last.1 = last.1.max(e);
+        } else {
+            merged.push((s, e));
         }
     }
-    if let Ok(file) = std::fs::File::open(path) {
+    let file = std::fs::File::open(path).ok();
+    const PAGE: usize = 4096;
+    for (s, e) in merged {
+        // Shrink inward to whole pages so we never touch neighboring `ple_ngram` / `token_embd` pages.
+        let s_pg = (s as usize).div_ceil(PAGE) * PAGE;
+        let e_pg = ((e as usize).min(slice.len()) / PAGE) * PAGE;
+        if e_pg <= s_pg {
+            continue;
+        }
+        let len = e_pg - s_pg;
         unsafe {
-            libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED);
+            libc::madvise(
+                slice.as_ptr().add(s_pg).cast_mut().cast(),
+                len,
+                libc::MADV_DONTNEED,
+            );
+            if let Some(ref f) = file {
+                libc::posix_fadvise(
+                    f.as_raw_fd(),
+                    s_pg as libc::off_t,
+                    len as libc::off_t,
+                    libc::POSIX_FADV_DONTNEED,
+                );
+            }
         }
     }
 }
@@ -3420,11 +3567,12 @@ enum ReplyMsg {
 struct SeqReplyTx {
     tx: mpsc::Sender<ReplyMsg>,
     cancel_flag: Arc<AtomicBool>,
+    cancel_token: ferrite_api::CancelToken,
 }
 
 impl SeqReplyTx {
     fn is_cancelled(&self) -> bool {
-        self.cancel_flag.load(Ordering::Acquire)
+        self.cancel_flag.load(Ordering::Acquire) || self.cancel_token.is_cancelled()
     }
 
     fn send(&self, tok: u32) -> Result<(), ()> {
@@ -5977,9 +6125,10 @@ fn step_decode_c1(
     let pre_ids = seq.ple_state.ids;
     let verify_len = plan.policy_gpu_t.unwrap_or(block_len);
     let pre_len = if st.adaptive_draft && conf_gate_enabled() && plan.policy_gpu_t.is_none() {
-        seq.adapt
-            .as_ref()
-            .map_or(verify_len, |ad| (1 + ad.optimal_k_c1(seq.pos)).clamp(4, verify_len))
+        seq.adapt.as_ref().map_or(verify_len, |ad| {
+            let lo_k = c1_conf_min_k(ad.min_k);
+            (1 + ad.optimal_k_c1(seq.pos)).clamp(1 + lo_k, verify_len)
+        })
     } else {
         verify_len
     };
@@ -6061,6 +6210,7 @@ fn step_decode_c1(
             scratch.timing.c1_prestage_ms += t_c1_pre.elapsed().as_secs_f64() * 1e3;
         }
     }
+    let mut c1_draft_confs: Option<[f32; 7]> = None;
     if seq.inflight_draft.take().is_some() {
         let t_c1_dw = std::time::Instant::now();
         let draft = st.runners[slot]
@@ -6078,9 +6228,16 @@ fn step_decode_c1(
             seq.c1_block.truncate(block_len);
         } else if st.adaptive_draft && conf_gate_enabled() {
             let confs = st.runners[slot].last_draft_conf();
-            let min_k = seq.adapt.as_ref().map_or(ADAPT_MIN_K, |ad| ad.min_k);
-            let k_opt = optimal_k_from_conf_c1(&confs, k_draft, min_k, seq.pos, conf_gate_gamma());
-            let new_block_len = (1 + k_opt).clamp(4, block_len);
+            c1_draft_confs = Some(confs);
+            let raw_min_k = seq.adapt.as_ref().map_or(ADAPT_MIN_K, |ad| ad.min_k);
+            let min_k = c1_conf_min_k(raw_min_k);
+            let gamma = conf_gate_gamma_override().unwrap_or_else(|| {
+                seq.adapt
+                    .as_ref()
+                    .map_or(0.90, |ad| ad.calibrated_gamma(0.90))
+            });
+            let k_opt = optimal_k_from_conf_c1(&confs, k_draft, min_k, seq.pos, gamma);
+            let new_block_len = (1 + k_opt).clamp(1 + min_k, block_len);
             block_len = new_block_len;
             seq.c1_block.truncate(block_len);
             if draft_inflight && block_len != pre_len {
@@ -6315,7 +6472,11 @@ fn step_decode_c1(
     }
     seq.accepted += k_acc as u64;
     if let Some(ad) = seq.adapt.as_mut() {
-        ad.observe(block_len.saturating_sub(1), k_acc);
+        ad.observe_with_confs(
+            block_len.saturating_sub(1),
+            k_acc,
+            c1_draft_confs.as_ref().map(|a| a.as_slice()),
+        );
     }
 
     let t_c1_rest = std::time::Instant::now();
@@ -7315,6 +7476,9 @@ fn step_decode_batch(
             );
         }
         seq.pos += n_commits[bi];
+        if seq.reply_tx.is_cancelled() {
+            seq.cancelled = true;
+        }
         if seq.eos || seq.cancelled || seq.generated >= seq.serve_max {
             any_finishing = true;
         }
@@ -8596,6 +8760,7 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
             let seq_reply = SeqReplyTx {
                 tx,
                 cancel_flag: cancel_flag.clone(),
+                cancel_token: reply.cancel_token(),
             };
             if req_tx.send((prompt.to_vec(), params, seq_reply)).is_err() {
                 reply.set_finish(
@@ -8605,7 +8770,7 @@ fn run_live_serve(args: &Args) -> Result<(), String> {
                 return;
             }
             loop {
-                match rx.recv_timeout(std::time::Duration::from_millis(10)) {
+                match rx.recv_timeout(std::time::Duration::from_millis(2)) {
                     Ok(ReplyMsg::One(t)) => {
                         if reply.send(t).is_err() {
                             cancel_flag.store(true, Ordering::Release);
@@ -10916,6 +11081,29 @@ mod tests {
 
         let hot_c4 = [[0.96f32, 0.96, 0.96, 0.96, 0.5, 0.5, 0.5]; 4];
         assert_eq!(optimal_k_from_conf_batch(&hot_c4, &[false; 4], 4, 4, 3, 0.90), 4);
+
+        // Online confidence calibration shrinks gamma on overconfident drafts
+        // and stays near 0.90 when drafter confidences match true acceptance.
+        let mut ad_over = AdaptiveDraft::with_min(ADAPT_HOLD, 1);
+        let over_conf = [0.65f32; 7];
+        for _ in 0..24 {
+            ad_over.observe_with_confs(3, 0, Some(&over_conf));
+        }
+        assert!(
+            ad_over.calibrated_gamma(0.90) <= 0.60,
+            "overconfident drafter should shrink gamma, got {}",
+            ad_over.calibrated_gamma(0.90)
+        );
+        let mut ad_good = AdaptiveDraft::with_min(ADAPT_HOLD, 1);
+        let good_conf = [0.80f32; 7];
+        for _ in 0..24 {
+            ad_good.observe_with_confs(4, 3, Some(&good_conf));
+        }
+        assert!(
+            ad_good.calibrated_gamma(0.90) >= 0.85,
+            "well-calibrated drafter should stay >= 0.85, got {}",
+            ad_good.calibrated_gamma(0.90)
+        );
     }
 
     #[test]
@@ -12698,6 +12886,7 @@ mod tests {
                 reply_tx: SeqReplyTx {
                     tx,
                     cancel_flag: Arc::new(AtomicBool::new(false)),
+                    cancel_token: ferrite_api::CancelToken::never(),
                 },
                 skips: 0,
             };

@@ -14,4 +14,6 @@ pub use protocol::{
     EngineStats, FINISH_BAD_REQUEST, FINISH_CANCELLED, FINISH_ERROR, FINISH_LENGTH, FINISH_OK,
     FinishInfo, FrameHeader, FrameKind, MAX_PAYLOAD_LEN, ProtocolError, SamplingParams,
 };
-pub use uds::{FerriteClient, FerriteIpcServer, ReplyGenerator, ReplySender, StreamHandle};
+pub use uds::{
+    CancelToken, FerriteClient, FerriteIpcServer, ReplyGenerator, ReplySender, StreamHandle,
+};

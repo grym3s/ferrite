@@ -217,7 +217,7 @@ while ! { [ -r /dev/kfd ] && ls /dev/dri/renderD* >/dev/null 2>&1; }; do
         echo "error: timed out after 30s waiting for /dev/kfd and /dev/dri/renderD*" >&2
         exit 1
     fi
-    sleep 0.5
+    sleep 0.1
 done
 
 PRE_SOCK_ID=""
@@ -270,7 +270,7 @@ while ! is_socket_ready; do
         echo "error: timed out after ${WAIT_SECS}s waiting for ${FERRITE_SOCKET}" >&2
         exit 1
     fi
-    sleep 0.25
+    sleep 0.05
 done
 FERRITED_STARTED=1
 

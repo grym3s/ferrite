@@ -291,15 +291,16 @@ fn validate_batch_ingest_args(
 const BATCH_HEAD_PROMOTED: bool = true;
 /// Wave 39A — total mask rows in one batched draft (`DF_MAX_BATCH_SEQS * 7`).
 pub const DF_BATCH_ROWS: usize = DF_MAX_BATCH_SEQS * (DF_BLOCK - 1);
-/// Total scratch cap (window K/V 10 MiB + rope tables 8 MiB + draft-head
-/// partials 8 MiB + Wave 35B selector partials 28 MiB (32-wide) +
-/// transients).
-pub const DF_SCRATCH_CAP: usize = 80 * 1024 * 1024;
-/// Wave 39A — batch-draft staging cap (part planes 2 x 28 rows x 7760 x 32
-/// f32 = 53 MiB + sel_h 112 KiB + selector planes + Wave 40B batched trunk
-/// planes ~17 MiB). Wave 44B: the promoted 16-row-chunk head doubles the
-/// partial planes (2 x 28 x 15520 x 32 f32 = 106 MiB), so the cap is 128 MiB.
-pub const DF_BATCH_SCRATCH_CAP: usize = 128 * 1024 * 1024;
+/// Total scratch cap for primary runner slot 0 (~71.7 MiB actual used).
+pub const DF_SCRATCH_CAP: usize = 72 * 1024 * 1024;
+/// Per-slot private scratch cap for secondary runner slots `1..max_seqs`
+/// sharing slot 0's read-only RoPE/vocab tables and single-stream transient
+/// workspace (~10.1 MiB private: `win_k`, `win_v`, `pos/slot/meta`, `blk`,
+/// `ing_desc` -> saves ~61 MiB per extra slot).
+pub const DF_SHARED_SLOT_SCRATCH_CAP: usize = 11 * 1024 * 1024;
+/// Wave 39A / 48B — batch-draft staging cap (~63.4 MiB actual used after Wave
+/// 48B narrowed `DF_TOPK_PW` from 32 to 16).
+pub const DF_BATCH_SCRATCH_CAP: usize = 68 * 1024 * 1024;
 
 /// Runner errors (fail-closed).
 #[derive(Debug, thiserror::Error)]
@@ -771,6 +772,49 @@ impl Dflash2Scratch {
             ing_slot,
             attn_part_o,
             attn_part_ml,
+        })
+    }
+
+    /// Carve ONLY the per-slot private state (`win_k`, `win_v`, `pos`/`slot`/`meta`,
+    /// `blk`, `ing_desc`, ~10.1 MiB) and share slot 0's read-only (`cos`, `sin`,
+    /// `draft_vocab_ids`) and single-stream transient staging planes (`c`, `gu`,
+    /// `qi8`, `part_val`, `part_id`, etc.). Safe because single-slot drafts and
+    /// prefill ingests execute sequentially on one stream, while batched `C>=2`
+    /// drafts use `Dflash2BatchScratch` and only read each slot's private
+    /// `win_k`, `win_v`, `blk`, `pos/slot/meta`, and `ing_desc`.
+    pub fn carve_shared_slot(
+        base: u64,
+        planner: &mut VramArenaPlanner,
+        shared: &Dflash2Scratch,
+    ) -> Result<Self, RuntimeError> {
+        let mut slice = |bytes: usize| -> Result<u64, RuntimeError> {
+            Ok(base + planner.carve_bytes(bytes, 256)?.byte_offset as u64)
+        };
+        let bf = |rows: usize, cols: usize| rows * cols * 2;
+        let mut win_k = [0u64; DF_LAYERS];
+        let mut win_v = [0u64; DF_LAYERS];
+        for l in 0..DF_LAYERS {
+            win_k[l] = slice(bf(DF_WINDOW + DF_BLOCK, DF_N_KV * DF_HEAD))?;
+            win_v[l] = slice(bf(DF_WINDOW + DF_BLOCK, DF_N_KV * DF_HEAD))?;
+        }
+        let pos = slice(128)?;
+        let slot = pos + (DF_BLOCK * 4) as u64;
+        let meta = pos + 64;
+        let blk = slice(bf(DF_BLOCK, DF_HIDDEN))?;
+        let ing_desc = slice((DF_LAYERS * 8 + DF_LAYERS * 9 + 2) * 8)?;
+        let attn_part_o = slice(4 * DF_BLOCK * DF_N_Q * DF_HEAD * 4)?;
+        let attn_part_ml = slice(4 * DF_BLOCK * DF_N_Q * 2 * 4)?;
+        Ok(Self {
+            win_k,
+            win_v,
+            pos,
+            slot,
+            meta,
+            blk,
+            ing_desc,
+            attn_part_o,
+            attn_part_ml,
+            ..*shared
         })
     }
 }
@@ -4696,11 +4740,6 @@ impl<'k> Dflash2Runner<'k> {
                 runners[0].wmma_fn = Some(runners[0].k.w45_wmma);
                 runners[0].wmma_mask = W45_BATCH_MASK | (1u32 << W45_FC);
             }
-            let c = runners.len();
-            let active_slots: Vec<usize> = (0..c).collect();
-            let ebuf_ptrs: Vec<u64> = runners.iter().map(|r| r.s.blk).collect();
-            let pos_starts = vec![0usize; c];
-            let slot_key = encode_slot_key(&active_slots);
             let cur_listed_n = if runners[0].use_draft_vocab {
                 runners[0]
                     .draft_vocab
@@ -4709,36 +4748,80 @@ impl<'k> Dflash2Runner<'k> {
             } else {
                 0
             };
-            for &k_raw in ks {
-                let k = k_raw.clamp(1, DF_BLOCK - 1);
-                let graph_key = (c, slot_key, k);
-                if runners[0]
-                    .graphs_batch
-                    .get(&graph_key)
-                    .is_some_and(|s| s.graph.is_some() && s.listed_n == cur_listed_n)
-                {
-                    continue;
+            for c in 2..=runners.len() {
+                let mut combos: Vec<Vec<usize>> = Vec::new();
+                if runners.len() <= 4 {
+                    // Enumerate all C(n, c) sorted slot combinations (<= 11 total
+                    // for max_seqs=4) so no non-canonical C=2/C=3 finish order
+                    // ever captures a DFlash2 HIP graph or drifts VRAM at runtime.
+                    fn gen_combos(
+                        start: usize,
+                        n: usize,
+                        k: usize,
+                        cur: &mut Vec<usize>,
+                        out: &mut Vec<Vec<usize>>,
+                    ) {
+                        if cur.len() == k {
+                            out.push(cur.clone());
+                            return;
+                        }
+                        for i in start..n {
+                            cur.push(i);
+                            gen_combos(i + 1, n, k, cur, out);
+                            cur.pop();
+                        }
+                    }
+                    gen_combos(0, runners.len(), c, &mut Vec::new(), &mut combos);
+                } else {
+                    combos.push((0..c).collect());
                 }
-                Self::stage_batch_slots(runners, &active_slots, &ebuf_ptrs, &pos_starts, 1 + k)?;
-                let stream = runners[0].stream;
-                let rt = runners[0].rt.clone();
-                rt.stream_begin_capture_raw(stream, HipStreamCaptureMode::ThreadLocal)?;
-                let mut t0 = Instant::now();
-                let taped = Self::draft_batch_tape_slots(runners, &active_slots, k, false, &mut t0);
-                let graph = HipRuntime::stream_end_capture_raw(&rt, stream)?;
-                taped?;
-                let exec = graph.instantiate()?;
-                runners[0].graph_captures += 1;
-                runners[0].graphs_batch.insert(
-                    graph_key,
-                    DraftGraphSlot {
-                        seen: 2,
-                        listed_n: cur_listed_n,
-                        last_used: 0,
-                        graph: Some(exec),
-                    },
-                );
-                captured += 1;
+                for active_slots in combos {
+                    let ebuf_ptrs: Vec<u64> =
+                        active_slots.iter().map(|&s| runners[s].s.blk).collect();
+                    let pos_starts = vec![0usize; c];
+                    let slot_key = encode_slot_key(&active_slots);
+                    for &k_raw in ks {
+                        let k = k_raw.clamp(1, DF_BLOCK - 1);
+                        if c < runners.len() && active_slots[0] != 0 && k < 3 {
+                            continue;
+                        }
+                        let graph_key = (c, slot_key, k);
+                        if runners[0]
+                            .graphs_batch
+                            .get(&graph_key)
+                            .is_some_and(|s| s.graph.is_some() && s.listed_n == cur_listed_n)
+                        {
+                            continue;
+                        }
+                        Self::stage_batch_slots(
+                            runners,
+                            &active_slots,
+                            &ebuf_ptrs,
+                            &pos_starts,
+                            1 + k,
+                        )?;
+                        let stream = runners[0].stream;
+                        let rt = runners[0].rt.clone();
+                        rt.stream_begin_capture_raw(stream, HipStreamCaptureMode::ThreadLocal)?;
+                        let mut t0 = Instant::now();
+                        let taped =
+                            Self::draft_batch_tape_slots(runners, &active_slots, k, false, &mut t0);
+                        let graph = HipRuntime::stream_end_capture_raw(&rt, stream)?;
+                        taped?;
+                        let exec = graph.instantiate()?;
+                        runners[0].graph_captures += 1;
+                        runners[0].graphs_batch.insert(
+                            graph_key,
+                            DraftGraphSlot {
+                                seen: 2,
+                                listed_n: cur_listed_n,
+                                last_used: 0,
+                                graph: Some(exec),
+                            },
+                        );
+                        captured += 1;
+                    }
+                }
             }
         }
         runners[0].rt.stream_synchronize(runners[0].stream)?;
@@ -6399,6 +6482,20 @@ mod tests {
         let mut bp = VramArenaPlanner::new(DF_BATCH_SCRATCH_CAP);
         let _bs = Dflash2BatchScratch::carve(0x2000_0000, &mut bp).expect("Dflash2BatchScratch::carve");
         assert!(bp.used_bytes() <= DF_BATCH_SCRATCH_CAP);
+
+        let mut sp = VramArenaPlanner::new(DF_SHARED_SLOT_SCRATCH_CAP);
+        let sc1 = Dflash2Scratch::carve_shared_slot(0x3000_0000, &mut sp, &sc)
+            .expect("Dflash2Scratch::carve_shared_slot");
+        assert!(sp.used_bytes() <= DF_SHARED_SLOT_SCRATCH_CAP);
+        assert_ne!(sc1.win_k[0], sc.win_k[0]);
+        assert_ne!(sc1.win_v[0], sc.win_v[0]);
+        assert_ne!(sc1.blk, sc.blk);
+        assert_ne!(sc1.pos, sc.pos);
+        assert_ne!(sc1.ing_desc, sc.ing_desc);
+        assert_ne!(sc1.attn_part_o, sc.attn_part_o);
+        assert_ne!(sc1.attn_part_ml, sc.attn_part_ml);
+        assert_eq!(sc1.cos, sc.cos);
+        assert_eq!(sc1.part_val, sc.part_val);
     }
 
     #[test]
