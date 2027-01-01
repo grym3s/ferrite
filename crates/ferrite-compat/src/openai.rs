@@ -1001,11 +1001,217 @@ pub struct SplitOutput {
     pub tool_calls: Vec<Value>,
 }
 
+/// Declared JSON Schema parameter type for one tool argument, used to guide
+/// XML `<parameter=k>v</parameter>` coercion without corrupting `"type": "string"`
+/// fields (such as `patch.old_string`, `chat_id`, or `code`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ToolParamKind {
+    String,
+    Boolean,
+    Integer,
+    Number,
+    Array,
+    Object,
+    Any,
+}
+
+/// Map of `tool_name -> (param_name -> (ToolParamKind, nullable))` extracted
+/// from an OpenAI chat request's `tools` JSON Schema definitions.
+pub type ToolParamSchemas =
+    std::collections::HashMap<String, std::collections::HashMap<String, (ToolParamKind, bool)>>;
+
+fn parse_schema_type_str(s: &str) -> ToolParamKind {
+    match s {
+        "string" => ToolParamKind::String,
+        "boolean" => ToolParamKind::Boolean,
+        "integer" => ToolParamKind::Integer,
+        "number" => ToolParamKind::Number,
+        "array" => ToolParamKind::Array,
+        "object" => ToolParamKind::Object,
+        _ => ToolParamKind::Any,
+    }
+}
+
+fn infer_param_schema(prop: &Value) -> (ToolParamKind, bool) {
+    if let Some(t) = prop.get("type") {
+        if let Some(s) = t.as_str() {
+            return (parse_schema_type_str(s), s == "null");
+        }
+        if let Some(arr) = t.as_array() {
+            let nullable = arr.iter().any(|v| v.as_str() == Some("null"));
+            let non_null: Vec<&str> = arr
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|&s| s != "null")
+                .collect();
+            if non_null.len() == 1 {
+                return (parse_schema_type_str(non_null[0]), nullable);
+            }
+            return (ToolParamKind::Any, nullable);
+        }
+    }
+    if let Some(variants) = prop
+        .get("anyOf")
+        .or_else(|| prop.get("oneOf"))
+        .and_then(Value::as_array)
+    {
+        let mut nullable = false;
+        let mut kinds: Vec<ToolParamKind> = Vec::new();
+        for v in variants {
+            if let Some(s) = v.get("type").and_then(Value::as_str) {
+                if s == "null" {
+                    nullable = true;
+                } else {
+                    let k = parse_schema_type_str(s);
+                    if !kinds.contains(&k) {
+                        kinds.push(k);
+                    }
+                }
+            }
+        }
+        if kinds.len() == 1 {
+            return (kinds[0], nullable);
+        }
+        return (ToolParamKind::Any, nullable);
+    }
+    (ToolParamKind::Any, false)
+}
+
+/// Extract per-tool parameter schemas from OpenAI `tools` declarations.
+pub fn extract_tool_param_schemas(tools: Option<&[Value]>) -> ToolParamSchemas {
+    let mut out = ToolParamSchemas::new();
+    let Some(list) = tools else {
+        return out;
+    };
+    for entry in list {
+        let fn_obj = entry.get("function").unwrap_or(entry);
+        let Some(name) = fn_obj.get("name").and_then(Value::as_str) else {
+            continue;
+        };
+        if name.is_empty() {
+            continue;
+        }
+        let Some(props) = fn_obj
+            .get("parameters")
+            .and_then(|p| p.get("properties"))
+            .and_then(Value::as_object)
+        else {
+            continue;
+        };
+        let mut param_map = std::collections::HashMap::with_capacity(props.len());
+        for (pname, pschema) in props {
+            param_map.insert(pname.clone(), infer_param_schema(pschema));
+        }
+        out.insert(name.to_string(), param_map);
+    }
+    out
+}
+
+/// Strip ONLY the single optional leading and trailing newline that Qwen4 XML
+/// tool calls place around `<parameter=k>\n...\n</parameter>`, preserving
+/// horizontal indentation (leading spaces/tabs) and inner blank lines.
+fn strip_xml_param_wrapper(raw: &str) -> &str {
+    let s = raw
+        .strip_prefix("\r\n")
+        .or_else(|| raw.strip_prefix('\n'))
+        .unwrap_or(raw);
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .unwrap_or(s)
+}
+
+/// Locate the closing `</parameter>` tag for an XML parameter value. Prefers a
+/// `</parameter>` followed (after optional ASCII whitespace) by `<parameter=`,
+/// `</function>`, or end-of-body so literal `</parameter>` strings inside code
+/// or patch arguments do not truncate the parameter prematurely.
+fn find_parameter_close(s: &str) -> Option<usize> {
+    const TAG: &str = "</parameter>";
+    let mut first: Option<usize> = None;
+    let mut offset = 0usize;
+    while let Some(rel) = s[offset..].find(TAG) {
+        let pos = offset + rel;
+        if first.is_none() {
+            first = Some(pos);
+        }
+        let after = s[pos + TAG.len()..].trim_start();
+        if after.is_empty()
+            || after.starts_with("<parameter=")
+            || after.starts_with("</function>")
+        {
+            return Some(pos);
+        }
+        offset = pos + TAG.len();
+    }
+    first
+}
+
+fn parse_xml_param_heuristic(unwrapped: &str, trimmed: &str) -> Value {
+    if trimmed.eq_ignore_ascii_case("true") {
+        Value::Bool(true)
+    } else if trimmed.eq_ignore_ascii_case("false") {
+        Value::Bool(false)
+    } else if trimmed.starts_with('[')
+        || trimmed.starts_with('{')
+        || trimmed == "null"
+        || trimmed.bytes().next().is_some_and(|b| b.is_ascii_digit() || b == b'-')
+    {
+        serde_json::from_str::<Value>(trimmed)
+            .unwrap_or_else(|_| Value::String(unwrapped.to_string()))
+    } else {
+        Value::String(unwrapped.to_string())
+    }
+}
+
+fn parse_xml_param_value(unwrapped: &str, schema: Option<(ToolParamKind, bool)>) -> Value {
+    let trimmed = unwrapped.trim();
+    if let Some((kind, nullable)) = schema {
+        if nullable && (trimmed == "null" || trimmed == "None") {
+            return Value::Null;
+        }
+        return match kind {
+            ToolParamKind::String => Value::String(unwrapped.to_string()),
+            ToolParamKind::Boolean => {
+                if trimmed.eq_ignore_ascii_case("true") {
+                    Value::Bool(true)
+                } else if trimmed.eq_ignore_ascii_case("false") {
+                    Value::Bool(false)
+                } else {
+                    Value::String(unwrapped.to_string())
+                }
+            }
+            ToolParamKind::Integer | ToolParamKind::Number => serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .filter(|v| v.is_number())
+                .unwrap_or_else(|| Value::String(unwrapped.to_string())),
+            ToolParamKind::Array => serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .filter(|v| v.is_array())
+                .unwrap_or_else(|| Value::String(unwrapped.to_string())),
+            ToolParamKind::Object => serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .filter(|v| v.is_object())
+                .unwrap_or_else(|| Value::String(unwrapped.to_string())),
+            ToolParamKind::Any => parse_xml_param_heuristic(unwrapped, trimmed),
+        };
+    }
+    parse_xml_param_heuristic(unwrapped, trimmed)
+}
+
 /// Parse ONE `` payload into an OpenAI tool_call entry. Supports both
 /// formats: OpenAI JSON `{"name": "...", "arguments": {...}}` and Qwen4 XML
 /// `<function=name>\n<parameter=k>\nv\n</parameter>\n</function>` (the format
 /// `qwen4-hardened.jinja` teaches). Returns `None` for an unparseable block.
 pub fn parse_tool_call_block(block: &str) -> Option<Value> {
+    parse_tool_call_block_with_schemas(block, None)
+}
+
+/// Schema-aware variant of [`parse_tool_call_block`]: honors declared tool
+/// parameter types so `"type": "string"` parameters keep exact indentation and
+/// are never coerced into booleans, numbers, arrays, or objects.
+pub fn parse_tool_call_block_with_schemas(
+    block: &str,
+    schemas: Option<&ToolParamSchemas>,
+) -> Option<Value> {
     let mut trimmed = block.trim();
     if let Some(inner) = trimmed.strip_prefix("<tool_call>") {
         trimmed = inner.trim();
@@ -1042,6 +1248,7 @@ pub fn parse_tool_call_block(block: &str) -> Option<Value> {
     if name.is_empty() {
         return None;
     }
+    let tool_props = schemas.and_then(|s| s.get(&name));
     let body_end = trimmed.rfind("</function>").unwrap_or(trimmed.len());
     let mut args = serde_json::Map::new();
     let mut search = &trimmed[name_end + 1..body_end];
@@ -1050,22 +1257,14 @@ pub fn parse_tool_call_block(block: &str) -> Option<Value> {
         let Some(gt) = search[p_open..].find('>') else { break };
         let pname = search[p_open..p_open + gt].trim().to_string();
         let val_start = p_open + gt + 1;
-        let Some(close) = search[val_start..].find("</parameter>") else { break };
-        let raw_val = search[val_start..val_start + close].trim();
-        let parsed_val = if raw_val.eq_ignore_ascii_case("true") {
-            Value::Bool(true)
-        } else if raw_val.eq_ignore_ascii_case("false") {
-            Value::Bool(false)
-        } else if raw_val.starts_with('[')
-            || raw_val.starts_with('{')
-            || raw_val == "null"
-            || raw_val.bytes().next().is_some_and(|b| b.is_ascii_digit() || b == b'-')
-        {
-            serde_json::from_str::<Value>(raw_val)
-                .unwrap_or_else(|_| Value::String(raw_val.to_string()))
-        } else {
-            Value::String(raw_val.to_string())
-        };
+        if pname.is_empty() || pname.contains('\n') || pname.contains('<') {
+            search = &search[val_start..];
+            continue;
+        }
+        let Some(close) = find_parameter_close(&search[val_start..]) else { break };
+        let unwrapped = strip_xml_param_wrapper(&search[val_start..val_start + close]);
+        let pschema = tool_props.and_then(|m| m.get(&pname).copied());
+        let parsed_val = parse_xml_param_value(unwrapped, pschema);
         args.insert(pname, parsed_val);
         search = &search[val_start + close + "</parameter>".len()..];
     }
@@ -1099,6 +1298,16 @@ pub fn split_assistant_output_with_prefill(
     call_prefix: &str,
     prefilled_think: bool,
 ) -> SplitOutput {
+    split_assistant_output_with_prefill_and_schemas(text, call_prefix, prefilled_think, None)
+}
+
+/// Schema-aware variant of [`split_assistant_output_with_prefill`].
+pub fn split_assistant_output_with_prefill_and_schemas(
+    text: &str,
+    call_prefix: &str,
+    prefilled_think: bool,
+    schemas: Option<&ToolParamSchemas>,
+) -> SplitOutput {
     let mut out = SplitOutput::default();
     let mut rest = text;
     let think_body = if prefilled_think {
@@ -1127,7 +1336,7 @@ pub fn split_assistant_output_with_prefill(
         match rest[open + "<tool_call>".len()..].find("</tool_call>") {
             Some(close) => {
                 let block = &rest[open + "<tool_call>".len()..open + "<tool_call>".len() + close];
-                if let Some(mut call) = parse_tool_call_block(block) {
+                if let Some(mut call) = parse_tool_call_block_with_schemas(block, schemas) {
                     if let Value::Object(map) = &mut call {
                         map.insert("id".into(), json!(format!("{call_prefix}{}", out.tool_calls.len())));
                     }
@@ -1173,6 +1382,7 @@ pub struct ResponseSplitter {
     calls_emitted: usize,
     call_prefix: String,
     strip_leading_think: bool,
+    tool_schemas: Option<ToolParamSchemas>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -1231,6 +1441,7 @@ impl ResponseSplitter {
             calls_emitted: 0,
             call_prefix: prefix.into(),
             strip_leading_think: false,
+            tool_schemas: None,
         }
     }
 
@@ -1249,7 +1460,17 @@ impl ResponseSplitter {
             calls_emitted: 0,
             call_prefix: prefix.into(),
             strip_leading_think: in_think,
+            tool_schemas: None,
         }
+    }
+
+    /// Attach declared tool parameter schemas so streamed XML tool calls honor
+    /// `"type": "string"` vs `"boolean"`/`"integer"`/`"array"`/`"object"`.
+    pub fn with_tool_schemas(mut self, schemas: ToolParamSchemas) -> Self {
+        if !schemas.is_empty() {
+            self.tool_schemas = Some(schemas);
+        }
+        self
     }
 
     /// Feed one generated piece; returns the deltas safe to emit now.
@@ -1328,7 +1549,8 @@ impl ResponseSplitter {
                     self.state = SplitState::Call;
                 }
                 SplitState::Call => {
-                    let mut call = parse_tool_call_block(&head);
+                    let mut call =
+                        parse_tool_call_block_with_schemas(&head, self.tool_schemas.as_ref());
                     if let Some(c) = &mut call {
                         if let Value::Object(map) = c {
                             map.insert("index".into(), json!(self.calls_emitted));
@@ -3082,12 +3304,18 @@ fn handle_completions_with_wait(
     let rad_chat = chat && matches!(mode, CompatTokenizer::Rad { .. });
     let prefilled_think = rad_chat && effective_effort != "off" && constraint.is_none();
     let call_prefix = call_prefix_for_seq(seq);
+    let tool_schemas = if chat && constraint.is_none() {
+        extract_tool_param_schemas(tools)
+    } else {
+        ToolParamSchemas::new()
+    };
     let splitter = if wants_stream && chat && constraint.is_none() {
-        if rad_chat {
-            Some(ResponseSplitter::with_prefill(call_prefix.as_str(), prefilled_think))
+        let base = if rad_chat {
+            ResponseSplitter::with_prefill(call_prefix.as_str(), prefilled_think)
         } else {
-            Some(ResponseSplitter::with_call_prefix(call_prefix.as_str()))
-        }
+            ResponseSplitter::with_call_prefix(call_prefix.as_str())
+        };
+        Some(base.with_tool_schemas(tool_schemas.clone()))
     } else {
         None
     };
@@ -3193,7 +3421,13 @@ fn handle_completions_with_wait(
         // a stop-finished chat response carrying tool calls finishes
         // "tool_calls" instead.
         let split = if chat && constraint.is_none() {
-            split_assistant_output_with_prefill(&result.text, &call_prefix, prefilled_think)
+            let schema_ref = (!tool_schemas.is_empty()).then_some(&tool_schemas);
+            split_assistant_output_with_prefill_and_schemas(
+                &result.text,
+                &call_prefix,
+                prefilled_think,
+                schema_ref,
+            )
         } else {
             SplitOutput::default()
         };
@@ -3533,6 +3767,112 @@ mod tests {
                 .unwrap();
         assert_eq!(sargs["include_percentiles"], json!(true));
         assert_eq!(sargs["dry_run"], json!(false));
+    }
+
+    #[test]
+    fn xml_tool_parser_preserves_indentation_schemas_and_embedded_close_tags() {
+        let tools = vec![
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "patch_file",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": {"type": "string"},
+                            "old_string": {"type": "string"},
+                            "new_string": {"type": "string"},
+                            "replace_all": {"anyOf": [{"type": "boolean"}, {"type": "null"}]}
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "send_msg",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "chat_id": {"type": "string"},
+                            "text": {"type": "string"},
+                            "silent": {"type": "boolean"},
+                            "retry_count": {"type": "integer"}
+                        }
+                    }
+                }
+            }),
+        ];
+        let schemas = extract_tool_param_schemas(Some(&tools));
+
+        // 1. Indented Python code + embedded literal `</parameter>` inside code
+        //    must keep leading 4 spaces and never truncate early.
+        let xml_patch = "<tool_call>\n<function=patch_file>\n<parameter=path>\n/app/parser.py\n</parameter>\n<parameter=old_string>\n    if tag == \"</parameter>\":\n        return True\n</parameter>\n<parameter=new_string>\n    if tag == \"</parameter>\":\n        return False\n</parameter>\n<parameter=replace_all>\nTrue\n</parameter>\n</function>\n</tool_call>";
+
+        let ns = split_assistant_output_with_prefill_and_schemas(
+            xml_patch,
+            "call_",
+            false,
+            Some(&schemas),
+        );
+        assert_eq!(ns.tool_calls.len(), 1);
+        let ns_args: Value =
+            serde_json::from_str(ns.tool_calls[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ns_args["path"], json!("/app/parser.py"));
+        assert_eq!(
+            ns_args["old_string"],
+            json!("    if tag == \"</parameter>\":\n        return True")
+        );
+        assert_eq!(
+            ns_args["new_string"],
+            json!("    if tag == \"</parameter>\":\n        return False")
+        );
+        assert_eq!(ns_args["replace_all"], json!(true));
+
+        // 2. Schema `"type": "string"` must NOT coerce "True", "8395606991",
+        //    or "[1, 2]" into bool/int/array, while `"boolean"` and `"integer"` DO coerce.
+        let xml_typed = "<tool_call>\n<function=send_msg>\n<parameter=chat_id>\n8395606991\n</parameter>\n<parameter=text>\nTrue\n</parameter>\n<parameter=silent>\nFalse\n</parameter>\n<parameter=retry_count>\n3\n</parameter>\n</function>\n</tool_call>";
+
+        let ns2 = split_assistant_output_with_prefill_and_schemas(
+            xml_typed,
+            "call_",
+            false,
+            Some(&schemas),
+        );
+        assert_eq!(ns2.tool_calls.len(), 1);
+        let ns2_args: Value =
+            serde_json::from_str(ns2.tool_calls[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(ns2_args["chat_id"], json!("8395606991"));
+        assert_eq!(ns2_args["text"], json!("True"));
+        assert_eq!(ns2_args["silent"], json!(false));
+        assert_eq!(ns2_args["retry_count"], json!(3));
+
+        // 3. Streaming ResponseSplitter with schemas must produce identical results
+        //    even when fed tiny 5-byte chunks.
+        let combined = format!("{xml_patch}{xml_typed}");
+        let mut sp = ResponseSplitter::with_prefill("call_", false).with_tool_schemas(schemas);
+        let mut streamed = Vec::new();
+        for chunk in combined.as_bytes().chunks(5) {
+            let piece = std::str::from_utf8(chunk).unwrap();
+            streamed.extend(sp.push(piece));
+        }
+        streamed.extend(sp.flush());
+        let scalls: Vec<Value> = streamed
+            .into_iter()
+            .filter_map(|d| match d {
+                SplitDelta::ToolCall(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(scalls.len(), 2);
+        let s0: Value =
+            serde_json::from_str(scalls[0]["function"]["arguments"].as_str().unwrap()).unwrap();
+        let s1: Value =
+            serde_json::from_str(scalls[1]["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(s0, ns_args);
+        assert_eq!(s1, ns2_args);
     }
 
     #[test]
