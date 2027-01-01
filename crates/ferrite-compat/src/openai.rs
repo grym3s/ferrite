@@ -1052,10 +1052,12 @@ pub fn parse_tool_call_block(block: &str) -> Option<Value> {
         let val_start = p_open + gt + 1;
         let Some(close) = search[val_start..].find("</parameter>") else { break };
         let raw_val = search[val_start..val_start + close].trim();
-        let parsed_val = if raw_val.starts_with('[')
+        let parsed_val = if raw_val.eq_ignore_ascii_case("true") {
+            Value::Bool(true)
+        } else if raw_val.eq_ignore_ascii_case("false") {
+            Value::Bool(false)
+        } else if raw_val.starts_with('[')
             || raw_val.starts_with('{')
-            || raw_val == "true"
-            || raw_val == "false"
             || raw_val == "null"
             || raw_val.bytes().next().is_some_and(|b| b.is_ascii_digit() || b == b'-')
         {
@@ -3497,6 +3499,40 @@ mod tests {
         let json_wrapped = parse_tool_call_block("<tool_call>\n{\"name\":\"ping\",\"arguments\":{\"host\":\"localhost\"}}\n</tool_call>").unwrap();
         assert_eq!(json_wrapped["function"]["name"], "ping");
         assert_eq!(json_wrapped["function"]["arguments"], r#"{"host":"localhost"}"#);
+
+        // Qwen4 Python-capitalized booleans (`True`/`False`) must parse as JSON
+        // booleans in both non-streaming and streaming (`ResponseSplitter`) paths.
+        let xml_bools = "<tool_call>\n<function=run_stats>\n<parameter=include_percentiles>\nTrue\n</parameter>\n<parameter=dry_run>\nFalse\n</parameter>\n<parameter=verbose>\ntrue\n</parameter>\n<parameter=strict>\nFALSE\n</parameter>\n<parameter=limit>\n25\n</parameter>\n<parameter=tags>\n[\"a\",\"b\"]\n</parameter>\n</function>\n</tool_call>";
+        let parsed_bools = parse_tool_call_block(xml_bools).expect("valid XML booleans");
+        let bargs: Value =
+            serde_json::from_str(parsed_bools["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            bargs,
+            json!({
+                "include_percentiles": true,
+                "dry_run": false,
+                "verbose": true,
+                "strict": false,
+                "limit": 25,
+                "tags": ["a", "b"]
+            })
+        );
+        let mut sp = ResponseSplitter::new();
+        let streamed_calls: Vec<Value> = sp
+            .push(xml_bools)
+            .into_iter()
+            .chain(sp.flush())
+            .filter_map(|d| match d {
+                SplitDelta::ToolCall(v) => Some(v),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(streamed_calls.len(), 1);
+        let sargs: Value =
+            serde_json::from_str(streamed_calls[0]["function"]["arguments"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(sargs["include_percentiles"], json!(true));
+        assert_eq!(sargs["dry_run"], json!(false));
     }
 
     #[test]

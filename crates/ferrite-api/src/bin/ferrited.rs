@@ -3139,6 +3139,36 @@ fn note_seen_token(seen: &mut std::collections::HashMap<u32, u32>, tok: u32) {
     *seen.entry(tok).or_insert(0) += 1;
 }
 
+/// Record a generated token for presence/frequency/repetition penalties,
+/// resetting `seen` when `</think>` is emitted so internal reasoning tokens
+/// never penalize the visible answer or tool call after `</think>`.
+fn note_seen_token_with_think_reset(
+    seen: &mut std::collections::HashMap<u32, u32>,
+    tok: u32,
+    think_close_id: Option<u32>,
+) {
+    if Some(tok) == think_close_id {
+        seen.clear();
+    } else {
+        note_seen_token(seen, tok);
+    }
+}
+
+/// Reconstruct `seen` from `committed + prefix`, resetting at the last
+/// `</think>` so mid-block speculative rollbacks stay exact even if the
+/// rolled-back suffix contained `</think>`.
+fn rebuild_seen_tokens_after_think(
+    seen: &mut std::collections::HashMap<u32, u32>,
+    committed: &[u32],
+    prefix: &[u32],
+    think_close_id: Option<u32>,
+) {
+    seen.clear();
+    for &tok in committed.iter().chain(prefix.iter()) {
+        note_seen_token_with_think_reset(seen, tok, think_close_id);
+    }
+}
+
 fn build_target_dist_into(
     candidates: &[(u32, f32)],
     params: &SamplingParams,
@@ -3385,8 +3415,9 @@ fn extract_prev_assistant_spans(
     think_open_id: Option<u32>,
     think_close_id: Option<u32>,
     im_end_id: Option<u32>,
+    tool_call_open_id: Option<u32>,
 ) -> (Vec<(Vec<u32>, Vec<u32>)>, bool) {
-    const MAX_SPAN: usize = 512;
+    const MAX_SPAN: usize = 1024;
     const MAX_LOOKBACK_TURNS: usize = 6;
     let Some(open_id) = think_open_id else {
         return (Vec::new(), false);
@@ -3435,26 +3466,58 @@ fn extract_prev_assistant_spans(
     };
     let mut spans: Vec<(Vec<u32>, Vec<u32>)> =
         opens[..found].iter().map(|&idx| slice_span(idx)).collect();
+    fn slice_before_think_close(s: &[u32], think_close_id: Option<u32>) -> &[u32] {
+        if let Some(close_id) = think_close_id {
+            s.iter()
+                .position(|&t| t == close_id)
+                .map_or(s, |idx| &s[..idx])
+        } else {
+            s
+        }
+    }
+    let has_tool_call =
+        |p: &[u32]| -> bool { tool_call_open_id.is_some_and(|tid| p.contains(&tid)) };
     let spans_match = |a: &(Vec<u32>, Vec<u32>), b: &(Vec<u32>, Vec<u32>)| -> bool {
         let (sa, pa) = a;
         let (sb, pb) = b;
-        let prefix_same = sa.len() >= 16 && sb.len() >= 16 && sa[..16] == sb[..16];
-        let tail_same = sa.len() >= 20
-            && sb.len() >= 20
-            && sa[sa.len() - 20..] == sb[sb.len() - 20..];
-        let post_same = pa.len() >= 12 && pb.len() >= 12 && pa == pb;
+        let ta = slice_before_think_close(sa, think_close_id);
+        let tb = slice_before_think_close(sb, think_close_id);
+        let tc_a = has_tool_call(pa);
+        let tc_b = has_tool_call(pb);
         let exact_same = sa.len() >= 4 && sa == sb;
-        prefix_same || tail_same || post_same || exact_same
+        let post_same = pa.len() >= 8 && pb.len() >= 8 && pa == pb;
+        // Compare `<think>` prefixes strictly inside `<think>` (never crossing
+        // `</think>` into `<tool_call>`), and never match turns whose tool calls
+        // differ (`pa != pb`).
+        let think_prefix_same = !(tc_a && tc_b && pa != pb)
+            && ta.len() >= 16
+            && tb.len() >= 16
+            && ta[..16] == tb[..16];
+        // Trailing boilerplate matching applies only to non-tool prose replies;
+        // distinct sequential tool calls routinely share >=20 trailing XML/path
+        // tokens (`</parameter>\n</function>\n</tool_call>`).
+        let prose_tail_same = !tc_a
+            && !tc_b
+            && if think_close_id.is_some() {
+                pa.len() >= 20
+                    && pb.len() >= 20
+                    && pa[pa.len() - 20..] == pb[pb.len() - 20..]
+            } else {
+                sa.len() >= 20
+                    && sb.len() >= 20
+                    && sa[sa.len() - 20..] == sb[sb.len() - 20..]
+            };
+        exact_same || post_same || think_prefix_same || prose_tail_same
     };
     let mut prev_already_looped = false;
-    // Detect Period-1 (`0 == 1`), Period-2 (`0 == 2` or `1 == 3`), or Period-3 (`0 == 3` etc.)
-    // across the last 6 assistant turns.
-    'outer: for i in 0..spans.len().min(3) {
-        for j in (i + 1)..spans.len() {
-            if spans_match(&spans[i], &spans[j]) {
-                prev_already_looped = true;
-                break 'outer;
-            }
+    // Require the most recent turn (`spans[0]`) to match a prior turn so
+    // Period-1 (`0 == 1`), Period-2 (`0 == 2`), and Period-3 (`0 == 3`)
+    // active loops trigger immediately, while an already-recovered fresh turn
+    // (`A, A, B`) does not carry a stale lockout onto the next turn.
+    for j in 1..spans.len() {
+        if spans_match(&spans[0], &spans[j]) {
+            prev_already_looped = true;
+            break;
         }
     }
     spans.truncate(3);
@@ -3748,7 +3811,7 @@ fn verify_sequence_block_with_inter_turn<'a>(
         {
             step_emitted.push(close_id);
             if track_seen {
-                note_seen_token(seen_tokens, close_id);
+                note_seen_token_with_think_reset(seen_tokens, close_id, think_close_id);
             }
             let n_commit = 1usize.min(budget);
             step_emitted.truncate(n_commit);
@@ -3774,7 +3837,7 @@ fn verify_sequence_block_with_inter_turn<'a>(
         };
         step_emitted.push(alt);
         if track_seen {
-            note_seen_token(seen_tokens, alt);
+            note_seen_token_with_think_reset(seen_tokens, alt, think_close_id);
         }
         let n_commit = 1usize.min(budget);
         step_emitted.truncate(n_commit);
@@ -3837,15 +3900,12 @@ fn verify_sequence_block_with_inter_turn<'a>(
             );
             if !mid_bans.is_empty() && mid_bans.contains(step_emitted[i]) {
                 if track_seen {
-                    for &dropped in &step_emitted[i..] {
-                        if let Some(cnt) = seen_tokens.get_mut(&dropped) {
-                            if *cnt <= 1 {
-                                seen_tokens.remove(&dropped);
-                            } else {
-                                *cnt -= 1;
-                            }
-                        }
-                    }
+                    rebuild_seen_tokens_after_think(
+                        seen_tokens,
+                        committed,
+                        &step_emitted[..i],
+                        think_close_id,
+                    );
                 }
                 *inter_turn_breaks = inter_turn_breaks.saturating_add(1);
                 *loop_breaks = loop_breaks.saturating_add(1);
@@ -3877,7 +3937,7 @@ fn verify_sequence_block_with_inter_turn<'a>(
                 step_emitted[i] = alt;
                 step_emitted.truncate(i + 1);
                 if track_seen {
-                    note_seen_token(seen_tokens, alt);
+                    note_seen_token_with_think_reset(seen_tokens, alt, think_close_id);
                 }
                 return (i, i + 1, false);
             }
@@ -3932,7 +3992,7 @@ fn verify_sequence_block<'a>(
             *loop_breaks = loop_breaks.saturating_add(1);
             step_emitted.push(close_id);
             if track_seen {
-                note_seen_token(seen_tokens, close_id);
+                note_seen_token_with_think_reset(seen_tokens, close_id, think_close_id);
             }
             let n_commit = 1usize.min(budget);
             step_emitted.truncate(n_commit);
@@ -3968,7 +4028,7 @@ fn verify_sequence_block<'a>(
         }
         step_emitted.push(alt);
         if track_seen {
-            note_seen_token(seen_tokens, alt);
+            note_seen_token_with_think_reset(seen_tokens, alt, think_close_id);
         }
         let n_commit = 1usize.min(budget);
         step_emitted.truncate(n_commit);
@@ -3986,7 +4046,7 @@ fn verify_sequence_block<'a>(
                 sim_in_think = false;
                 step_emitted.push(close_id);
                 if track_seen {
-                    note_seen_token(seen_tokens, close_id);
+                    note_seen_token_with_think_reset(seen_tokens, close_id, think_close_id);
                 }
                 if drafts[k] == close_id {
                     k += 1;
@@ -4019,7 +4079,7 @@ fn verify_sequence_block<'a>(
                 let tok_k = drafts[k];
                 step_emitted.push(tok_k);
                 if track_seen {
-                    note_seen_token(seen_tokens, tok_k);
+                    note_seen_token_with_think_reset(seen_tokens, tok_k, think_close_id);
                 }
                 advance_think_state(
                     tok_k,
@@ -4041,7 +4101,7 @@ fn verify_sequence_block<'a>(
                 );
                 step_emitted.push(repl);
                 if track_seen {
-                    note_seen_token(seen_tokens, repl);
+                    note_seen_token_with_think_reset(seen_tokens, repl, think_close_id);
                 }
                 advance_think_state(
                     repl,
@@ -4062,7 +4122,7 @@ fn verify_sequence_block<'a>(
             {
                 step_emitted.push(close_id);
                 if track_seen {
-                    note_seen_token(seen_tokens, close_id);
+                    note_seen_token_with_think_reset(seen_tokens, close_id, think_close_id);
                 }
             } else {
                 fill_topk(row_base + k, cands_buf);
@@ -4090,7 +4150,7 @@ fn verify_sequence_block<'a>(
                 );
                 step_emitted.push(bonus);
                 if track_seen {
-                    note_seen_token(seen_tokens, bonus);
+                    note_seen_token_with_think_reset(seen_tokens, bonus, think_close_id);
                 }
             }
         }
@@ -5108,6 +5168,7 @@ fn admit_pending_requests(
                 st.think_open_id,
                 st.think_close_id,
                 st.im_end_id,
+                st.tool_call_open_id,
             )
         } else {
             (Vec::new(), false)
@@ -5277,7 +5338,7 @@ fn finish_prefill_to_decode(
         seq.generated = 1;
         seq.last_tok = first;
         if seq.track_seen {
-            note_seen_token(&mut seq.seen_tokens, first);
+            note_seen_token_with_think_reset(&mut seq.seen_tokens, first, st.think_close_id);
         }
         advance_think_state(
             first,
@@ -12678,7 +12739,7 @@ mod tests {
         prompt.push(151667);
 
         let (turns, already_looped) =
-            extract_prev_assistant_spans(&prompt, open, close, im_end);
+            extract_prev_assistant_spans(&prompt, open, close, im_end, None);
         assert!(already_looped);
         assert_eq!(&turns[0].0[..20], &think_body[..]);
         assert_eq!(turns[0].1, tool_body);
@@ -12720,7 +12781,7 @@ mod tests {
         }
         alt_prompt.push(151667);
         let (alt_turns, alt_looped) =
-            extract_prev_assistant_spans(&alt_prompt, open, close, im_end);
+            extract_prev_assistant_spans(&alt_prompt, open, close, im_end, None);
         assert!(alt_looped);
         assert_eq!(
             detect_inter_turn_copy_bans(&think_a[..8], &alt_turns, true, true, close, None, None)
@@ -12814,7 +12875,7 @@ mod tests {
         }
         prompt.push(151667);
 
-        let (turns, looped) = extract_prev_assistant_spans(&prompt, open, close, im_end);
+        let (turns, looped) = extract_prev_assistant_spans(&prompt, open, close, im_end, None);
         assert!(looped, "Period-3 short-<think> cycle must set prev_already_looped");
         // Direct check at n = 3 (`[10, 11, 12]`) must ban token 13 BEFORE 7-token `<think>` finishes.
         assert_eq!(
@@ -12975,7 +13036,7 @@ mod tests {
         }
         prompt.push(151667);
 
-        let (turns, looped) = extract_prev_assistant_spans(&prompt, open, close, im_end);
+        let (turns, looped) = extract_prev_assistant_spans(&prompt, open, close, im_end, tc_open);
         assert!(looped);
 
         // 1. Inside an open `<tool_call>` (12-token sliding window matches `600..612`):
@@ -13068,6 +13129,192 @@ mod tests {
         assert_eq!(nc, 6);
         assert_eq!(emitted, vec![151657, 600, 601, 602, 603, 604]);
         assert_eq!(it_breaks, 0);
+    }
+
+    #[test]
+    fn sequential_distinct_tool_calls_do_not_trigger_inter_turn_loop() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+        let tc_open = Some(151657u32);
+        let tc_close = Some(151658u32);
+        let im_end = Some(151645u32);
+
+        // Build 3 consecutive tool calls with `preserve_thinking == false`
+        // (empty `<think>\n\n</think>`) sharing >=16 leading XML tokens AND
+        // >=20 trailing XML/path tokens, differing only by shard ID.
+        let shared_head: Vec<u32> = (600..618).collect();
+        let shared_tail: Vec<u32> = (700..722).collect();
+        let make_tc = |arg_tok: u32| -> Vec<u32> {
+            let mut v = vec![271u32, 151657];
+            v.extend_from_slice(&shared_head);
+            v.push(arg_tok);
+            v.extend_from_slice(&shared_tail);
+            v.push(151658);
+            v
+        };
+
+        let mut prompt = vec![1u32, 2, 3];
+        for arg in [9001u32, 9002, 9003] {
+            prompt.push(151667);
+            prompt.push(271);
+            prompt.push(151668);
+            prompt.extend_from_slice(&make_tc(arg));
+            prompt.push(151645);
+            prompt.extend_from_slice(&[800, 801, arg]);
+        }
+        prompt.push(151667);
+
+        let (turns, looped) =
+            extract_prev_assistant_spans(&prompt, open, close, im_end, tc_open);
+        assert!(
+            !looped,
+            "sequential distinct tool calls with shared prefix/suffix must NOT trigger prev_already_looped"
+        );
+        let at_close = vec![500u32, 501, 151668];
+        assert!(
+            detect_inter_turn_copy_bans(&at_close, &turns, looped, false, close, tc_open, tc_close)
+                .is_empty(),
+            "token 0 after </think> must NOT ban <tool_call> on sequential distinct calls"
+        );
+
+        // Even with `preserve_thinking == true` and 18 shared opening `<think>`
+        // tokens, two turns calling DIFFERENT tool arguments must NOT flag a loop.
+        let shared_think: Vec<u32> = (300..318).collect();
+        let mut p_think = vec![1u32, 2, 3];
+        for arg in [9101u32, 9102] {
+            p_think.push(151667);
+            p_think.extend_from_slice(&shared_think);
+            p_think.push(arg);
+            p_think.push(151668);
+            p_think.extend_from_slice(&make_tc(arg));
+            p_think.push(151645);
+        }
+        p_think.push(151667);
+        let (_, looped_think) =
+            extract_prev_assistant_spans(&p_think, open, close, im_end, tc_open);
+        assert!(
+            !looped_think,
+            "shared <think> prefix with distinct tool arguments must NOT trigger prev_already_looped"
+        );
+
+        // Identical repeated tool calls MUST still trigger `prev_already_looped`.
+        let mut p_dup = vec![1u32, 2, 3];
+        for _ in 0..2 {
+            p_dup.push(151667);
+            p_dup.push(271);
+            p_dup.push(151668);
+            p_dup.extend_from_slice(&make_tc(9001));
+            p_dup.push(151645);
+        }
+        p_dup.push(151667);
+        let (_, looped_dup) =
+            extract_prev_assistant_spans(&p_dup, open, close, im_end, tc_open);
+        assert!(looped_dup, "true repeated tool calls must still trigger prev_already_looped");
+
+        // After recovering with a fresh turn (`A, A, B`), `prev_already_looped`
+        // must clear so turn 4 is not locked out of `<tool_call>`.
+        p_dup.pop(); // remove trailing generation `<think>`
+        p_dup.push(151667);
+        p_dup.push(271);
+        p_dup.push(151668);
+        p_dup.extend_from_slice(&make_tc(9002));
+        p_dup.push(151645);
+        p_dup.push(151667);
+        let (_, looped_recovered) =
+            extract_prev_assistant_spans(&p_dup, open, close, im_end, tc_open);
+        assert!(
+            !looped_recovered,
+            "already-recovered history (A, A, B) must clear prev_already_looped"
+        );
+    }
+
+    #[test]
+    fn seen_tokens_resets_on_think_close_and_mid_block_rollback() {
+        let open = Some(151667u32);
+        let close = Some(151668u32);
+
+        // 1. Direct helper clears all `<think>` counts on `</think>` and tracks
+        //    only post-`</think>` tokens afterward.
+        let mut seen = std::collections::HashMap::new();
+        note_seen_token_with_think_reset(&mut seen, 42, close);
+        note_seen_token_with_think_reset(&mut seen, 99, close);
+        assert_eq!(seen.get(&42), Some(&1));
+        note_seen_token_with_think_reset(&mut seen, 151668, close);
+        assert!(seen.is_empty(), "</think> must clear seen_tokens");
+        note_seen_token_with_think_reset(&mut seen, 42, close);
+        assert_eq!(seen.get(&42), Some(&1));
+        assert_eq!(seen.get(&99), None);
+
+        // 2. Inside a single speculative sampling block crossing `</think>`,
+        //    token 42 (already seen in `<think>`) must NOT suffer presence_penalty
+        //    after `</think>` is accepted.
+        let params = SamplingParams {
+            temperature: 0.65,
+            top_p: 0.95,
+            presence_penalty: 10.0,
+            ..SamplingParams::default()
+        };
+        let mut seen_spec = std::collections::HashMap::new();
+        note_seen_token_with_think_reset(&mut seen_spec, 42, close);
+        let block = [42u32, 151668, 42];
+        let out = [(151668u32, 15.0f32), (42, 12.0), (77, 12.0)];
+        let mut rng = 12345u64;
+        let mut loop_breaks = 0u32;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+        let (k, nc, stop) = verify_sequence_block(
+            &block,
+            &out,
+            0,
+            true,
+            &params,
+            true,
+            &mut seen_spec,
+            &mut rng,
+            open,
+            close,
+            true,
+            1,
+            512,
+            None,
+            &mut loop_breaks,
+            |row, buf| {
+                buf.clear();
+                match row {
+                    0 => buf.push((151668, 20.0)),
+                    // Token 42 has logit 12.0 vs decoy 55 at 8.0. If `seen_tokens`
+                    // had NOT cleared on `</think>`, presence_penalty=10.0 would
+                    // drop token 42 to 2.0 and reject it for decoy 55.
+                    1 => {
+                        buf.push((42, 12.0));
+                        buf.push((55, 8.0));
+                    }
+                    _ => buf.push((77, 20.0)),
+                }
+            },
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert!(!stop);
+        assert_eq!(k, 2);
+        assert_eq!(nc, 3);
+        assert_eq!(emitted, vec![151668, 42, 77]);
+        assert_eq!(seen_spec.get(&42), Some(&1));
+        assert_eq!(seen_spec.get(&77), Some(&1));
+        assert_eq!(seen_spec.get(&151668), None);
+
+        // 3. Mid-block rollback across `</think>` restores pre-`</think>` counts.
+        let mut seen_rb = std::collections::HashMap::new();
+        rebuild_seen_tokens_after_think(&mut seen_rb, &[10, 11, 12], &[13], close);
+        assert_eq!(seen_rb.len(), 4);
+        assert_eq!(seen_rb.get(&10), Some(&1));
+        assert_eq!(seen_rb.get(&13), Some(&1));
+        rebuild_seen_tokens_after_think(&mut seen_rb, &[10, 11], &[151668, 20], close);
+        assert_eq!(seen_rb.len(), 1);
+        assert_eq!(seen_rb.get(&20), Some(&1));
     }
 
     #[test]
