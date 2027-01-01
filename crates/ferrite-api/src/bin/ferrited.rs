@@ -3583,21 +3583,34 @@ fn detect_inter_turn_copy_bans(
     // At token 0 immediately after `</think>` in an active loop, simultaneously ban
     // the opening post-`</think>` token of EVERY turn in the recent cycle (e.g. both
     // `<tool_call>` from turn A/B and repeated prose opener from turn C).
+    // If any looping turn opened with `<tool_call>`, keep `<tool_call>` banned across
+    // the entire post-`</think>` reply so emitting whitespace or a short prose prefix
+    // at token 0 cannot bypass the active-loop guard on token 1+.
     if prev_already_looped
         && !in_think
         && let Some(close_id) = think_close_id
         && let Some(close_pos) = committed.iter().position(|&t| t == close_id)
     {
         let cur_post = &committed[close_pos + 1..];
+        let looped_tool_call = tool_call_open_id.filter(|tc_open| {
+            recent_turns[..active_turns]
+                .iter()
+                .any(|(_, post)| post.iter().take(4).any(|t| t == tc_open))
+        });
         if cur_post.is_empty() {
             for (_, post) in &recent_turns[..active_turns] {
                 if let Some(&first_post) = post.first() {
                     bans.push_unique(first_post);
                 }
             }
+            if let Some(tc_open) = looped_tool_call {
+                bans.push_unique(tc_open);
+            }
             if !bans.is_empty() {
                 return bans;
             }
+        } else if let Some(tc_open) = looped_tool_call {
+            bans.push_unique(tc_open);
         }
     }
 
@@ -13240,9 +13253,65 @@ mod tests {
             p_dup.push(151645);
         }
         p_dup.push(151667);
-        let (_, looped_dup) =
+        let (dup_turns, looped_dup) =
             extract_prev_assistant_spans(&p_dup, open, close, im_end, tc_open);
         assert!(looped_dup, "true repeated tool calls must still trigger prev_already_looped");
+
+        // In an active tool-call loop, `<tool_call>` MUST remain banned not only at
+        // token 0 after `</think>` but also after a whitespace/prose prefix token so
+        // emitting `\n` at token 0 cannot bypass the guard on token 1+.
+        assert!(
+            detect_inter_turn_copy_bans(
+                &[271, 151668],
+                &dup_turns,
+                true,
+                false,
+                close,
+                tc_open,
+                tc_close,
+            )
+            .contains(151657),
+            "token 0 after </think> in active tool-call loop must ban <tool_call>"
+        );
+        assert!(
+            detect_inter_turn_copy_bans(
+                &[271, 151668, 198],
+                &dup_turns,
+                true,
+                false,
+                close,
+                tc_open,
+                tc_close,
+            )
+            .contains(151657),
+            "token 1 after whitespace in active tool-call loop must still ban <tool_call>"
+        );
+        assert!(
+            detect_inter_turn_copy_bans(
+                &[271, 151668, 198, 500, 501],
+                &dup_turns,
+                true,
+                false,
+                close,
+                tc_open,
+                tc_close,
+            )
+            .contains(151657),
+            "token 3 after short prose in active tool-call loop must still ban <tool_call>"
+        );
+        assert!(
+            !detect_inter_turn_copy_bans(
+                &[271, 151668, 198],
+                &dup_turns,
+                false,
+                false,
+                close,
+                tc_open,
+                tc_close,
+            )
+            .contains(151657),
+            "non-looping turn must NOT ban <tool_call>"
+        );
 
         // After recovering with a fresh turn (`A, A, B`), `prev_already_looped`
         // must clear so turn 4 is not locked out of `<tool_call>`.

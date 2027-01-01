@@ -622,10 +622,15 @@ impl StreamHandle {
 mod tests {
     use super::*;
 
-    #[test]
-    fn batch_generator_streams_single_multi_and_empty_batches() {
-        let dir = std::env::temp_dir().join(format!(
-            "ferrite-uds-batch-test-{}-{}",
+    fn short_test_tmp_dir(prefix: &str) -> PathBuf {
+        let base = std::env::temp_dir();
+        let root = if base.as_os_str().len() > 48 {
+            PathBuf::from("/tmp")
+        } else {
+            base
+        };
+        let dir = root.join(format!(
+            "{prefix}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -633,6 +638,12 @@ mod tests {
                 .subsec_nanos()
         ));
         std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn batch_generator_streams_single_multi_and_empty_batches() {
+        let dir = short_test_tmp_dir("ferrite-uds-batch");
         let sock = dir.join("ferrited.sock");
 
         let batch_gen: BatchGeneratorWithParams = Arc::new(|_prompt, _params, sink| {
@@ -668,15 +679,7 @@ mod tests {
     fn disconnect_triggers_cancel_even_with_empty_batches_and_prefill_poll() {
         use std::sync::mpsc;
 
-        let dir = std::env::temp_dir().join(format!(
-            "ferrite-uds-disconnect-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_test_tmp_dir("ferrite-uds-disc");
         let sock = dir.join("ferrited.sock");
 
         let (entered_tx, entered_rx) = mpsc::channel::<()>();
@@ -713,15 +716,7 @@ mod tests {
     fn reply_generator_propagates_finish_status_and_detail() {
         use crate::protocol::{FINISH_BAD_REQUEST, FINISH_ERROR, FINISH_LENGTH};
 
-        let dir = std::env::temp_dir().join(format!(
-            "ferrite-uds-finish-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_test_tmp_dir("ferrite-uds-fin");
         let sock = dir.join("ferrited.sock");
 
         let gen_fn: ReplyGenerator = Arc::new(|prompt, _params, reply| {
@@ -785,15 +780,7 @@ mod tests {
     fn ttt_control_roundtrips_over_uds() {
         use crate::protocol::{TTT_ACTION_ADAPT, TttReply, TttRequest};
 
-        let dir = std::env::temp_dir().join(format!(
-            "ferrite-uds-ttt-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .subsec_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
+        let dir = short_test_tmp_dir("ferrite-uds-ttt");
         let sock = dir.join("ferrited.sock");
 
         let gen_fn: ReplyGenerator = Arc::new(|_prompt, _params, reply| {

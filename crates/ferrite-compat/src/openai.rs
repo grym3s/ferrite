@@ -1179,7 +1179,11 @@ fn parse_xml_param_value(unwrapped: &str, schema: Option<(ToolParamKind, bool)>)
                     Value::String(unwrapped.to_string())
                 }
             }
-            ToolParamKind::Integer | ToolParamKind::Number => serde_json::from_str::<Value>(trimmed)
+            ToolParamKind::Integer => serde_json::from_str::<Value>(trimmed)
+                .ok()
+                .filter(|v| v.is_i64() || v.is_u64())
+                .unwrap_or_else(|| Value::String(unwrapped.to_string())),
+            ToolParamKind::Number => serde_json::from_str::<Value>(trimmed)
                 .ok()
                 .filter(|v| v.is_number())
                 .unwrap_or_else(|| Value::String(unwrapped.to_string())),
@@ -4233,5 +4237,30 @@ mod tests {
 
         ipc.shutdown().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn xml_integer_schema_rejects_float_while_number_accepts_float() {
+        let tools = serde_json::json!([{
+            "type": "function",
+            "function": {
+                "name": "cfg",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "bad_count": {"type": "integer"},
+                        "ratio": {"type": "number"}
+                    }
+                }
+            }
+        }]);
+        let schemas = extract_tool_param_schemas(tools.as_array().map(|a| a.as_slice()));
+        let block = "<function=cfg>\n<parameter=count>\n42\n</parameter>\n<parameter=bad_count>\n3.5\n</parameter>\n<parameter=ratio>\n3.5\n</parameter>\n</function>";
+        let tc = parse_tool_call_block_with_schemas(block, Some(&schemas)).unwrap();
+        let args: Value = serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(args["count"], serde_json::json!(42));
+        assert_eq!(args["bad_count"], serde_json::json!("3.5"));
+        assert_eq!(args["ratio"], serde_json::json!(3.5));
     }
 }
