@@ -3839,12 +3839,18 @@ fn verify_sequence_block_with_inter_turn<'a>(
     // only consumes `inter_turn_breaks` / rolls back speculative tokens) when a
     // token actually emitted by the model is in the ban set. That preserves full
     // speculative speed on benign prose and prevents an active `<tool_call>` ban
-    // from exhausting its 8-break budget on normal prose tokens before catching a
-    // delayed `<tool_call>` at token 1..N.
+    // from exhausting its break budget on normal prose tokens or surrendering
+    // after 8 forced retries.
+    let active_tc_loop = prev_already_looped
+        && tool_call_open_id.is_some_and(|tc_open| {
+            recent_turns[..recent_turns.len().min(3)]
+                .iter()
+                .any(|(_, post)| post.iter().take(4).any(|&t| t == tc_open))
+        });
     if !force_stop
         && repeat_cycle.is_none()
         && !recent_turns.is_empty()
-        && *inter_turn_breaks < 8
+        && (*inter_turn_breaks < 8 || active_tc_loop)
         && !step_emitted.is_empty()
         && (!inter_turn_bans.is_empty()
             || prev_already_looped
@@ -3876,7 +3882,9 @@ fn verify_sequence_block_with_inter_turn<'a>(
                     tool_call_close_id,
                 )
             };
-            if !cur_bans.is_empty() && cur_bans.contains(step_emitted[i]) {
+            let allow_break = *inter_turn_breaks < 8
+                || (active_tc_loop && !sim_in_think && Some(step_emitted[i]) == tool_call_open_id);
+            if allow_break && !cur_bans.is_empty() && cur_bans.contains(step_emitted[i]) {
                 if track_seen {
                     rebuild_seen_tokens_after_think(
                         seen_tokens,
