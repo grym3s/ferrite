@@ -3487,12 +3487,13 @@ fn extract_prev_assistant_spans(
         let exact_same = sa.len() >= 4 && sa == sb;
         let post_same = pa.len() >= 8 && pb.len() >= 8 && pa == pb;
         // Compare `<think>` prefixes strictly inside `<think>` (never crossing
-        // `</think>` into `<tool_call>`), and never match turns whose tool calls
-        // differ (`pa != pb`).
-        let think_prefix_same = !(tc_a && tc_b && pa != pb)
-            && ta.len() >= 16
-            && tb.len() >= 16
-            && ta[..16] == tb[..16];
+        // `</think>` into `<tool_call>`), never match turns with different
+        // tool/prose payloads when either turn is a tool call, and require 32
+        // shared tokens so normal ~12-word state recaps do not falsely trigger.
+        let think_prefix_same = !((tc_a || tc_b) && pa != pb)
+            && ta.len() >= 32
+            && tb.len() >= 32
+            && ta[..32] == tb[..32];
         // Trailing boilerplate matching applies only to non-tool prose replies;
         // distinct sequential tool calls routinely share >=20 trailing XML/path
         // tokens (`</parameter>\n</function>\n</tool_call>`).
@@ -3614,7 +3615,7 @@ fn detect_inter_turn_copy_bans(
         let think_min = if prev_already_looped {
             3usize.min(think_end.max(1))
         } else {
-            12
+            48
         };
         if in_think && n >= think_min && n < span.len() && committed == &span[..n] {
             bans.push_unique(span[n]);
@@ -3647,7 +3648,8 @@ fn detect_inter_turn_copy_bans(
                 }
             }
         }
-        if n >= 28 && n < span.len() && committed == &span[..n] && !is_tool_tag(span[n]) {
+        let full_min = if prev_already_looped { 28 } else { 48 };
+        if n >= full_min && n < span.len() && committed == &span[..n] && !is_tool_tag(span[n]) {
             bans.push_unique(span[n]);
         }
     }
@@ -13190,11 +13192,42 @@ mod tests {
             p_think.push(151645);
         }
         p_think.push(151667);
-        let (_, looped_think) =
+        let (turns_think, looped_think) =
             extract_prev_assistant_spans(&p_think, open, close, im_end, tc_open);
         assert!(
             !looped_think,
             "shared <think> prefix with distinct tool arguments must NOT trigger prev_already_looped"
+        );
+        // When NOT looping, a 12..18-token shared `<think>` recap (e.g.
+        // "I have all four values (29, 31, ...") must NOT ban token #12 mid-thought!
+        assert!(
+            detect_inter_turn_copy_bans(
+                &shared_think[..12],
+                &turns_think,
+                false,
+                true,
+                close,
+                tc_open,
+                tc_close,
+            )
+            .is_empty(),
+            "non-looping 12-token <think> recap must NOT ban next reasoning token"
+        );
+        // A true 48-token verbatim `<think>` copy when not yet looped still breaks at token 48.
+        let long_think: Vec<u32> = (400..460).collect();
+        let long_turns = vec![(long_think.clone(), vec![800, 801])];
+        assert_eq!(
+            detect_inter_turn_copy_bans(
+                &long_think[..48],
+                &long_turns,
+                false,
+                true,
+                close,
+                tc_open,
+                tc_close,
+            )
+            .as_slice(),
+            &[448]
         );
 
         // Identical repeated tool calls MUST still trigger `prev_already_looped`.
