@@ -3813,51 +3813,6 @@ fn verify_sequence_block_with_inter_turn<'a>(
     dist_buf: &mut Vec<(u32, f32)>,
     step_emitted: &mut Vec<u32>,
 ) -> (usize, usize, bool) {
-    if repeat_cycle.is_none()
-        && !inter_turn_bans.is_empty()
-        && *inter_turn_breaks < 8
-    {
-        step_emitted.clear();
-        *inter_turn_breaks = inter_turn_breaks.saturating_add(1);
-        *loop_breaks = loop_breaks.saturating_add(1);
-        if in_think
-            && *inter_turn_breaks >= 4
-            && let Some(close_id) = think_close_id
-        {
-            step_emitted.push(close_id);
-            if track_seen {
-                note_seen_token_with_think_reset(seen_tokens, close_id, think_close_id);
-            }
-            let n_commit = 1usize.min(budget);
-            step_emitted.truncate(n_commit);
-            return (0, n_commit, false);
-        }
-        fill_topk(row_base, cands_buf);
-        cands_buf.retain(|&(id, _)| !inter_turn_bans.contains(id));
-        let alt = if use_sampling {
-            sample_from_topk_with_buf(
-                cands_buf,
-                params,
-                seen_tokens,
-                None,
-                rng_state,
-                out[row_base].0,
-                dist_buf,
-            )
-        } else {
-            cands_buf
-                .iter()
-                .max_by(|a, b| a.1.total_cmp(&b.1))
-                .map_or(out[row_base].0, |&(id, _)| id)
-        };
-        step_emitted.push(alt);
-        if track_seen {
-            note_seen_token_with_think_reset(seen_tokens, alt, think_close_id);
-        }
-        let n_commit = 1usize.min(budget);
-        step_emitted.truncate(n_commit);
-        return (0, n_commit, false);
-    }
     let (k_acc, n_commit, force_stop) = verify_sequence_block(
         block,
         out,
@@ -3880,15 +3835,19 @@ fn verify_sequence_block_with_inter_turn<'a>(
         dist_buf,
         step_emitted,
     );
-    // Mid-block inter-turn guard: prevent a multi-token speculative accept from
-    // jumping past a short `<think>` verbatim copy (e.g. Period-3 7-token `<think>`)
-    // or crossing `</think>` directly into a banned `<tool_call>` inside one block.
+    // Unified inter-turn guard across `i = 0..step_emitted.len()`: only fires (and
+    // only consumes `inter_turn_breaks` / rolls back speculative tokens) when a
+    // token actually emitted by the model is in the ban set. That preserves full
+    // speculative speed on benign prose and prevents an active `<tool_call>` ban
+    // from exhausting its 8-break budget on normal prose tokens before catching a
+    // delayed `<tool_call>` at token 1..N.
     if !force_stop
         && repeat_cycle.is_none()
         && !recent_turns.is_empty()
         && *inter_turn_breaks < 8
-        && step_emitted.len() > 1
-        && (prev_already_looped
+        && !step_emitted.is_empty()
+        && (!inter_turn_bans.is_empty()
+            || prev_already_looped
             || committed
                 .first()
                 .is_some_and(|t| recent_turns[0].0.first() == Some(t)))
@@ -3896,24 +3855,28 @@ fn verify_sequence_block_with_inter_turn<'a>(
         let mut sim_committed = Vec::with_capacity(committed.len() + step_emitted.len());
         sim_committed.extend_from_slice(committed);
         let mut sim_in_think = in_think;
-        for i in 1..step_emitted.len() {
-            let prev_tok = step_emitted[i - 1];
-            sim_committed.push(prev_tok);
-            if Some(prev_tok) == think_open_id {
-                sim_in_think = true;
-            } else if Some(prev_tok) == think_close_id {
-                sim_in_think = false;
-            }
-            let mid_bans = detect_inter_turn_copy_bans(
-                &sim_committed,
-                recent_turns,
-                prev_already_looped,
-                sim_in_think,
-                think_close_id,
-                tool_call_open_id,
-                tool_call_close_id,
-            );
-            if !mid_bans.is_empty() && mid_bans.contains(step_emitted[i]) {
+        for i in 0..step_emitted.len() {
+            let cur_bans = if i == 0 {
+                inter_turn_bans
+            } else {
+                let prev_tok = step_emitted[i - 1];
+                sim_committed.push(prev_tok);
+                if Some(prev_tok) == think_open_id {
+                    sim_in_think = true;
+                } else if Some(prev_tok) == think_close_id {
+                    sim_in_think = false;
+                }
+                detect_inter_turn_copy_bans(
+                    &sim_committed,
+                    recent_turns,
+                    prev_already_looped,
+                    sim_in_think,
+                    think_close_id,
+                    tool_call_open_id,
+                    tool_call_close_id,
+                )
+            };
+            if !cur_bans.is_empty() && cur_bans.contains(step_emitted[i]) {
                 if track_seen {
                     rebuild_seen_tokens_after_think(
                         seen_tokens,
@@ -3931,7 +3894,7 @@ fn verify_sequence_block_with_inter_turn<'a>(
                     close_id
                 } else {
                     fill_topk(row_base + i, cands_buf);
-                    cands_buf.retain(|&(id, _)| !mid_bans.contains(id));
+                    cands_buf.retain(|&(id, _)| !cur_bans.contains(id));
                     if use_sampling {
                         sample_from_topk_with_buf(
                             cands_buf,
@@ -13312,6 +13275,100 @@ mod tests {
             .contains(151657),
             "non-looping turn must NOT ban <tool_call>"
         );
+
+        // Emitting benign prose tokens while `<tool_call>` is banned must NOT consume
+        // `inter_turn_breaks`, and a delayed `<tool_call>` after 10 prose tokens MUST
+        // still be caught and replaced!
+        let mut seen = std::collections::HashMap::new();
+        let mut rng = 42u64;
+        let mut loop_breaks = 0u32;
+        let mut it_breaks = 0u32;
+        let mut cands_buf = Vec::new();
+        let mut dist_buf = Vec::new();
+        let mut emitted = Vec::new();
+        let params = SamplingParams::default();
+        let committed_prose: Vec<u32> = vec![271, 151668, 501, 502, 503, 504, 505, 506, 507, 508, 509, 510];
+        let bans_prose = detect_inter_turn_copy_bans(
+            &committed_prose,
+            &dup_turns,
+            true,
+            false,
+            close,
+            tc_open,
+            tc_close,
+        );
+        assert!(bans_prose.contains(151657));
+        // Benign block `[511, 512, 513]` -> 0 inter_turn_breaks consumed!
+        let (_k0, n0, _s0) = verify_sequence_block_with_inter_turn(
+            &[510, 511, 512],
+            &[(511, 10.0), (512, 10.0), (513, 10.0)],
+            0,
+            false,
+            &params,
+            false,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            tc_open,
+            tc_close,
+            false,
+            0,
+            32,
+            None,
+            &committed_prose,
+            &dup_turns,
+            true,
+            bans_prose,
+            &mut loop_breaks,
+            &mut it_breaks,
+            |_row, _buf| {},
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert_eq!(n0, 3);
+        assert_eq!(emitted, vec![511, 512, 513]);
+        assert_eq!(it_breaks, 0, "benign prose tokens must NOT burn inter_turn_breaks");
+
+        // Delayed `<tool_call>` at token 1 inside the next block MUST be caught and replaced!
+        let (_k1, n1, _s1) = verify_sequence_block_with_inter_turn(
+            &[513, 514, 151657],
+            &[(514, 10.0), (151657, 10.0), (600, 10.0)],
+            0,
+            false,
+            &params,
+            false,
+            &mut seen,
+            &mut rng,
+            open,
+            close,
+            tc_open,
+            tc_close,
+            false,
+            0,
+            32,
+            None,
+            &committed_prose,
+            &dup_turns,
+            true,
+            bans_prose,
+            &mut loop_breaks,
+            &mut it_breaks,
+            |_row, buf| {
+                buf.clear();
+                buf.push((151657, 10.0));
+                buf.push((999, 8.0));
+            },
+            |_| None,
+            &mut cands_buf,
+            &mut dist_buf,
+            &mut emitted,
+        );
+        assert_eq!(n1, 2);
+        assert_eq!(emitted, vec![514, 999]);
+        assert_eq!(it_breaks, 1);
 
         // After recovering with a fresh turn (`A, A, B`), `prev_already_looped`
         // must clear so turn 4 is not locked out of `<tool_call>`.
