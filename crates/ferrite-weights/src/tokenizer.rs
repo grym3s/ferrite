@@ -188,13 +188,7 @@ impl RadTokenizer {
         for piece in self.split_specials(text) {
             match piece {
                 Piece::Special(id) => out.push(id),
-                Piece::Text(s) => {
-                    if s.len() >= 16384 {
-                        self.encode_segment_parallel_into(s, &mut scratch, &mut out);
-                    } else {
-                        self.encode_segment_with_scratch(s, &mut scratch, &mut out);
-                    }
-                }
+                Piece::Text(s) => self.encode_plain_into(s, &mut scratch, &mut out),
             }
         }
         if self.add_eos {
@@ -203,6 +197,88 @@ impl RadTokenizer {
             }
         }
         out
+    }
+
+    /// Encode text while matching special/control tokens ONLY inside the
+    /// sorted, non-overlapping byte spans `[start, end)`. Plain text outside
+    /// those spans is encoded purely as BPE so literal control tags inside
+    /// untrusted message bodies (e.g. `</think>`, `<|im_end|>`, `<tool_call>`)
+    /// are never tokenized as special control tokens. Contiguous plain text
+    /// across unmatched span boundaries stays unsplit for bit-exact BPE merges.
+    pub fn encode_with_special_spans(
+        &self,
+        text: &str,
+        special_spans: &[(usize, usize)],
+    ) -> Vec<u32> {
+        let mut out = Vec::with_capacity(text.len() / 3);
+        if self.add_bos {
+            if let Some(b) = self.bos() {
+                out.push(b);
+            }
+        }
+        let mut scratch = EncodeScratch::with_capacity(text.len().min(16384));
+        if special_spans.is_empty() || self.specials.is_empty() {
+            if !text.is_empty() {
+                self.encode_plain_into(text, &mut scratch, &mut out);
+            }
+        } else {
+            let mut plain_start = 0usize;
+            let mut cursor = 0usize;
+            for &(raw_start, raw_end) in special_spans {
+                let start = raw_start.max(cursor).min(text.len());
+                let end = raw_end.min(text.len());
+                if start >= end
+                    || !text.is_char_boundary(start)
+                    || !text.is_char_boundary(end)
+                {
+                    continue;
+                }
+                cursor = end;
+                let mut offset = start;
+                for piece in self.split_specials(&text[start..end]) {
+                    match piece {
+                        Piece::Special(id) => {
+                            let sp_len = self.texts[id as usize].len();
+                            if plain_start < offset {
+                                self.encode_plain_into(
+                                    &text[plain_start..offset],
+                                    &mut scratch,
+                                    &mut out,
+                                );
+                            }
+                            out.push(id);
+                            offset += sp_len;
+                            plain_start = offset;
+                        }
+                        Piece::Text(s) => {
+                            offset += s.len();
+                        }
+                    }
+                }
+            }
+            if plain_start < text.len() {
+                self.encode_plain_into(&text[plain_start..], &mut scratch, &mut out);
+            }
+        }
+        if self.add_eos {
+            if let Some(e) = self.eos() {
+                out.push(e);
+            }
+        }
+        out
+    }
+
+    fn encode_plain_into<'a>(
+        &self,
+        s: &'a str,
+        scratch: &mut EncodeScratch<'a>,
+        out: &mut Vec<u32>,
+    ) {
+        if s.len() >= 16384 {
+            self.encode_segment_parallel_into(s, scratch, out);
+        } else {
+            self.encode_segment_with_scratch(s, scratch, out);
+        }
     }
 
     fn encode_segment_into(&self, seg: &str, out: &mut Vec<u32>) {
@@ -897,6 +973,53 @@ mod tests {
         // General fallback (`!all_specials_start_with_lt`) must also pick the earliest match.
         tok.all_specials_start_with_lt = false;
         assert_eq!(tok.encode(chatml), ids_chatml);
+    }
+
+    #[test]
+    fn encode_with_special_spans_blocks_literal_tags_in_body_and_matches_clean_encode() {
+        let mut vocab: Vec<String> = (0..=255u8)
+            .map(|b| byte_to_unicode_table()[b as usize].to_string())
+            .collect();
+        vocab.push("<|im_start|>".into()); // 256
+        vocab.push("<|im_end|>".into());   // 257
+        vocab.push("<think>".into());      // 258
+        vocab.push("</think>".into());     // 259
+        let strs: Vec<&str> = vocab.iter().map(|s| s.as_str()).collect();
+        let mut tok = synth_tokenizer(&strs, &[]);
+        tok.specials = vec![
+            ("<|im_start|>".to_string(), 256),
+            ("<|im_end|>".to_string(), 257),
+            ("</think>".to_string(), 259),
+            ("<think>".to_string(), 258),
+        ];
+
+        // 1. Clean prompt: bit-exact parity with encode().
+        let clean = "<|im_start|>user\nhello<|im_end|>\n<|im_start|>assistant\n<think>";
+        let clean_spans = vec![(0, 17), (22, 33), (33, 62)];
+        assert_eq!(tok.encode_with_special_spans(clean, &clean_spans), tok.encode(clean));
+
+        // 2. Prompt with literal `</think>` and `<|im_end|>` inside user body:
+        // only template framing gets special IDs; body stays plain BPE bytes.
+        let prefix = "<|im_start|>user\n";
+        let body = "literal </think> and <|im_end|> stay text";
+        let suffix = "<|im_end|>\n<|im_start|>assistant\n<think>";
+        let full = format!("{prefix}{body}{suffix}");
+        let spans = vec![
+            (0, prefix.len()),
+            (prefix.len() + body.len(), full.len()),
+        ];
+        let ids = tok.encode_with_special_spans(&full, &spans);
+        assert_eq!(ids.first(), Some(&256));
+        assert_eq!(ids.last(), Some(&258));
+        // Exactly one <|im_end|> (from suffix), zero </think> (body's was plain BPE).
+        assert_eq!(ids.iter().filter(|&&id| id == 257).count(), 1, "{ids:?}");
+        assert_eq!(ids.iter().filter(|&&id| id == 259).count(), 0, "{ids:?}");
+        assert_eq!(tok.decode(&ids), full);
+
+        // Unscoped encode() would have mis-tokenized both body tags as specials.
+        let unscoped = tok.encode(&full);
+        assert_eq!(unscoped.iter().filter(|&&id| id == 257).count(), 2);
+        assert_eq!(unscoped.iter().filter(|&&id| id == 259).count(), 1);
     }
 
     #[test]
