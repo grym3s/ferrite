@@ -1711,3 +1711,79 @@ fn finish_info_maps_bad_request_error_and_length_for_streaming_and_non_streaming
     compat.shutdown();
     server.shutdown().unwrap();
 }
+
+#[test]
+fn rad_token_driven_think_keeps_literal_bpe_close_tag_inside_reasoning() {
+    let Some(tok) = live_tokenizer() else { return };
+    let think_close_id = (0..tok.vocab_size() as u32)
+        .find(|&i| tok.token_text(i) == Some("</think>"))
+        .expect("</think> special id");
+    let im_end_id = (0..tok.vocab_size() as u32)
+        .find(|&i| tok.token_text(i) == Some("<|im_end|>"))
+        .expect("<|im_end|> special id");
+
+    // Scripted tokens: ordinary BPE text quoting `</think>` INSIDE thought, followed by
+    // the real special token `think_close_id`, followed by post-think content containing
+    // literal `</think>` again, then `<|im_end|>`.
+    let mut scripted: Vec<u32> = Vec::new();
+    scripted.extend(tok.encode_with_special_spans("User quoted </think> literally.", &[]));
+    scripted.push(think_close_id);
+    scripted.extend(tok.encode_with_special_spans("def has_close(s): return '</think>' in s", &[]));
+    scripted.push(im_end_id);
+
+    let sock = TempSock::new("rad_tok_think");
+    let scripted_arc = std::sync::Arc::new(scripted);
+    let generator: ferrite_api::uds::Generator = std::sync::Arc::new(move |_prompt, sink| {
+        for &t in scripted_arc.iter() {
+            if !sink(t) {
+                break;
+            }
+        }
+    });
+    let server = FerriteIpcServer::with_generator(&sock.0, generator).unwrap();
+    let compat =
+        CompatServer::bind_with_tokenizer("127.0.0.1:0", &sock.0, "qwen4", Some(tok)).unwrap();
+    let addr = compat.local_addr();
+
+    // 1. Non-streaming: literal `</think>` inside thought stays in reasoning_content;
+    //    content starts cleanly after real special token `think_close_id`.
+    let resp = http_post(
+        addr,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"The token </think> is literal."}],"stream":false}"#,
+    );
+    assert!(resp.starts_with("HTTP/1.1 200 OK"), "{resp}");
+    let body: serde_json::Value = serde_json::from_str(body_of(&resp)).unwrap();
+    assert_eq!(body["choices"][0]["message"]["reasoning_content"], "User quoted </think> literally.");
+    assert_eq!(body["choices"][0]["message"]["content"], "def has_close(s): return '</think>' in s");
+
+    // 2. Streaming SSE: identical split between delta.reasoning_content and delta.content.
+    let sresp = http_post(
+        addr,
+        "/v1/chat/completions",
+        r#"{"messages":[{"role":"user","content":"The token </think> is literal."}],"stream":true}"#,
+    );
+    assert!(sresp.starts_with("HTTP/1.1 200 OK"), "{sresp}");
+    let mut r_acc = String::new();
+    let mut c_acc = String::new();
+    for line in body_of(&sresp).lines() {
+        if let Some(data) = line.strip_prefix("data: ") {
+            if data == "[DONE]" {
+                continue;
+            }
+            let ev: serde_json::Value = serde_json::from_str(data).unwrap();
+            let delta = &ev["choices"][0]["delta"];
+            if let Some(r) = delta.get("reasoning_content").and_then(|v| v.as_str()) {
+                r_acc.push_str(r);
+            }
+            if let Some(c) = delta.get("content").and_then(|v| v.as_str()) {
+                c_acc.push_str(c);
+            }
+        }
+    }
+    assert_eq!(r_acc, "User quoted </think> literally.");
+    assert_eq!(c_acc, "def has_close(s): return '</think>' in s");
+
+    compat.shutdown();
+    server.shutdown().unwrap();
+}

@@ -101,14 +101,34 @@ pub enum CompatTokenizer {
     Rad {
         tok: Arc<RadTokenizer>,
         stop_ids: Vec<u32>,
+        think_open_id: Option<u32>,
+        think_close_id: Option<u32>,
     },
 }
 
 impl CompatTokenizer {
-    /// Construct a `Rad` tokenizer mode, caching `rad_stop_ids` once at startup.
+    /// Construct a `Rad` tokenizer mode, caching `rad_stop_ids` and `<think>`/`</think>`
+    /// control token IDs once at startup.
     pub fn rad(tok: Arc<RadTokenizer>) -> Self {
         let stop_ids = rad_stop_ids(&tok);
-        Self::Rad { tok, stop_ids }
+        let think_open_id =
+            (0..tok.vocab_size() as u32).find(|&i| tok.token_text(i) == Some("<think>"));
+        let think_close_id =
+            (0..tok.vocab_size() as u32).find(|&i| tok.token_text(i) == Some("</think>"));
+        Self::Rad {
+            tok,
+            stop_ids,
+            think_open_id,
+            think_close_id,
+        }
+    }
+
+    /// Cached `(<think>, </think>)` control token IDs in Rad mode (`(None, None)` in byte-fallback).
+    pub fn think_ids(&self) -> (Option<u32>, Option<u32>) {
+        match self {
+            Self::Rad { think_open_id, think_close_id, .. } => (*think_open_id, *think_close_id),
+            Self::ByteFallback => (None, None),
+        }
     }
 
     /// Cached stop token ids (`&[]` in byte-fallback mode) in O(1).
@@ -1353,6 +1373,44 @@ pub fn split_assistant_output_with_prefill(
     split_assistant_output_with_prefill_and_schemas(text, call_prefix, prefilled_think, None)
 }
 
+/// Parse `<tool_call>...</tool_call>` blocks out of already-separated post-think
+/// assistant content without re-scanning for `<think>` / `</think>`.
+fn split_content_and_tool_calls(
+    rest: &str,
+    call_prefix: &str,
+    schemas: Option<&ToolParamSchemas>,
+) -> (String, Vec<Value>) {
+    let mut content = String::new();
+    let mut tool_calls = Vec::new();
+    let mut cursor = 0;
+    while let Some(rel) = rest[cursor..].find("<tool_call>") {
+        let open = cursor + rel;
+        content.push_str(&rest[cursor..open]);
+        match rest[open + "<tool_call>".len()..].find("</tool_call>") {
+            Some(close) => {
+                let block = &rest[open + "<tool_call>".len()..open + "<tool_call>".len() + close];
+                if let Some(mut call) = parse_tool_call_block_with_schemas(block, schemas) {
+                    if let Value::Object(map) = &mut call {
+                        map.insert("id".into(), json!(format!("{call_prefix}{}", tool_calls.len())));
+                    }
+                    tool_calls.push(call);
+                } else {
+                    let close_end = open + "<tool_call>".len() + close + "</tool_call>".len();
+                    content.push_str(&rest[open..close_end]);
+                }
+                cursor = open + "<tool_call>".len() + close + "</tool_call>".len();
+            }
+            None => {
+                // Unclosed tool_call at stream end: keep it as content.
+                content.push_str(&rest[open..]);
+                cursor = rest.len();
+            }
+        }
+    }
+    content.push_str(&rest[cursor..]);
+    (content, tool_calls)
+}
+
 /// Schema-aware variant of [`split_assistant_output_with_prefill`].
 pub fn split_assistant_output_with_prefill_and_schemas(
     text: &str,
@@ -1380,34 +1438,9 @@ pub fn split_assistant_output_with_prefill_and_schemas(
             }
         }
     }
-    let mut content = String::new();
-    let mut cursor = 0;
-    while let Some(rel) = rest[cursor..].find("<tool_call>") {
-        let open = cursor + rel;
-        content.push_str(&rest[cursor..open]);
-        match rest[open + "<tool_call>".len()..].find("</tool_call>") {
-            Some(close) => {
-                let block = &rest[open + "<tool_call>".len()..open + "<tool_call>".len() + close];
-                if let Some(mut call) = parse_tool_call_block_with_schemas(block, schemas) {
-                    if let Value::Object(map) = &mut call {
-                        map.insert("id".into(), json!(format!("{call_prefix}{}", out.tool_calls.len())));
-                    }
-                    out.tool_calls.push(call);
-                } else {
-                    let close_end = open + "<tool_call>".len() + close + "</tool_call>".len();
-                    content.push_str(&rest[open..close_end]);
-                }
-                cursor = open + "<tool_call>".len() + close + "</tool_call>".len();
-            }
-            None => {
-                // Unclosed tool_call at stream end: keep it as content.
-                content.push_str(&rest[open..]);
-                cursor = rest.len();
-            }
-        }
-    }
-    content.push_str(&rest[cursor..]);
+    let (content, tool_calls) = split_content_and_tool_calls(rest, call_prefix, schemas);
     out.content = content;
+    out.tool_calls = tool_calls;
     out
 }
 
@@ -1512,6 +1545,20 @@ impl ResponseSplitter {
             calls_emitted: 0,
             call_prefix: prefix.into(),
             strip_leading_think: in_think,
+            tool_schemas: None,
+        }
+    }
+
+    /// Construct a streaming splitter already past the reasoning phase
+    /// (used when `<think>` / `</think>` transitions are driven by exact
+    /// control token IDs rather than string scanning).
+    pub fn in_content(prefix: impl Into<String>) -> Self {
+        Self {
+            state: SplitState::Content,
+            pending: String::new(),
+            calls_emitted: 0,
+            call_prefix: prefix.into(),
+            strip_leading_think: false,
             tool_schemas: None,
         }
     }
@@ -1664,6 +1711,7 @@ struct StopSplitter<'a> {
     always_stops: &'a [String],
     user_stops: &'a [String],
     track_think: bool,
+    token_driven_think: bool,
     at_start: bool,
     in_think: bool,
     hit: bool,
@@ -1716,6 +1764,7 @@ impl<'a> StopSplitter<'a> {
             always_stops: stop_seqs,
             user_stops: &[],
             track_think: false,
+            token_driven_think: false,
             at_start: false,
             in_think: false,
             hit: false,
@@ -1732,10 +1781,32 @@ impl<'a> StopSplitter<'a> {
             always_stops,
             user_stops,
             track_think: true,
+            token_driven_think: false,
             at_start: !prefilled_think,
             in_think: prefilled_think,
             hit: false,
         }
+    }
+
+    fn new_chat_token_think(always_stops: &'a [String], user_stops: &'a [String]) -> Self {
+        Self {
+            buf: String::new(),
+            always_stops,
+            user_stops,
+            track_think: true,
+            token_driven_think: true,
+            at_start: false,
+            in_think: true,
+            hit: false,
+        }
+    }
+
+    /// Close token-driven think phase: flush held suffix into reasoning without
+    /// terminating the stream, then enable `user_stops` for post-think content.
+    fn exit_think_phase(&mut self) -> String {
+        self.in_think = false;
+        self.at_start = false;
+        std::mem::take(&mut self.buf)
     }
 
     fn push_text(&mut self, piece: &str) -> String {
@@ -1776,7 +1847,11 @@ impl<'a> StopSplitter<'a> {
             }
             let always_pos = find_stop_seq(&self.buf, self.always_stops);
             if self.track_think && self.in_think {
-                let close_pos = self.buf.find("</think>");
+                let close_pos = if self.token_driven_think {
+                    None
+                } else {
+                    self.buf.find("</think>")
+                };
                 match (close_pos, always_pos) {
                     (Some(c), Some(a)) if c < a => {
                         let end = c + "</think>".len();
@@ -1799,8 +1874,12 @@ impl<'a> StopSplitter<'a> {
                         return;
                     }
                     (None, None) => {
-                        let hold = hold_len_for(&self.buf, self.always_stops)
-                            .max(held_suffix_len(&self.buf, "</think>"));
+                        let hold = if self.token_driven_think {
+                            hold_len_for(&self.buf, self.always_stops)
+                        } else {
+                            hold_len_for(&self.buf, self.always_stops)
+                                .max(held_suffix_len(&self.buf, "</think>"))
+                        };
                         let cut = self.buf.len() - hold;
                         if cut > 0 {
                             out.push_str(&self.buf[..cut]);
@@ -1875,8 +1954,11 @@ impl<'a> DeltaDecoder<'a> {
         user_stops: &'a [String],
         track_think: bool,
         prefilled_think: bool,
+        token_driven_think: bool,
     ) -> Self {
-        let stop = if track_think {
+        let stop = if track_think && prefilled_think && token_driven_think {
+            StopSplitter::new_chat_token_think(always_stops, user_stops)
+        } else if track_think {
             StopSplitter::new_chat(always_stops, user_stops, prefilled_think)
         } else {
             StopSplitter {
@@ -1884,6 +1966,7 @@ impl<'a> DeltaDecoder<'a> {
                 always_stops,
                 user_stops,
                 track_think: false,
+                token_driven_think: false,
                 at_start: false,
                 in_think: false,
                 hit: false,
@@ -1896,6 +1979,24 @@ impl<'a> DeltaDecoder<'a> {
             piece_buf: String::with_capacity(64),
             stop,
         }
+    }
+
+    fn exit_think_phase(&mut self) -> String {
+        let tail = if self.flushed_bytes < self.byte_buf.len() {
+            let s = String::from_utf8_lossy(&self.byte_buf[self.flushed_bytes..]).into_owned();
+            self.byte_buf.clear();
+            self.flushed_bytes = 0;
+            s
+        } else {
+            String::new()
+        };
+        let mut out = if tail.is_empty() {
+            String::new()
+        } else {
+            self.stop.push_text(&tail)
+        };
+        out.push_str(&self.stop.exit_think_phase());
+        out
     }
 
     /// Feed one generated token id; returns the text safe to emit now.
@@ -2002,6 +2103,7 @@ impl<'a> ByteDecoder<'a> {
                 always_stops,
                 user_stops,
                 track_think: false,
+                token_driven_think: false,
                 at_start: false,
                 in_think: false,
                 hit: false,
@@ -2048,6 +2150,9 @@ impl Default for WaitConfig {
 /// Collected generation result before HTTP framing.
 struct GenResult {
     text: String,
+    /// Present when `<think>`/`</think>` splitting was driven by exact control
+    /// token IDs (prevents literal BPE `</think>` inside thoughts from splitting).
+    reasoning_text: Option<String>,
     finish: &'static str,
     completion_tokens: usize,
     ttft_ms: f64,
@@ -2148,6 +2253,20 @@ impl<'a> StreamWriter<'a> {
             self.last_keepalive = Some(Instant::now());
         }
         Ok(())
+    }
+
+    fn emit_reasoning_piece(&mut self, piece: &str) -> io::Result<()> {
+        if !self.wants_stream || piece.is_empty() {
+            return Ok(());
+        }
+        self.write_sse_headers()?;
+        write_sse_text_field(
+            self.sock,
+            &mut self.sse_buf,
+            "reasoning_content",
+            piece,
+            &self.sse_tail,
+        )
     }
 
     fn emit_piece(&mut self, piece: &str) -> io::Result<()> {
@@ -2324,6 +2443,7 @@ fn run_generation<D: PushFlush>(
     writer: &mut StreamWriter<'_>,
     dec: &mut D,
     stop_ids: &[u32],
+    token_think: Option<(Option<u32>, u32)>,
     max_tokens: usize,
     submit_t0: Instant,
     constraint: Option<&crate::constraint::TokenMask>,
@@ -2331,6 +2451,9 @@ fn run_generation<D: PushFlush>(
     wait_cfg: WaitConfig,
 ) -> GenOutcome {
     let mut text = String::new();
+    let mut reasoning_buf = String::new();
+    let mut in_think_tok = token_think.is_some();
+    let mut any_think_emitted = false;
     let mut piece = String::with_capacity(64);
     let mut constrained_prefix = constraint.map(|_| Vec::new());
     let mut generated = 0usize;
@@ -2406,13 +2529,43 @@ fn run_generation<D: PushFlush>(
             prefix.push(t);
         }
         generated += 1;
-        piece.clear();
-        dec.push_into(t, &mut piece);
-        if !piece.is_empty() {
-            text.push_str(&piece);
-            if writer.emit_piece(&piece).is_err() {
-                let _ = client.cancel(stream.seq());
-                return GenOutcome::ClientDisconnected;
+        if let Some((think_open_id, think_close_id)) = token_think
+            && in_think_tok
+        {
+            if think_open_id == Some(t) && !any_think_emitted && generated == 1 {
+                continue;
+            }
+            if t == think_close_id {
+                let tail = dec.exit_think_phase();
+                if !tail.is_empty() {
+                    reasoning_buf.push_str(&tail);
+                    if writer.emit_reasoning_piece(&tail).is_err() {
+                        let _ = client.cancel(stream.seq());
+                        return GenOutcome::ClientDisconnected;
+                    }
+                }
+                in_think_tok = false;
+                continue;
+            }
+            any_think_emitted = true;
+            piece.clear();
+            dec.push_into(t, &mut piece);
+            if !piece.is_empty() {
+                reasoning_buf.push_str(&piece);
+                if writer.emit_reasoning_piece(&piece).is_err() {
+                    let _ = client.cancel(stream.seq());
+                    return GenOutcome::ClientDisconnected;
+                }
+            }
+        } else {
+            piece.clear();
+            dec.push_into(t, &mut piece);
+            if !piece.is_empty() {
+                text.push_str(&piece);
+                if writer.emit_piece(&piece).is_err() {
+                    let _ = client.cancel(stream.seq());
+                    return GenOutcome::ClientDisconnected;
+                }
             }
         }
         if dec.stopped() {
@@ -2468,9 +2621,16 @@ fn run_generation<D: PushFlush>(
         .unwrap_or(0.0);
     let (rest, stop_seq_hit) = dec.flush();
     if !rest.is_empty() {
-        text.push_str(&rest);
-        if writer.emit_piece(&rest).is_err() {
-            return GenOutcome::ClientDisconnected;
+        if in_think_tok {
+            reasoning_buf.push_str(&rest);
+            if writer.emit_reasoning_piece(&rest).is_err() {
+                return GenOutcome::ClientDisconnected;
+            }
+        } else {
+            text.push_str(&rest);
+            if writer.emit_piece(&rest).is_err() {
+                return GenOutcome::ClientDisconnected;
+            }
         }
     }
     if stop_seq_hit {
@@ -2478,6 +2638,7 @@ fn run_generation<D: PushFlush>(
     }
     GenOutcome::Ok(GenResult {
         text,
+        reasoning_text: token_think.map(|_| reasoning_buf),
         finish,
         completion_tokens: generated,
         ttft_ms,
@@ -2488,6 +2649,7 @@ fn run_generation<D: PushFlush>(
 /// Shared shape of the two decoder modes.
 trait PushFlush {
     fn push_into(&mut self, id: u32, out: &mut String);
+    fn exit_think_phase(&mut self) -> String;
     fn flush(&mut self) -> (String, bool);
     fn stopped(&self) -> bool;
 }
@@ -2495,6 +2657,9 @@ trait PushFlush {
 impl PushFlush for DeltaDecoder<'_> {
     fn push_into(&mut self, id: u32, out: &mut String) {
         DeltaDecoder::push_into(self, id, out)
+    }
+    fn exit_think_phase(&mut self) -> String {
+        DeltaDecoder::exit_think_phase(self)
     }
     fn flush(&mut self) -> (String, bool) {
         DeltaDecoder::flush(self)
@@ -2507,6 +2672,9 @@ impl PushFlush for DeltaDecoder<'_> {
 impl PushFlush for ByteDecoder<'_> {
     fn push_into(&mut self, id: u32, out: &mut String) {
         ByteDecoder::push_into(self, id, out)
+    }
+    fn exit_think_phase(&mut self) -> String {
+        self.stop.exit_think_phase()
     }
     fn flush(&mut self) -> (String, bool) {
         ByteDecoder::flush(self)
@@ -3389,6 +3557,12 @@ fn handle_completions_with_wait(
 
     let rad_chat = chat && matches!(mode, CompatTokenizer::Rad { .. });
     let prefilled_think = rad_chat && effective_effort != "off" && constraint.is_none();
+    let token_think = if prefilled_think {
+        let (open_id, close_id) = mode.think_ids();
+        close_id.map(|cid| (open_id, cid))
+    } else {
+        None
+    };
     let call_prefix = call_prefix_for_seq(seq);
     let tool_schemas = if chat && constraint.is_none() {
         extract_tool_param_schemas(tools)
@@ -3396,7 +3570,9 @@ fn handle_completions_with_wait(
         ToolParamSchemas::new()
     };
     let splitter = if wants_stream && chat && constraint.is_none() {
-        let base = if rad_chat {
+        let base = if token_think.is_some() {
+            ResponseSplitter::in_content(call_prefix.as_str())
+        } else if rad_chat {
             ResponseSplitter::with_prefill(call_prefix.as_str(), prefilled_think)
         } else {
             ResponseSplitter::with_call_prefix(call_prefix.as_str())
@@ -3439,6 +3615,7 @@ fn handle_completions_with_wait(
                 &user_stops,
                 track_think,
                 prefilled_think,
+                token_think.is_some(),
             );
             run_generation(
                 &mut stream,
@@ -3446,6 +3623,7 @@ fn handle_completions_with_wait(
                 &mut writer,
                 &mut dec,
                 stop_ids,
+                token_think,
                 max_tokens,
                 submit_t0,
                 constraint.as_ref(),
@@ -3466,6 +3644,7 @@ fn handle_completions_with_wait(
                 &mut writer,
                 &mut dec,
                 stop_ids,
+                None,
                 max_tokens,
                 submit_t0,
                 constraint.as_ref(),
@@ -3508,12 +3687,22 @@ fn handle_completions_with_wait(
         // "tool_calls" instead.
         let split = if chat && constraint.is_none() {
             let schema_ref = (!tool_schemas.is_empty()).then_some(&tool_schemas);
-            split_assistant_output_with_prefill_and_schemas(
-                &result.text,
-                &call_prefix,
-                prefilled_think,
-                schema_ref,
-            )
+            if let Some(reasoning) = result.reasoning_text {
+                let (content, tool_calls) =
+                    split_content_and_tool_calls(&result.text, &call_prefix, schema_ref);
+                SplitOutput {
+                    reasoning: Some(reasoning),
+                    content,
+                    tool_calls,
+                }
+            } else {
+                split_assistant_output_with_prefill_and_schemas(
+                    &result.text,
+                    &call_prefix,
+                    prefilled_think,
+                    schema_ref,
+                )
+            }
         } else {
             SplitOutput::default()
         };
